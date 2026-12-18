@@ -1,0 +1,590 @@
+use std::{
+    fmt::Write as _,
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
+use crate::{diagnostics, session::Shared};
+
+mod computer;
+#[cfg(test)]
+mod tests;
+
+const CHUNK: Duration = Duration::from_secs(60);
+const CHUNKS: usize = 15;
+const CHUNK_BYTES: usize = 2_500_000;
+const KEEP: usize = 10;
+const SHORTEST: f64 = 10.;
+const WAITING: usize = 16_384;
+const DRAIN: Duration = Duration::from_millis(200);
+const OPEN: &str = "open";
+
+static ON: AtomicBool = AtomicBool::new(false);
+static CLOSING: AtomicBool = AtomicBool::new(false);
+static WRITING: AtomicUsize = AtomicUsize::new(0);
+static NEWS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set(on: bool) {
+    ON.store(on, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Moment {
+    Captured {
+        what: &'static str,
+        behind_ms: f32,
+        copy_ms: f32,
+    },
+    Source {
+        id: u32,
+        kind: u32,
+        motion: Option<f64>,
+        skipped: u32,
+        pair_ms: Option<f32>,
+    },
+    Made {
+        id: u32,
+        t: f32,
+        cost_ms: f32,
+        left_ms: f32,
+    },
+    Skipped {
+        id: u32,
+        t: f32,
+    },
+    Shown {
+        generated: bool,
+        fresh: bool,
+        factor: u32,
+        fallback: bool,
+        late_ms: f32,
+        age_ms: f32,
+        draw_ms: f32,
+    },
+}
+
+const FRAMES_HEADER: &str = "\
+# ms since the start, then:
+# c,what,ms after Windows composed it,copy ms      a captured frame
+# s,id,kind,motion,dropped before it,pair ms       a frame given to the engine
+# m,before source id,t,ms to make,ms to spare      an in-between made
+# x,before source id,t                             an in-between asked for and not made
+# p,r|g|f|w,factor,late ms,age ms,draw ms,ms from an earlier present to the screen,way
+#   shown: r real, g generated, f a real one in place of a late in-between, w one shown before
+#   and turned by the camera warp;
+#   way: 0 through DWM, 1 past it on a hardware plane, 2 past it directly
+";
+
+const SECONDS_HEADER: &str = "s,captured,new,busy,sources,made,skipped,shown,generated,fallbacks,\
+longest_new_ms,longest_shown_ms,worst_pair_ms,worst_mid_ms,factor,delay_ms,pair_ms,mid_ms,queued,\
+drops,way,gpu_own,gpu_all,vram_own_mb,vram_all_mb,cpu_own,cpu_all,ram_free_mb,game_in_front\n";
+
+pub(crate) struct Recorder {
+    started: Instant,
+    waiting: Mutex<Waiting>,
+}
+
+#[derive(Default)]
+struct Waiting {
+    moments: Vec<(Instant, Moment)>,
+    lost: u64,
+    lag_ms: f32,
+    way: Option<usize>,
+}
+
+impl Recorder {
+    pub(crate) fn start() -> Option<Self> {
+        ON.load(Ordering::Relaxed).then(|| Self {
+            started: Instant::now(),
+            waiting: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub(crate) fn note(&self, moment: Moment) {
+        let now = Instant::now();
+        let mut waiting = self.waiting.lock().unwrap();
+        if waiting.moments.len() < WAITING {
+            waiting.moments.push((now, moment));
+        } else {
+            waiting.lost += 1;
+        }
+    }
+
+    pub(crate) fn displayed(&self, lag: Duration) {
+        self.waiting.lock().unwrap().lag_ms = lag.as_secs_f32() * 1000.;
+    }
+
+    pub(crate) fn shown_by(&self, way: usize) {
+        self.waiting.lock().unwrap().way = Some(way);
+    }
+}
+
+pub(crate) fn write(shared: Arc<Shared>, settings: Value) {
+    if shared.recorder().is_none() {
+        return;
+    }
+    WRITING.fetch_add(1, Ordering::AcqRel);
+    let writer = thread::Builder::new()
+        .name("recording".into())
+        .spawn(move || {
+            let id = shared.id();
+            match Writer::open(&shared, settings).and_then(|mut writer| writer.run(&shared)) {
+                Ok(Some(saved)) => {
+                    let name = saved.file_name().unwrap_or_default().to_string_lossy();
+                    diagnostics::event("info", "recording.saved", Some(id), name);
+                    NEWS.store(true, Ordering::Release);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    diagnostics::event("warn", "recording.failed", Some(id), error);
+                }
+            }
+            WRITING.fetch_sub(1, Ordering::AcqRel);
+        });
+    if writer.is_err() {
+        WRITING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn close() {
+    CLOSING.store(true, Ordering::Release);
+    let started = Instant::now();
+    while WRITING.load(Ordering::Acquire) > 0 && started.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(crate) fn recover() {
+    let left: Vec<PathBuf> = folder()
+        .and_then(|folder| Ok(fs::read_dir(folder)?))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.extension().is_some_and(|end| end == OPEN))
+        .collect();
+    if left.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("recording-recover".into())
+        .spawn(move || {
+            for open in left {
+                match pack(&open, true) {
+                    Ok(_) => NEWS.store(true, Ordering::Release),
+                    Err(error) => {
+                        diagnostics::event("warn", "recording.failed", None, format!("{error:#}"));
+                    }
+                }
+            }
+        });
+}
+
+pub(crate) fn news() -> bool {
+    NEWS.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn newest() -> Option<PathBuf> {
+    saved(&folder().ok()?).pop()
+}
+
+pub(crate) fn reveal(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
+}
+
+fn folder() -> Result<PathBuf> {
+    Ok(crate::preferences::folder()?.join("recordings"))
+}
+
+fn saved(folder: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(SystemTime, PathBuf)> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|end| end == "zip"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+struct Frames {
+    folder: PathBuf,
+    index: usize,
+    until: f64,
+    bytes: usize,
+    file: BufWriter<File>,
+}
+
+impl Frames {
+    fn open(folder: &Path) -> Result<Self> {
+        Ok(Self {
+            folder: folder.to_owned(),
+            index: 0,
+            until: CHUNK.as_secs_f64() * 1000.,
+            bytes: 0,
+            file: Self::chunk(folder, 0)?,
+        })
+    }
+
+    fn path(folder: &Path, index: usize) -> PathBuf {
+        folder.join(format!("frames-{index:04}.csv"))
+    }
+
+    fn chunk(folder: &Path, index: usize) -> Result<BufWriter<File>> {
+        let mut file = BufWriter::new(File::create(Self::path(folder, index))?);
+        file.write_all(FRAMES_HEADER.as_bytes())?;
+        Ok(file)
+    }
+
+    fn write(&mut self, at: f64, line: &str) -> Result<()> {
+        if at >= self.until || self.bytes >= CHUNK_BYTES {
+            self.file.flush()?;
+            self.index += 1;
+            self.until = at + CHUNK.as_secs_f64() * 1000.;
+            self.bytes = 0;
+            self.file = Self::chunk(&self.folder, self.index)?;
+            if let Some(old) = self.index.checked_sub(CHUNKS) {
+                let _ = fs::remove_file(Self::path(&self.folder, old));
+            }
+        }
+        self.file.write_all(line.as_bytes())?;
+        self.bytes += line.len();
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Second {
+    captured: u32,
+    new: u32,
+    busy: u32,
+    sources: u32,
+    made: u32,
+    skipped: u32,
+    shown: u32,
+    generated: u32,
+    fallbacks: u32,
+    longest_new: f64,
+    longest_shown: f64,
+    worst_pair: f32,
+    worst_mid: f32,
+}
+
+#[derive(Default)]
+struct Last {
+    new: Option<f64>,
+    shown: Option<f64>,
+    lag_ms: f32,
+    way: Option<usize>,
+}
+
+fn since(last: Option<f64>, now: f64) -> f64 {
+    last.map_or(0., |last| now - last)
+}
+
+fn way_number(way: Option<usize>) -> String {
+    way.map_or_else(String::new, |way| way.to_string())
+}
+
+impl Second {
+    fn add(&mut self, last: &mut Last, at: f64, moment: Moment, line: &mut String) {
+        let _ = write!(line, "{at:.1},");
+        let _ = match moment {
+            Moment::Captured {
+                what,
+                behind_ms,
+                copy_ms,
+            } => {
+                self.captured += 1;
+                self.busy += u32::from(what == "busy");
+                if what == "new" {
+                    self.new += 1;
+                    self.longest_new = self.longest_new.max(since(last.new, at));
+                    last.new = Some(at);
+                }
+                writeln!(line, "c,{what},{behind_ms:.1},{copy_ms:.2}")
+            }
+            Moment::Source {
+                id,
+                kind,
+                motion,
+                skipped,
+                pair_ms,
+            } => {
+                self.sources += 1;
+                self.worst_pair = self.worst_pair.max(pair_ms.unwrap_or_default());
+                let motion = motion.map_or_else(String::new, |motion| format!("{motion:.2}"));
+                let pair = pair_ms.map_or_else(String::new, |pair| format!("{pair:.2}"));
+                writeln!(line, "s,{id},{kind},{motion},{skipped},{pair}")
+            }
+            Moment::Made {
+                id,
+                t,
+                cost_ms,
+                left_ms,
+            } => {
+                self.made += 1;
+                self.worst_mid = self.worst_mid.max(cost_ms);
+                writeln!(line, "m,{id},{t:.2},{cost_ms:.2},{left_ms:.1}")
+            }
+            Moment::Skipped { id, t } => {
+                self.skipped += 1;
+                writeln!(line, "x,{id},{t:.2}")
+            }
+            Moment::Shown {
+                generated,
+                fresh,
+                factor,
+                fallback,
+                late_ms,
+                age_ms,
+                draw_ms,
+            } => {
+                self.shown += 1;
+                self.generated += u32::from(generated);
+                let fallback = fallback && fresh && !generated;
+                self.fallbacks += u32::from(fallback);
+                self.longest_shown = self.longest_shown.max(since(last.shown, at));
+                last.shown = Some(at);
+                let kind = match fresh {
+                    false => 'w',
+                    true if generated => 'g',
+                    true if fallback => 'f',
+                    true => 'r',
+                };
+                writeln!(
+                    line,
+                    "p,{kind},{factor},{late_ms:.1},{age_ms:.1},{draw_ms:.2},{:.1},{}",
+                    last.lag_ms,
+                    way_number(last.way)
+                )
+            }
+        };
+    }
+}
+
+struct Writer {
+    open: PathBuf,
+    frames: Frames,
+    seconds: BufWriter<File>,
+    cpu: computer::Cpu,
+}
+
+impl Writer {
+    fn open(shared: &Shared, settings: Value) -> Result<Self> {
+        let target = shared.target().context("no source")?;
+        let name = computer::application(target);
+        let open = folder()?.join(format!(
+            "FlyHighScaling_{}_{}.{OPEN}",
+            name.trim_end_matches(".exe"),
+            computer::local_time()
+        ));
+        fs::create_dir_all(&open)?;
+        let facts = json!({
+            "version": 1,
+            "app": env!("CARGO_PKG_VERSION"),
+            "engine": crate::framegen::FLYHIGH_VERSION,
+            "session": shared.id(),
+            "started_unix_ms": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            "source": computer::source(target, name),
+            "settings": settings,
+            "computer": computer::facts(),
+        });
+        fs::write(
+            open.join("session.json"),
+            serde_json::to_vec_pretty(&facts)?,
+        )?;
+        let mut seconds = BufWriter::new(File::create(open.join("seconds.csv"))?);
+        seconds.write_all(SECONDS_HEADER.as_bytes())?;
+        Ok(Self {
+            frames: Frames::open(&open)?,
+            seconds,
+            cpu: computer::Cpu::start(),
+            open,
+        })
+    }
+
+    fn run(&mut self, shared: &Shared) -> Result<Option<PathBuf>> {
+        let recorder = shared.recorder().context("no recorder")?;
+        let mut last = Last::default();
+        let mut second = Second::default();
+        let mut next = 1.;
+        let mut moments = Vec::new();
+        let mut line = String::new();
+        loop {
+            let ending = shared.stopped() || CLOSING.load(Ordering::Acquire);
+            thread::sleep(DRAIN);
+            moments.clear();
+            {
+                let mut waiting = recorder.waiting.lock().unwrap();
+                std::mem::swap(&mut waiting.moments, &mut moments);
+                (last.lag_ms, last.way) = (waiting.lag_ms, waiting.way);
+            }
+            for &(at, moment) in &moments {
+                let at = at.saturating_duration_since(recorder.started).as_secs_f64() * 1000.;
+                line.clear();
+                second.add(&mut last, at, moment, &mut line);
+                self.frames.write(at, &line)?;
+            }
+            let now = recorder.elapsed().as_secs_f64();
+            if now >= next || ending {
+                self.second(shared, now, &last, &std::mem::take(&mut second))?;
+                next = now.floor() + 1.;
+            }
+            if ending {
+                break;
+            }
+        }
+        let lost = recorder.waiting.lock().unwrap().lost;
+        if lost > 0 {
+            shared.log("warn", "recording.lost", format!("{lost} moments"));
+        }
+        pack(
+            &self.open,
+            shared.failed() || recorder.elapsed().as_secs_f64() >= SHORTEST,
+        )
+    }
+
+    fn second(&mut self, shared: &Shared, now: f64, last: &Last, second: &Second) -> Result<()> {
+        let report: Value = shared
+            .pacer_report()
+            .and_then(|report| serde_json::from_str(&report).ok())
+            .unwrap_or_default();
+        let ms = |key: &str| report[key].as_f64().unwrap_or_default();
+        let sample = crate::resources::latest().unwrap_or_default();
+        let (cpu_own, cpu_all) = self.cpu.load();
+        let megabytes = |bytes: u64| bytes >> 20;
+        writeln!(
+            self.seconds,
+            "{now:.1},{},{},{},{},{},{},{},{},{},{:.1},{:.1},{:.1},{:.1},{},{:.1},{:.1},{:.1},\
+             {},{},{},{:.2},{:.2},{},{},{cpu_own:.2},{cpu_all:.2},{},{}",
+            second.captured,
+            second.new,
+            second.busy,
+            second.sources,
+            second.made,
+            second.skipped,
+            second.shown,
+            second.generated,
+            second.fallbacks,
+            second.longest_new.max(since(last.new, now * 1000.)),
+            second.longest_shown.max(since(last.shown, now * 1000.)),
+            second.worst_pair,
+            second.worst_mid,
+            report["factor"].as_u64().unwrap_or_default(),
+            ms("delay_ms"),
+            ms("pair_cost_ms"),
+            ms("mid_cost_ms"),
+            report["queued"].as_u64().unwrap_or_default(),
+            report["counters"]["drops"].as_u64().unwrap_or_default(),
+            way_number(last.way),
+            sample.gpu,
+            sample.gpu_all,
+            megabytes(sample.vram),
+            megabytes(sample.vram_all),
+            megabytes(computer::free_memory()),
+            u8::from(shared.target().is_some_and(computer::in_front)),
+        )?;
+        self.seconds.flush()?;
+        self.frames.file.flush()?;
+        Ok(())
+    }
+}
+
+fn pack(open: &Path, keep: bool) -> Result<Option<PathBuf>> {
+    let facts: Option<Value> = fs::read(open.join("session.json"))
+        .ok()
+        .and_then(|facts| serde_json::from_slice(&facts).ok());
+    let Some(facts) = facts.filter(|_| keep) else {
+        fs::remove_dir_all(open)?;
+        return Ok(None);
+    };
+    let mut files: Vec<PathBuf> = fs::read_dir(open)?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    let partial = open.with_extension("part");
+    let mut archive = zip::ZipWriter::new(BufWriter::new(File::create(&partial)?));
+    let options = zip::write::SimpleFileOptions::default();
+    for path in &files {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        archive.start_file(name, options)?;
+        std::io::copy(&mut File::open(path)?, &mut archive)?;
+    }
+    archive.start_file("log.jsonl", options)?;
+    archive.write_all(log(&facts).as_bytes())?;
+    archive.finish()?.flush()?;
+    let into = open.with_extension("zip");
+    fs::rename(&partial, &into)?;
+    fs::remove_dir_all(open)?;
+    let mut old = saved(open.parent().context("no folder")?);
+    old.truncate(old.len().saturating_sub(KEEP));
+    for old in old {
+        let _ = fs::remove_file(old);
+    }
+    Ok(Some(into))
+}
+
+fn log(facts: &Value) -> String {
+    let Ok(folder) = crate::preferences::folder() else {
+        return String::new();
+    };
+    let lines: String = ["previous.jsonl", "flyhighscaling.jsonl"]
+        .iter()
+        .filter_map(|name| fs::read_to_string(folder.join("logs").join(name)).ok())
+        .collect();
+    session_lines(
+        &lines,
+        facts["session"].as_u64().unwrap_or_default(),
+        facts["started_unix_ms"].as_u64().unwrap_or_default(),
+        &std::env::var("USERPROFILE").unwrap_or_default(),
+    )
+}
+
+fn session_lines(log: &str, session: u64, started: u64, home: &str) -> String {
+    let home = home.replace('\\', "\\\\");
+    let mut lines = String::new();
+    for line in log.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry["event"] == "app.started" {
+            if entry["utc_unix_ms"].as_u64().unwrap_or_default() > started {
+                break;
+            }
+            lines.clear();
+        }
+        if entry["session"].is_null() || entry["session"] == session {
+            if home.is_empty() {
+                lines += line;
+            } else {
+                lines += &line.replace(&home, "~");
+            }
+            lines.push('\n');
+        }
+    }
+    lines
+}

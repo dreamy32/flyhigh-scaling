@@ -1,0 +1,705 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::{
+        Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING, ID3D11Texture2D,
+        },
+        Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
+    },
+    System::Threading::{
+        GetCurrentThread, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    },
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic, IsWindow},
+};
+use windows::core::{Owned, PWSTR};
+use windows_capture::{
+    capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
+    frame::Frame,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
+    monitor::Monitor,
+    settings::{
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+        GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    },
+    window::Window,
+};
+
+use crate::{
+    crosshair::Watch,
+    gpu_frames::{self, Accepted, Frames, GpuFrame},
+    pacing::host_ms,
+    session::{Pixels, Shared},
+    source_clock::SourceClock,
+};
+pub(crate) mod zone_gpu;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Target {
+    Window(isize),
+    Monitor(isize),
+}
+
+impl Target {
+    pub(crate) fn refresh_hz(self) -> u32 {
+        self.monitor()
+            .and_then(|raw| Monitor::from_raw_hmonitor(raw as _).refresh_rate().ok())
+            .unwrap_or_default()
+    }
+    pub(crate) fn monitor(self) -> Option<isize> {
+        match self {
+            Self::Window(raw) => Window::from_raw_hwnd(raw as _)
+                .monitor()
+                .map(|m| m.as_raw_hmonitor() as isize),
+            Self::Monitor(raw) => Some(raw),
+        }
+    }
+    pub(crate) fn fills_monitor(self) -> bool {
+        let Self::Window(_) = self else {
+            return false;
+        };
+        let (Some(window), Some(monitor)) = (
+            self.bounds(),
+            self.monitor()
+                .and_then(|monitor| Self::Monitor(monitor).bounds()),
+        ) else {
+            return false;
+        };
+        window.left <= monitor.left
+            && window.top <= monitor.top
+            && window.right >= monitor.right
+            && window.bottom >= monitor.bottom
+    }
+
+    pub(crate) fn bounds(self) -> Option<RECT> {
+        unsafe {
+            match self {
+                Self::Monitor(raw) => {
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    GetMonitorInfoW(HMONITOR(raw as _), &mut info)
+                        .as_bool()
+                        .then_some(info.rcMonitor)
+                }
+                Self::Window(raw) => {
+                    let window = HWND(raw as _);
+                    if !IsWindow(Some(window)).as_bool() || IsIconic(window).as_bool() {
+                        return None;
+                    }
+                    let mut rect = RECT::default();
+                    let extended = DwmGetWindowAttribute(
+                        window,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&raw mut rect).cast(),
+                        size_of::<RECT>() as u32,
+                    );
+                    (extended.is_ok() || GetWindowRect(window, &mut rect).is_ok()).then_some(rect)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn start(
+        self,
+        shared: Arc<Shared>,
+    ) -> Result<CaptureControl<Receiver, anyhow::Error>> {
+        match self {
+            Self::Window(raw) => start_capture(Window::from_raw_hwnd(raw as _), shared),
+            Self::Monitor(raw) => start_capture(Monitor::from_raw_hmonitor(raw as _), shared),
+        }
+    }
+}
+
+pub(crate) struct Source {
+    pub(crate) target: Target,
+    pub(crate) label: String,
+    pub(crate) application: String,
+    pub(crate) monitor_key: Option<String>,
+}
+
+pub(crate) fn windows() -> Result<Vec<Source>> {
+    let mut sources: Vec<_> = Window::enumerate()?
+        .into_iter()
+        .filter_map(|window| {
+            let process_id = window.process_id().ok()?;
+            if process_id == std::process::id() {
+                return None;
+            }
+            let application = application_path(process_id)?;
+            let label = window.title().ok()?;
+            (!label.trim().is_empty()).then_some(Source {
+                target: Target::Window(window.as_raw_hwnd() as isize),
+                label,
+                application,
+                monitor_key: None,
+            })
+        })
+        .collect();
+    sources.sort_by_cached_key(|source| source.label.to_lowercase());
+    Ok(sources)
+}
+
+pub(crate) fn monitors() -> Result<Vec<Source>> {
+    let sources = Monitor::enumerate()?
+        .into_iter()
+        .enumerate()
+        .map(|(index, monitor)| {
+            let name = monitor.name().unwrap_or_else(|_| "Display".into());
+            let width = monitor.width().unwrap_or_default();
+            let height = monitor.height().unwrap_or_default();
+            Source {
+                target: Target::Monitor(monitor.as_raw_hmonitor() as isize),
+                label: format!("{}   {name}   {width} × {height}", index + 1),
+                application: String::new(),
+                monitor_key: monitor_key(&monitor),
+            }
+        })
+        .collect();
+    Ok(sources)
+}
+
+fn monitor_key(monitor: &Monitor) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::{
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+    use windows::core::{HSTRING, PCWSTR};
+    let name = monitor.device_name().ok()?;
+    let device = HSTRING::from(&name);
+    let mut child = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    for i in 0.. {
+        if !unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(device.as_ptr()),
+                i,
+                &mut child,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        }
+        .as_bool()
+        {
+            break;
+        }
+        if child.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) {
+            let end = child
+                .DeviceID
+                .iter()
+                .position(|&x| x == 0)
+                .unwrap_or(child.DeviceID.len());
+            if end > 0 {
+                return Some(String::from_utf16_lossy(&child.DeviceID[..end]).to_lowercase());
+            }
+        }
+    }
+    Some(format!("gdi:{}", name.to_lowercase()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppRule {
+    pub key: String,
+    exe: String,
+    title: Option<String>,
+}
+
+impl AppRule {
+    pub(crate) fn new(key: &str, title: Option<&str>) -> Self {
+        Self {
+            key: key.to_owned(),
+            exe: exe_name(key),
+            title: title
+                .map(|title| title.trim().to_lowercase())
+                .filter(|title| !title.is_empty()),
+        }
+    }
+
+    pub(crate) fn matches(&self, process_path: &str, title: &str) -> bool {
+        exe_name(process_path) == self.exe
+            && self
+                .title
+                .as_ref()
+                .is_none_or(|wanted| title.trim().to_lowercase() == *wanted)
+    }
+}
+
+pub(crate) fn exe_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(
+        || path.to_lowercase(),
+        |name| name.to_string_lossy().to_lowercase(),
+    )
+}
+
+pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> {
+    if rules.is_empty() {
+        return HashMap::new();
+    }
+    let foreground = unsafe { GetForegroundWindow().0 };
+    let mut windows = Window::enumerate().unwrap_or_default();
+    windows.sort_by_key(|window| window.as_raw_hwnd() != foreground);
+    let mut screens = HashSet::new();
+    let mut applications = HashMap::new();
+    let mut paths = HashMap::new();
+    for window in windows {
+        let Some(monitor) = window.monitor() else {
+            continue;
+        };
+        let monitor = monitor.as_raw_hmonitor() as isize;
+        if screens.contains(&monitor) {
+            continue;
+        }
+        let Ok(process_id) = window.process_id() else {
+            continue;
+        };
+        if process_id == std::process::id() {
+            continue;
+        }
+        let Some(path) = paths
+            .entry(process_id)
+            .or_insert_with(|| application_path(process_id))
+        else {
+            continue;
+        };
+        let title = window.title().unwrap_or_default();
+        let Some(rule) = rules
+            .iter()
+            .filter(|rule| rule.matches(path, &title))
+            .max_by_key(|rule| rule.title.is_some())
+        else {
+            continue;
+        };
+        let target = Target::Window(window.as_raw_hwnd() as isize);
+        if target.bounds().is_some() {
+            screens.insert(monitor);
+            applications.insert(target, rule.key.clone());
+        }
+    }
+    applications
+}
+const PLAYERS: &[&str] = &[
+    "chrome.exe",
+    "chromium.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "floorp.exe",
+    "zen.exe",
+    "opera.exe",
+    "brave.exe",
+    "vivaldi.exe",
+    "thorium.exe",
+    "arc.exe",
+    "browser.exe",
+    "vlc.exe",
+    "mpv.exe",
+    "mpvnet.exe",
+    "smplayer.exe",
+    "mpc-hc.exe",
+    "mpc-hc64.exe",
+    "mpc-be.exe",
+    "mpc-be64.exe",
+    "potplayer.exe",
+    "potplayermini.exe",
+    "potplayermini64.exe",
+    "kmplayer.exe",
+    "kmplayer64x.exe",
+    "gom.exe",
+    "wmplayer.exe",
+    "microsoft.media.player.exe",
+    "video.ui.exe",
+    "kodi.exe",
+    "plex.exe",
+    "stremio.exe",
+];
+
+pub(crate) fn plays_video(target: Target) -> bool {
+    let Target::Window(hwnd) = target else {
+        return false;
+    };
+    let mut process_id = 0;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            HWND(hwnd as _),
+            Some(&mut process_id),
+        );
+    }
+    application_path(process_id).is_some_and(|path| is_player(&path))
+}
+
+fn is_player(path: &str) -> bool {
+    PLAYERS.contains(&exe_name(path).as_str())
+}
+
+pub(crate) fn application_path(process_id: u32) -> Option<String> {
+    let mut path = vec![0_u16; 32_768];
+    let mut length = path.len() as u32;
+    unsafe {
+        let handle =
+            Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?);
+        QueryFullProcessImageNameW(
+            *handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()?;
+    }
+    Some(String::from_utf16_lossy(&path[..length as usize]).to_lowercase())
+}
+
+fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
+    target: T,
+    shared: Arc<Shared>,
+) -> Result<CaptureControl<Receiver, anyhow::Error>> {
+    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        crate::diagnostics::event(
+            "info",
+            "capture.border",
+            None,
+            "this Windows always draws the capture border",
+        );
+    } else {
+        match start_capture_with(
+            target.clone(),
+            shared.clone(),
+            DrawBorderSettings::WithoutBorder,
+        ) {
+            Ok(control) => return Ok(control),
+            Err(error) => crate::diagnostics::event(
+                "warn",
+                "capture.border",
+                None,
+                format!("capturing with the border, hiding it failed: {error:#}"),
+            ),
+        }
+    }
+    start_capture_with(target, shared, DrawBorderSettings::Default)
+}
+
+fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
+    target: T,
+    shared: Arc<Shared>,
+    border: DrawBorderSettings,
+) -> Result<CaptureControl<Receiver, anyhow::Error>> {
+    let settings = Settings::new(
+        target,
+        CursorCaptureSettings::WithoutCursor,
+        border,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        shared,
+    );
+    Receiver::start_free_threaded(settings).map_err(|error| anyhow::anyhow!("{error:?}"))
+}
+
+pub(crate) struct Receiver {
+    frames: Option<Frames>,
+    gpu_path: bool,
+    sampler: Option<zone_gpu::Sampler>,
+    gpu_failed: bool,
+    crosshair: Option<Watch>,
+    crosshair_failed: bool,
+    clock: SourceClock,
+    shared: Arc<Shared>,
+    staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
+    last_frame: Option<Instant>,
+    previous: Arc<[u8]>,
+}
+
+impl GraphicsCaptureApiHandler for Receiver {
+    type Flags = Arc<Shared>;
+    type Error = anyhow::Error;
+
+    fn new(ctx: Context<Self::Flags>) -> Result<Self> {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+        Ok(Self {
+            frames: None,
+            gpu_path: std::env::var_os("FLYHIGHSCALING_CPU_CAPTURE").is_none(),
+            sampler: None,
+            gpu_failed: false,
+            crosshair: None,
+            crosshair_failed: false,
+            clock: SourceClock::default(),
+            shared: ctx.flags,
+            staging: None,
+            last_frame: None,
+            previous: Arc::from([]),
+        })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame<'_>,
+        control: InternalCaptureControl,
+    ) -> Result<()> {
+        if self.shared.stopped() {
+            control.stop();
+            return Ok(());
+        }
+        let now = Instant::now();
+        self.shared.capture_arrival(now);
+        let composed = composition_time(frame, now);
+        let observing = self.shared.zones.is_some();
+        let fall_back = self
+            .shared
+            .zones
+            .as_ref()
+            .is_some_and(|o| o.enabled.load(std::sync::atomic::Ordering::Relaxed));
+        if observing && !self.gpu_failed {
+            if let Err(e) = self.observe_gpu(frame, now) {
+                self.shared
+                    .log("warn", "zones.gpu_fallback", format!("{e:#}"));
+                self.gpu_failed = true;
+                self.sampler = None;
+            }
+        } else if !observing {
+            self.sampler = None;
+            self.gpu_failed = false;
+        }
+        let (width, height) = (frame.width(), frame.height());
+        if self.gpu_path {
+            let size = self.shared.render_size((width, height));
+            if let Some(report) = self.shared.zones.as_ref().and_then(|zones| zones.report()) {
+                self.clock.report(&report);
+            }
+            match self.accept_gpu(frame, (width, height), size, composed) {
+                Ok(accepted) => {
+                    self.shared.readback_completed(now);
+                    self.note(
+                        match &accepted {
+                            Accepted::New(_) => "new",
+                            Accepted::Repeat => "same",
+                            Accepted::Aside => "aside",
+                            Accepted::Busy => "busy",
+                            Accepted::Waiting => "waiting",
+                        },
+                        composed,
+                        now,
+                    );
+                    match accepted {
+                        Accepted::New(gpu) => {
+                            self.find_crosshair(frame, &gpu, now);
+                            self.shared
+                                .capture(size.0, size.1, composed, Pixels::Gpu(gpu));
+                        }
+                        Accepted::Repeat | Accepted::Aside => {}
+                        Accepted::Busy => self.shared.capture_busy(),
+                        Accepted::Waiting => self.shared.frames_wanted(),
+                    }
+                    if !(fall_back && self.gpu_failed) {
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    self.shared
+                        .log("warn", "capture.gpu_fallback", format!("{error:#}"));
+                    self.gpu_path = false;
+                    self.frames = None;
+                }
+            }
+        }
+        if self
+            .last_frame
+            .is_some_and(|last| composed.saturating_duration_since(last) < Duration::from_millis(8))
+        {
+            return Ok(());
+        }
+        let pixels = self.read_pixels(frame)?;
+        self.last_frame = Some(composed);
+        self.shared.readback_completed(now);
+        if let Some(observer) = &self.shared.zones
+            && fall_back
+            && self.gpu_failed
+        {
+            observer.offer(
+                frame.timestamp().ok().map(|time| time.Duration),
+                (width, height),
+                false,
+                now,
+                pixels.clone(),
+            );
+        }
+        if self.gpu_path {
+            return Ok(());
+        }
+        if *self.previous == *pixels {
+            return Ok(());
+        }
+        self.previous = pixels.clone();
+        let mut rgba = pixels.to_vec();
+        gpu_frames::swap_red_blue(&mut rgba);
+        self.shared
+            .capture(width, height, composed, Pixels::Cpu(rgba.into()));
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<()> {
+        self.shared.stop();
+        Ok(())
+    }
+}
+
+impl Receiver {
+    fn accept_gpu(
+        &mut self,
+        frame: &Frame<'_>,
+        source_size: (u32, u32),
+        size: (u32, u32),
+        composed: Instant,
+    ) -> Result<Accepted> {
+        if self.frames.is_none() {
+            self.frames = Some(Frames::new(frame.device())?);
+        }
+        self.frames.as_mut().unwrap().accept(
+            frame.device_context(),
+            frame.as_raw_texture(),
+            source_size,
+            size,
+            &self.shared.frame_pool,
+            &mut |changed| self.clock.frame(host_ms(composed), changed),
+        )
+    }
+
+    fn note(&self, what: &'static str, composed: Instant, now: Instant) {
+        if let Some(recorder) = self.shared.recorder() {
+            let ms = |time: Duration| time.as_secs_f32() * 1000.;
+            recorder.note(crate::recording::Moment::Captured {
+                what,
+                behind_ms: ms(now.saturating_duration_since(composed)),
+                copy_ms: ms(now.elapsed()),
+            });
+        }
+    }
+
+    fn find_crosshair(&mut self, frame: &Frame<'_>, picture: &GpuFrame, now: Instant) {
+        if self.crosshair_failed || !self.shared.protects_crosshair() {
+            self.crosshair = None;
+            return;
+        }
+        let found = (|| {
+            if !(self.crosshair.as_ref()).is_some_and(|watch| watch.fits(picture)) {
+                self.crosshair = Some(Watch::new(picture)?);
+            }
+            let watch = self.crosshair.as_mut().unwrap();
+            watch.frame(frame.device_context(), picture, now)
+        })();
+        match found {
+            Ok(Some(shape)) => self.shared.crosshair_found(shape),
+            Ok(None) => {}
+            Err(error) => {
+                self.shared
+                    .log("warn", "crosshair.failed", format!("{error:#}"));
+                self.crosshair_failed = true;
+            }
+        }
+    }
+
+    fn observe_gpu(&mut self, frame: &Frame<'_>, now: Instant) -> Result<()> {
+        let size = (frame.width(), frame.height());
+        if self.sampler.as_ref().is_none_or(|s| s.size != size) {
+            self.sampler = zone_gpu::Sampler::new(frame.device(), frame.desc())?;
+        }
+        if let (Some(sampler), Some(observer)) = (&mut self.sampler, &self.shared.zones) {
+            sampler.sample(frame, now, observer)?;
+        }
+        Ok(())
+    }
+    fn read_pixels(&mut self, frame: &Frame<'_>) -> Result<Arc<[u8]>> {
+        let desc = frame.desc();
+        let size = (desc.Width, desc.Height, desc.Format);
+        if self
+            .staging
+            .as_ref()
+            .is_none_or(|(desc, _)| (desc.Width, desc.Height, desc.Format) != size)
+        {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                BindFlags: 0,
+                MiscFlags: 0,
+                ..*desc
+            };
+            let mut texture = None;
+            unsafe {
+                frame
+                    .device()
+                    .CreateTexture2D(&staging_desc, None, Some(&mut texture))?
+            };
+            self.previous = Arc::from([]);
+            self.staging = Some((
+                staging_desc,
+                texture.ok_or_else(|| anyhow::anyhow!("No capture staging texture"))?,
+            ));
+        }
+        let texture = &self.staging.as_ref().unwrap().1;
+        let context = frame.device_context();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let stride = frame.width() as usize * 4;
+        let height = frame.height() as usize;
+        anyhow::ensure!(stride > 0 && height > 0, "Empty capture frame");
+        let mut pixels = Arc::<[u8]>::new_uninit_slice(stride * height);
+        let destination = Arc::get_mut(&mut pixels).unwrap();
+        unsafe {
+            context.CopyResource(texture, frame.as_raw_texture());
+            context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            if mapped.pData.is_null() || (mapped.RowPitch as usize) < stride {
+                context.Unmap(texture, 0);
+                anyhow::bail!("Invalid capture row pitch");
+            }
+            for (row, output) in destination.chunks_exact_mut(stride).enumerate() {
+                let input = mapped
+                    .pData
+                    .cast::<u8>()
+                    .add(row * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(input, output.as_mut_ptr().cast(), stride);
+            }
+            context.Unmap(texture, 0);
+            Ok(pixels.assume_init())
+        }
+    }
+}
+
+fn composition_time(frame: &Frame<'_>, now: Instant) -> Instant {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let Ok(composed) = frame.timestamp() else {
+        return now;
+    };
+    let (mut counter, mut frequency) = (0_i64, 0_i64);
+    let counted = unsafe {
+        QueryPerformanceCounter(&mut counter).is_ok()
+            && QueryPerformanceFrequency(&mut frequency).is_ok()
+    };
+    if !counted || frequency <= 0 {
+        return now;
+    }
+    let ticks = (i128::from(counter) * 10_000_000 / i128::from(frequency)) as i64;
+    let age = ticks - composed.Duration;
+    if (0..=1_000_000).contains(&age) {
+        now.checked_sub(Duration::from_nanos(age as u64 * 100))
+            .unwrap_or(now)
+    } else if (-1_000_000..0).contains(&age) {
+        now + Duration::from_nanos(age.unsigned_abs() * 100)
+    } else {
+        now
+    }
+}
+
+#[cfg(test)]
+mod tests;
