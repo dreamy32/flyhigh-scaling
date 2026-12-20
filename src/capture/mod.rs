@@ -57,6 +57,77 @@ impl Target {
             .and_then(|raw| Monitor::from_raw_hmonitor(raw as _).refresh_rate().ok())
             .unwrap_or_default()
     }
+    /// The exact refresh period from the display path's rational
+    /// rate (59.94 Hz is 60000/1001). `refresh_hz` floors that to
+    /// 59, and a tearing grid paced at 59 Hz against a 59.94 Hz
+    /// panel skips a refresh about every 1.1 s. None on any
+    /// failure; the caller falls back to the integer rate.
+    pub(crate) fn refresh_period(self) -> Option<Duration> {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+            DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+            QueryDisplayConfig,
+        };
+        let name = Monitor::from_raw_hmonitor(self.monitor()? as _)
+            .device_name()
+            .ok()?;
+        let (mut path_count, mut mode_count) = (0, 0);
+        unsafe {
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+                .is_err()
+            {
+                return None;
+            }
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        unsafe {
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+            .is_err()
+            {
+                return None;
+            }
+        }
+        paths.truncate(path_count as usize);
+        // Cloned displays share one source name across paths; the
+        // first match wins.
+        for path in &paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                viewGdiDeviceName: [0; 32],
+            };
+            if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+                continue;
+            }
+            let end = source
+                .viewGdiDeviceName
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(source.viewGdiDeviceName.len());
+            if source.viewGdiDeviceName[..end]
+                .iter()
+                .copied()
+                .eq(name.encode_utf16())
+            {
+                let rate = path.targetInfo.refreshRate;
+                return rational_period(rate.Numerator, rate.Denominator);
+            }
+        }
+        None
+    }
     pub(crate) fn monitor(self) -> Option<isize> {
         match self {
             Self::Window(raw) => Window::from_raw_hwnd(raw as _)
@@ -121,6 +192,25 @@ impl Target {
             Self::Monitor(raw) => start_capture(Monitor::from_raw_hmonitor(raw as _), shared),
         }
     }
+}
+
+/// Period of a rational refresh rate, or None when the rational
+/// cannot be a real display mode (10..2000 Hz).
+fn rational_period(numerator: u32, denominator: u32) -> Option<Duration> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    let nanos = u128::from(denominator) * 1_000_000_000 / u128::from(numerator);
+    (500_000..=100_000_000)
+        .contains(&nanos)
+        .then(|| Duration::from_nanos(nanos as u64))
+}
+
+/// The exact period when known, else the integer rate. The 30 Hz
+/// floor guards a failed or bogus integer query; an exact period
+/// is already validated, so it wins even below the floor.
+pub(crate) fn period_or(exact: Option<Duration>, hz: u32) -> Duration {
+    exact.unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(hz.max(30))))
 }
 
 pub(crate) struct Source {

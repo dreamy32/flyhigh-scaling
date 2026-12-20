@@ -30,7 +30,7 @@ use windows::{
 };
 
 use crate::{
-    capture::Target,
+    capture::{Target, period_or},
     session::{Picture, Shared},
     zones::{COLS, ROWS},
 };
@@ -327,6 +327,7 @@ pub(crate) fn run(
     let mut vblank = VBlank::new(target.monitor());
     let timer = Timer::new();
     let mut hz = target.refresh_hz();
+    let mut exact_period = target.refresh_period();
     shared.refresh_hz.store(hz, Ordering::Relaxed);
     shared.log(
         "info",
@@ -418,7 +419,14 @@ pub(crate) fn run(
                         0 => hz,
                         read => read,
                     };
-                    if bounds != new_bounds || new_hz != hz {
+                    // The exact period rides along: a 59.94 -> 60.00
+                    // mode switch keeps the integer rate, so only
+                    // this sees it. A failed query keeps the old
+                    // period, like the 0 above.
+                    let new_exact = target.refresh_period().or(exact_period);
+                    let exact_changed = new_exact != exact_period;
+                    exact_period = new_exact;
+                    if bounds != new_bounds || new_hz != hz || exact_changed {
                         let hz_changed = new_hz != hz;
                         hz = new_hz;
                         if hz_changed {
@@ -428,8 +436,11 @@ pub(crate) fn run(
                         // A refresh change on the same monitor also
                         // resets the measured period: the stale
                         // median wins the min() for ~16 vblanks and
-                        // every present lands a refresh late.
-                        if monitor != vblank.monitor || hz_changed {
+                        // every present lands a refresh late. An
+                        // exact-only change needs the same reset but
+                        // is not a refresh change for the session:
+                        // its integer rate never moved.
+                        if monitor != vblank.monitor || hz_changed || exact_changed {
                             vblank = VBlank::new(monitor);
                         }
                         shown = None;
@@ -451,7 +462,7 @@ pub(crate) fn run(
             }
         }
 
-        let period = Duration::from_secs_f64(1.0 / f64::from(hz.max(30)));
+        let period = period_or(exact_period, hz);
         polled = false;
         let uncapped_tick = if uncapped && past_composition {
             shared.uncapped_tick()

@@ -105,3 +105,53 @@ fn prints_capture_features() {
         Api::is_secondary_windows_supported()
     );
 }
+
+#[test]
+fn rational_refresh_periods_are_exact() {
+    use std::time::Duration;
+
+    use super::rational_period;
+    // 59.94/119.88/239.76 Hz panels report these rationals; the
+    // integer rate floors them and the pacing grid drifts.
+    assert_eq!(
+        rational_period(60_000, 1001),
+        Some(Duration::from_nanos(16_683_333))
+    );
+    assert_eq!(
+        rational_period(120_000, 1001),
+        Some(Duration::from_nanos(8_341_666))
+    );
+    assert_eq!(
+        rational_period(240_000, 1001),
+        Some(Duration::from_nanos(4_170_833))
+    );
+    assert_eq!(
+        rational_period(60, 1),
+        Some(Duration::from_nanos(16_666_666))
+    );
+    assert_eq!(rational_period(0, 1001), None);
+    assert_eq!(rational_period(60_000, 0), None);
+    assert_eq!(rational_period(0, 0), None);
+    // Not display modes: 1 Hz, 100 kHz, and the u32 extremes.
+    assert_eq!(rational_period(1, 1), None);
+    assert_eq!(rational_period(100_000, 1), None);
+    assert_eq!(rational_period(u32::MAX, 1), None);
+    assert_eq!(rational_period(1, u32::MAX), None);
+}
+
+#[test]
+fn exact_period_beats_the_integer_clamp() {
+    use std::time::Duration;
+
+    use super::period_or;
+    let exact = Duration::from_nanos(16_683_333);
+    assert_eq!(period_or(Some(exact), 59), exact);
+    // Even below the 30 Hz floor: the exact rate is validated.
+    assert_eq!(
+        period_or(Some(Duration::from_millis(50)), 0),
+        Duration::from_millis(50)
+    );
+    assert_eq!(period_or(None, 60), Duration::from_secs_f64(1.0 / 60.0));
+    assert_eq!(period_or(None, 0), Duration::from_secs_f64(1.0 / 30.0));
+    assert_eq!(period_or(None, 24), Duration::from_secs_f64(1.0 / 30.0));
+}
