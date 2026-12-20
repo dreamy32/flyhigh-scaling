@@ -51,6 +51,17 @@ impl Panel {
     pub(super) fn sources_page(&self, cx: &mut Context<Self>) -> Div {
         let t = theme(cx);
         let mode = self.app.prefs.mode;
+        // The status line truncates; a session warning (frames going
+        // through system memory) gets a notice of its own, once
+        // however many sessions share it.
+        let mut warnings: Vec<String> = Vec::new();
+        for session in self.app.sessions.values() {
+            if let Some(warning) = session.warning()
+                && !warnings.contains(&warning)
+            {
+                warnings.push(warning);
+            }
+        }
         page()
             .gap(px(20.))
             .children(self.app.engine_error.clone().map(|error| notice(error, &t)))
@@ -61,6 +72,7 @@ impl Panel {
                     .map(|error| notice(error, &t)),
             )
             .children(self.app.source_error.clone().map(|error| notice(error, &t)))
+            .children(warnings.into_iter().map(|warning| notice(warning, &t)))
             .child(match mode {
                 Mode::Applications => self.applications(cx),
                 Mode::Monitors => self.monitors(cx),

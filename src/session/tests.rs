@@ -85,6 +85,7 @@ fn live_capture_presents_midpoints() {
                     )),
                     engine.clone(),
                     smoke_generation(),
+                    None,
                 ),
             )
         })
@@ -203,6 +204,7 @@ fn invalid_source_records_capture_error() {
         Arc::default(),
         engine,
         Generation::default(),
+        None,
     );
     let log = std::path::Path::new(&home).join("FlyHighScaling/logs/flyhighscaling.jsonl");
     let until = Instant::now() + Duration::from_secs(5);
@@ -388,6 +390,7 @@ fn live_camera_warp_turns_presented_frames() {
             camera_warp: true,
             ..smoke_generation()
         },
+        None,
     );
     let seconds = std::env::var("FLYHIGHSCALING_SMOKE_SECONDS")
         .ok()
@@ -883,6 +886,7 @@ fn pipeline_lag_on_screen() {
             },
             ..Generation::default()
         },
+        None,
     );
     thread::sleep(Duration::from_secs(3));
     let seen = watch(6);
@@ -1019,6 +1023,7 @@ fn new_settings_rebuild_the_stream_in_the_running_session() {
         Arc::default(),
         engine,
         generation,
+        None,
     );
     let generated = || session.shared.state.lock().unwrap().generated;
     let error = || session.shared.state.lock().unwrap().error.clone();
@@ -1209,6 +1214,7 @@ fn live_path_costs_at_1080p() {
         Arc::default(),
         engine,
         generation,
+        None,
     );
     let error = || session.shared.state.lock().unwrap().error.clone();
     let mut at = Instant::now();
@@ -1474,6 +1480,7 @@ fn the_crosshair_of_a_captured_game_is_found() {
         Arc::default(),
         crate::test_support::engine(),
         generation,
+        None,
     );
     let mut found = Vec::new();
     let mut play = |cross: bool, frames: std::ops::Range<i32>| {
@@ -1557,6 +1564,7 @@ fn an_animation_beside_the_game_is_not_its_frame() {
         Arc::default(),
         crate::test_support::engine(),
         Generation::default(),
+        None,
     );
     let start = Instant::now();
     let mut seconds = Vec::new();
@@ -1631,6 +1639,7 @@ fn a_session_is_recorded() {
         Arc::default(),
         crate::test_support::engine(),
         Generation::default(),
+        None,
     );
     crate::recording::set(false);
     let started = Instant::now();

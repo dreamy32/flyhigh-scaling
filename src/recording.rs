@@ -382,6 +382,16 @@ impl Second {
     }
 }
 
+fn capture_adapter(shared: &Shared) -> Value {
+    shared.capture_adapter().map_or(Value::Null, |adapter| {
+        json!({
+            "name": adapter.name,
+            "selector": adapter.selector,
+            "luid": adapter.luid,
+        })
+    })
+}
+
 struct Writer {
     open: PathBuf,
     frames: Frames,
@@ -409,6 +419,9 @@ impl Writer {
                 .unwrap_or_default()
                 .as_millis() as u64,
             "source": computer::source(target, name),
+            // Capture starts after the writer, so this is usually
+            // still unknown here; run() fills it in before packing.
+            "capture_adapter": capture_adapter(shared),
             "settings": settings,
             "computer": computer::facts(),
         });
@@ -461,10 +474,29 @@ impl Writer {
         if lost > 0 {
             shared.log("warn", "recording.lost", format!("{lost} moments"));
         }
+        self.note_capture_adapter(shared);
         pack(
             &self.open,
             shared.failed() || recorder.elapsed().as_secs_f64() >= SHORTEST,
         )
+    }
+
+    fn note_capture_adapter(&self, shared: &Shared) {
+        let adapter = capture_adapter(shared);
+        if adapter.is_null() {
+            return;
+        }
+        let path = self.open.join("session.json");
+        let Some(mut facts) = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        else {
+            return;
+        };
+        facts["capture_adapter"] = adapter;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&facts) {
+            let _ = fs::write(&path, bytes);
+        }
     }
 
     fn second(&mut self, shared: &Shared, now: f64, last: &Last, second: &Second) -> Result<()> {

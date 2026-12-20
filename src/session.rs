@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{
+    adapters::{self, AdapterInfo},
     capture::Target,
     diagnostics,
     framegen::{EngineInstallation, Held, PacerOptions, Request, Runtime, Stream, Warm},
@@ -43,6 +44,14 @@ pub(crate) fn preload(engine: &EngineInstallation) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Capture and generation picked different adapters: sharing may
+/// still work, but the driver can route frames through system memory.
+const DIFFERENT_GPU_WARNING: &str =
+    "capture and generation are on different GPUs; frames may go through system memory";
+/// Sharing actually failed and frames go through system memory now.
+const THROUGH_MEMORY_WARNING: &str = "could not share frames with the GPU; using system memory \
+                                      (slower) — check Settings > Engine GPU";
 
 const INCOMING: usize = 2;
 
@@ -268,6 +277,16 @@ pub(crate) struct Shared {
     crosshair: Mutex<Option<crate::crosshair::Shape>>,
     crosshair_changed: AtomicBool,
     through_memory: AtomicBool,
+    /// The engine GPU selector this session was started with
+    /// (`Preferences.gpu`; `None` is Automatic).
+    engine_gpu: Option<String>,
+    capture_adapter: Mutex<Option<AdapterInfo>>,
+    capture_adapter_noted: AtomicBool,
+    /// Capture and the chosen engine GPU are different adapters, as
+    /// far as the selector resolves; remembered so the soft warning
+    /// comes back when a harder one clears.
+    adapter_mismatch: AtomicBool,
+    warning: Mutex<Option<String>>,
     /// Desired output-pool cap, updated on live pacing changes and
     /// rebuilds; the worker and warp apply it to the pool they hold.
     /// Zero until the first stream sizes it.
@@ -392,6 +411,74 @@ fn content_of(generation: &Generation, plays_video: bool) -> Content {
 impl Shared {
     fn generation(&self) -> Generation {
         *self.generation.lock().unwrap()
+    }
+
+    /// The capture device's adapter, noted once a session however
+    /// many attempts starting capture took. An explicitly chosen
+    /// engine GPU on another adapter earns the soft warning here,
+    /// before any frame has had to prove it the slow way.
+    pub(crate) fn note_capture_adapter(&self, adapter: Option<AdapterInfo>) {
+        if self.capture_adapter_noted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(adapter) = adapter else {
+            self.log(
+                "warn",
+                "capture.adapter",
+                "unknown: the capture device has no DXGI adapter",
+            );
+            return;
+        };
+        self.log(
+            "info",
+            "capture.adapter",
+            format!("{} ({}; {})", adapter.name, adapter.selector, adapter.luid),
+        );
+        let mismatch = self.engine_gpu.as_deref().is_some_and(|selector| {
+            adapters::on_different_gpu(Some(selector), &adapter.luid, &adapters::list())
+        });
+        self.adapter_mismatch.store(mismatch, Ordering::Relaxed);
+        *self.capture_adapter.lock().unwrap() = Some(adapter);
+        if mismatch {
+            self.log(
+                "warn",
+                "capture.adapter_mismatch",
+                format!(
+                    "engine GPU {} is not the capture adapter",
+                    self.engine_gpu.as_deref().unwrap_or_default()
+                ),
+            );
+            let mut warning = self.warning.lock().unwrap();
+            if warning.is_none() {
+                *warning = Some(DIFFERENT_GPU_WARNING.into());
+            }
+        }
+    }
+
+    pub(crate) fn capture_adapter(&self) -> Option<AdapterInfo> {
+        self.capture_adapter.lock().unwrap().clone()
+    }
+
+    pub(crate) fn warning(&self) -> Option<String> {
+        self.warning.lock().unwrap().clone()
+    }
+
+    /// Sharing with the GPU failed and frames go through system
+    /// memory: the hard warning replaces the soft one.
+    fn warn_through_memory(&self) {
+        *self.warning.lock().unwrap() = Some(THROUGH_MEMORY_WARNING.into());
+    }
+
+    /// Sharing works again (a rebuild retried it): drop the hard
+    /// warning, keeping the soft one while the adapters still differ.
+    fn clear_through_memory_warning(&self) {
+        let mut warning = self.warning.lock().unwrap();
+        if warning.as_deref() == Some(THROUGH_MEMORY_WARNING) {
+            *warning = self
+                .adapter_mismatch
+                .load(Ordering::Relaxed)
+                .then(|| DIFFERENT_GPU_WARNING.into());
+        }
     }
 
     fn new_playback(&self, runtime: &Arc<Runtime>) -> anyhow::Result<()> {
@@ -1585,6 +1672,7 @@ impl Worker<'_> {
                         format!("{error:#}"),
                     );
                     self.outputs_failed = true;
+                    self.shared.warn_through_memory();
                 }
             }
             // Stream::new is already warmed up, so the CPU path can
@@ -1658,6 +1746,7 @@ impl Worker<'_> {
                 );
                 side.outputs = None;
                 self.outputs_failed = true;
+                self.shared.warn_through_memory();
             }
         }
     }
@@ -1669,10 +1758,18 @@ impl Worker<'_> {
         match side.stream.as_mut().unwrap().import_d3d11(frame.handle()) {
             Ok(slot) => {
                 side.imported.insert(frame.id, slot);
+                self.shared.through_memory.store(false, Ordering::Relaxed);
+                // A rebuild after fixing the GPU choice retries the
+                // import; success retires the hard warning, unless
+                // the output pool is still downloading every mid.
+                if !self.outputs_failed {
+                    self.shared.clear_through_memory_warning();
+                }
             }
             Err(error) => {
                 side.no_import = true;
                 self.shared.through_memory.store(true, Ordering::Relaxed);
+                self.shared.warn_through_memory();
                 self.shared
                     .log("warn", "capture.no_import", format!("{error:#}"));
             }
@@ -1844,6 +1941,7 @@ impl Worker<'_> {
                             .log("warn", "generation.outputs_failed", format!("{error:#}"));
                         side.outputs = None;
                         self.outputs_failed = true;
+                        self.shared.warn_through_memory();
                         Queued::NoTexture
                     }
                 };
@@ -2068,6 +2166,7 @@ impl Session {
         debug: Arc<AtomicBool>,
         engine: EngineInstallation,
         generation: Generation,
+        gpu: Option<String>,
     ) -> Self {
         static SESSION_ID: AtomicU64 = AtomicU64::new(1);
         let id = SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -2100,6 +2199,7 @@ impl Session {
             }),
             target: Some(target),
             plays_video,
+            engine_gpu: gpu.clone(),
             started: Some(Instant::now()),
             trace_folder: std::env::var_os("FLYHIGHSCALING_PACER_TRACE").map(Into::into),
             recorder: Recorder::start().map(Arc::new),
@@ -2109,14 +2209,16 @@ impl Session {
             "info",
             "session.started",
             format!(
-                "{target:?}; FlyHigh {}; preview={preview}; tearing={tearing}",
-                engine.version
+                "{target:?}; FlyHigh {}; preview={preview}; tearing={tearing}; engine GPU {}",
+                engine.version,
+                gpu.as_deref().unwrap_or("automatic")
             ),
         );
         crate::recording::write(
             shared.clone(),
             serde_json::json!({
                 "generation": generation,
+                "engine_gpu": gpu,
                 "preview": preview,
                 "tearing": tearing,
                 "uncapped": present::uncapped(),
@@ -2230,6 +2332,10 @@ impl Session {
         self.shared.live_cost()
     }
 
+    pub(crate) fn warning(&self) -> Option<String> {
+        self.shared.warning()
+    }
+
     pub(crate) fn status(&self) -> String {
         let state = self.shared.state.lock().unwrap();
         if let Some(error) = &state.error {
@@ -2243,6 +2349,9 @@ impl Session {
                 let mut status = format!("{} × {}   {}", frame.width, frame.height, state.status());
                 if let Some(load) = self.shared.overloaded() {
                     status += &format!("   GPU at {:.0}%: cap the game's FPS", load * 100.);
+                }
+                if let Some(warning) = self.shared.warning() {
+                    status += &format!("   {warning}");
                 }
                 status
             }

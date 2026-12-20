@@ -35,6 +35,7 @@ use windows_capture::{
 };
 
 use crate::{
+    adapters,
     crosshair::Watch,
     gpu_frames::{self, Accepted, Frames, GpuFrame},
     pacing::host_ms,
@@ -463,6 +464,11 @@ impl GraphicsCaptureApiHandler for Receiver {
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
+        // Windows Capture made this device on the default adapter,
+        // whatever GPU generation was told to use; note which one it
+        // is so a mismatch is named instead of paid for silently.
+        let shared = ctx.flags;
+        shared.note_capture_adapter(adapters::device_adapter(&ctx.device));
         Ok(Self {
             frames: None,
             gpu_path: std::env::var_os("FLYHIGHSCALING_CPU_CAPTURE").is_none(),
@@ -471,7 +477,7 @@ impl GraphicsCaptureApiHandler for Receiver {
             crosshair: None,
             crosshair_failed: false,
             clock: SourceClock::default(),
-            shared: ctx.flags,
+            shared,
             staging: None,
             last_zones: None,
             last_frame: None,

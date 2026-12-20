@@ -345,6 +345,7 @@ impl FlyHighScaling {
                     self.debug.clone(),
                     engine.clone(),
                     generation,
+                    self.prefs.gpu.clone(),
                 )
             });
         }

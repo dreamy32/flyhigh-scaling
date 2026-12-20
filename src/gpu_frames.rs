@@ -113,21 +113,51 @@ impl GpuFrame {
         }
     }
 
+    /// Read the frame back through system memory. The staging texture
+    /// lives on the frame's own device, so the copy stays on the
+    /// adapter that holds the frame instead of crossing to whichever
+    /// adapter a fresh default device would land on; the frame's own
+    /// texture is the source, no shared handle needs opening. One
+    /// reader is cached process-wide and the mutex is held across
+    /// copy and map, so two reads never share the staging texture
+    /// mid-flight.
     pub(crate) fn read(&self) -> Result<Arc<[u8]>> {
-        struct Reader(ID3D11Device1, ID3D11DeviceContext);
+        struct Reader {
+            device: ID3D11Device,
+            context: ID3D11DeviceContext,
+            staging: Option<((u32, u32), ID3D11Texture2D)>,
+        }
         unsafe impl Send for Reader {}
         static READER: OnceLock<Mutex<Option<Reader>>> = OnceLock::new();
         let mut reader = READER.get_or_init(Mutex::default).lock().unwrap();
-        if reader.is_none() {
-            let (device, context) = hardware_device()?;
-            *reader = Some(Reader(device.cast()?, context));
+        if reader
+            .as_ref()
+            .is_none_or(|reader| !self.on(&reader.device))
+        {
+            let context = unsafe { self.device.GetImmediateContext()? };
+            // The capture and present threads queue on this same
+            // immediate context; let the runtime serialise us.
+            if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = multithread.SetMultithreadProtected(true);
+                }
+            }
+            *reader = Some(Reader {
+                device: self.device.clone(),
+                context,
+                staging: None,
+            });
         }
-        let Reader(device, context) = reader.as_ref().unwrap();
-        let (width, height) = self.size;
-        unsafe {
-            let source: ID3D11Texture2D = self.open(device)?;
+        let reader = reader.as_mut().unwrap();
+        if reader
+            .staging
+            .as_ref()
+            .is_none_or(|(size, _)| *size != self.size)
+        {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
-            source.GetDesc(&mut desc);
+            unsafe {
+                self.texture.GetDesc(&mut desc);
+            }
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -136,12 +166,26 @@ impl GpuFrame {
                 ..desc
             };
             let mut staging = None;
-            device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-            let staging = staging.context("No readback texture")?;
-            context.CopyResource(&staging, &source);
+            unsafe {
+                reader
+                    .device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+            }
+            reader.staging = Some((self.size, staging.context("No readback texture")?));
+        }
+        let context = reader.context.clone();
+        let staging = reader.staging.as_ref().unwrap().1.clone();
+        let (width, height) = self.size;
+        let stride = width as usize * 4;
+        ensure!(stride > 0 && height > 0, "Empty GPU frame");
+        unsafe {
+            context.CopyResource(&staging, &self.texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let stride = width as usize * 4;
+            if mapped.pData.is_null() || (mapped.RowPitch as usize) < stride {
+                context.Unmap(&staging, 0);
+                anyhow::bail!("Invalid readback row pitch");
+            }
             let mut pixels = vec![0_u8; stride * height as usize];
             for (row, output) in pixels.chunks_exact_mut(stride).enumerate() {
                 let input = mapped
