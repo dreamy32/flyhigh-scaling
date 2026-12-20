@@ -34,8 +34,10 @@ Goal: minimum felt input lag. Interpolation cannot beat one source interval
   30 presents; diagnostics/logging moved off the present thread.
 - Warp waits at most 0.5 ms for the GENERATION lock (was 4 ms) in the
   present thread; generator thread raised to HIGHEST.
-- Cadence hold capped at 3 ms (was 6) and released via condvar timeout
-  instead of `thread::sleep`, which can floor at ~15.6 ms.
+- Cadence hold released via condvar timeout instead of `thread::sleep`,
+  which can floor at ~15.6 ms. (Capping the hold at 3 ms was tried and
+  reverted: even pacing is opt-in and needs a full refresh quantum, as
+  its tests show.)
 - Serve re-checks each request's deadline inside the batch; expired
   in-betweens are no longer generated ahead of the newest pair.
 - GPU priority applies both mechanisms in both directions and returns to

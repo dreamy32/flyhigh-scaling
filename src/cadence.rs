@@ -5,7 +5,10 @@ const WARM: usize = 24;
 const SAME_MS: f64 = 0.5;
 const STALL_MS: f64 = 250.0;
 const ENVELOPE: f64 = 0.9;
-const MAX_HOLD_MS: f64 = 3.0;
+// Even pacing is an opt-in smoothness trade: the hold must be able to
+// reach a full refresh quantum or the grid it exists to make breaks
+// (cadence tests). Latency modes do not enable it.
+const MAX_HOLD_MS: f64 = 6.0;
 const MAX_HOLD_SHARE: f64 = 0.35;
 const MAX_SPREAD_SHARE: f64 = 0.45;
 
