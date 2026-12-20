@@ -975,7 +975,7 @@ impl Panel {
         else {
             return;
         };
-        let scale = crate::gpu_cost::auto_scale(cost, 60.);
+        let scale = crate::gpu_cost::auto_scale(cost, 60., self.asked_factor().unwrap_or(2));
         crate::gpu_priority::set_slow_gpu(scale < 100);
         if self.app.sessions.is_empty() {
             crate::gpu_cost::set_auto_scale(scale);
@@ -1001,7 +1001,12 @@ impl Panel {
             return;
         }
         let now = crate::gpu_cost::auto_scale_now();
-        let wanted = crate::gpu_cost::auto_scale_live(cost, now, fps);
+        let factor = self
+            .app
+            .prefs
+            .generation
+            .ceiling(crate::gpu_cost::main_refresh());
+        let wanted = crate::gpu_cost::auto_scale_live(cost, now, fps, factor);
         if wanted == now {
             self.auto_votes = None;
             return;

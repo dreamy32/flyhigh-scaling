@@ -51,7 +51,7 @@ pub(crate) fn fit(cost: Cost, asked: u32, source_fps: f32) -> Fit {
 
 const FIXED_SHARE: f32 = 0.3;
 const AUTO_SHARE: f32 = 0.5;
-const AUTO_SCALES: [u32; 3] = [100, 75, 50];
+const AUTO_SCALES: [u32; 5] = [100, 75, 50, 35, 25];
 
 pub(crate) fn at_scale(full: Cost, percent: u32) -> Cost {
     let s = percent.clamp(1, 100) as f32 / 100.;
@@ -76,28 +76,32 @@ pub(crate) fn from_scale(cost: Cost, percent: u32) -> Cost {
     }
 }
 
-pub(crate) fn auto_scale(full: Cost, fps: f32) -> u32 {
-    auto_scale_within(full, fps, AUTO_SHARE)
+pub(crate) fn auto_scale(full: Cost, fps: f32, factor: u32) -> u32 {
+    auto_scale_within(full, fps, factor, AUTO_SHARE)
 }
 
-pub(crate) fn auto_scale_live(cost: Cost, percent: u32, fps: f32) -> u32 {
+pub(crate) fn auto_scale_live(cost: Cost, percent: u32, fps: f32, factor: u32) -> u32 {
     let fps = fps.min(120.);
     let full = from_scale(cost, percent);
-    let fits = auto_scale_within(full, fps, AUTO_SHARE);
+    let fits = auto_scale_within(full, fps, factor, AUTO_SHARE);
     if fits >= percent {
-        auto_scale_within(full, fps, AUTO_SHARE * 0.8).max(percent)
+        auto_scale_within(full, fps, factor, AUTO_SHARE * 0.8).max(percent)
     } else {
         fits
     }
 }
 
-fn auto_scale_within(full: Cost, fps: f32, share: f32) -> u32 {
+fn auto_scale_within(full: Cost, fps: f32, factor: u32, share: f32) -> u32 {
     let room = BUDGET * 1000. / fps.max(1.) * share;
+    // A pair is not pair+one mid: at x8 the batch is pair+7 mids,
+    // and budgeting for one mid leaves Auto blind to the overload
+    // it exists to prevent.
+    let mids = factor.saturating_sub(1).max(1) as f32;
     AUTO_SCALES
         .into_iter()
         .find(|&percent| {
             let cost = at_scale(full, percent);
-            cost.pair_ms + cost.mid_ms <= room
+            cost.pair_ms + cost.mid_ms * mids <= room
         })
         .unwrap_or(AUTO_SCALES[AUTO_SCALES.len() - 1])
 }
@@ -272,14 +276,17 @@ mod tests {
     #[test]
     fn auto_scale_keeps_the_size_a_gpu_affords() {
         let cost = |pair_ms, mid_ms| Cost { pair_ms, mid_ms };
-        assert_eq!(auto_scale(cost(2.2, 0.38), 60.), 100);
-        assert_eq!(auto_scale(cost(4.2, 1.0), 60.), 100);
-        assert_eq!(auto_scale(cost(8.0, 1.6), 60.), 75);
-        assert_eq!(auto_scale(cost(11.6, 2.9), 60.), 50);
-        assert_eq!(auto_scale(cost(37.7, 7.2), 60.), 50);
-        assert_eq!(auto_scale(cost(11.6, 2.9), 30.), 100);
-        assert_eq!(auto_scale(cost(16.0, 4.0), 30.), 75);
-        assert_eq!(auto_scale(cost(16.0, 4.0), 60.), 50);
+        assert_eq!(auto_scale(cost(2.2, 0.38), 60., 2), 100);
+        assert_eq!(auto_scale(cost(4.2, 1.0), 60., 2), 100);
+        assert_eq!(auto_scale(cost(8.0, 1.6), 60., 2), 75);
+        assert_eq!(auto_scale(cost(11.6, 2.9), 60., 2), 50);
+        assert_eq!(auto_scale(cost(37.7, 7.2), 60., 2), 25);
+        assert_eq!(auto_scale(cost(11.6, 2.9), 30., 2), 100);
+        assert_eq!(auto_scale(cost(16.0, 4.0), 30., 2), 75);
+        assert_eq!(auto_scale(cost(16.0, 4.0), 60., 2), 25);
+        // The factor is part of the batch: x8 budgets seven mids.
+        assert_eq!(auto_scale(cost(5.0, 1.0), 30., 8), 50);
+        assert_eq!(auto_scale(cost(5.0, 1.0), 30., 2), 100);
         let half = at_scale(cost(10., 2.), 50);
         assert!((half.pair_ms - 4.75).abs() < 1e-4 && (half.mid_ms - 0.95).abs() < 1e-4);
         let back = from_scale(half, 50);
@@ -289,14 +296,14 @@ mod tests {
     #[test]
     fn auto_scale_follows_a_running_session_with_room_to_spare() {
         let cost = |pair_ms, mid_ms| Cost { pair_ms, mid_ms };
-        assert_eq!(auto_scale_live(cost(9.0, 1.5), 100, 60.), 75);
+        assert_eq!(auto_scale_live(cost(9.0, 1.5), 100, 60., 2), 75);
         let just = at_scale(cost(10.0, 0.6), 50);
-        assert_eq!(auto_scale(cost(10.0, 0.6), 60.), 75);
+        assert_eq!(auto_scale(cost(10.0, 0.6), 60., 2), 75);
         assert_eq!(auto_scale_live(just, 50, 60.), 50);
         let light = at_scale(cost(4.0, 0.8), 50);
         assert_eq!(auto_scale_live(light, 50, 60.), 100);
-        assert_eq!(auto_scale_live(cost(9.0, 1.5), 100, 30.), 100);
-        assert_eq!(auto_scale_live(cost(1.6, 1.2), 100, 227.), 100);
+        assert_eq!(auto_scale_live(cost(9.0, 1.5), 100, 30., 2), 100);
+        assert_eq!(auto_scale_live(cost(1.6, 1.2), 100, 227., 2), 100);
     }
 
     #[test]
