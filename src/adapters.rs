@@ -40,7 +40,9 @@ pub(crate) fn colour(monitor: isize) -> Option<(i32, u32)> {
             let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else {
                 break;
             };
-            let desc = unsafe { output.GetDesc() }.ok()?;
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
             if desc.Monitor.0 as isize == monitor {
                 let output: IDXGIOutput6 = output.cast().ok()?;
                 let desc = unsafe { output.GetDesc1() }.ok()?;

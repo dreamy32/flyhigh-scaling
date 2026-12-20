@@ -33,6 +33,7 @@ struct Measured {
     // session, and PDH sampling every 250 ms forever is pure idle
     // cost; the sampler parks until a reader returns.
     last_read_ms: AtomicU64,
+    sampled_ms: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -60,6 +61,11 @@ pub(crate) fn start() {
 pub(crate) fn latest() -> Option<Sample> {
     let measured = measured();
     measured.last_read_ms.store(now_ms(), Ordering::Relaxed);
+    // A sample from before the sampler parked is not a reading;
+    // say so instead of gating decisions on stale load.
+    if now_ms().saturating_sub(measured.sampled_ms.load(Ordering::Relaxed)) > 750 {
+        return None;
+    }
     *measured.latest.lock().unwrap()
 }
 
@@ -80,12 +86,23 @@ fn sample_forever(measured: &Measured) {
         return;
     };
     gpu.collect();
+    let mut parked = true;
     loop {
         thread::sleep(PERIOD);
         if now_ms().saturating_sub(measured.last_read_ms.load(Ordering::Relaxed)) > 2_000 {
+            parked = true;
             continue;
         }
+        if parked {
+            // PDH rates average since the last collect; prime one
+            // and wait a period, or the first published load is
+            // the parked hours averaged in.
+            gpu.collect();
+            thread::sleep(PERIOD);
+            parked = false;
+        }
         gpu.collect();
+        measured.sampled_ms.store(now_ms(), Ordering::Relaxed);
         let (gpu_all, vram_all) = gpu.adapter();
         *measured.latest.lock().unwrap() = Some(Sample {
             gpu: gpu.engines(),

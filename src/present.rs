@@ -339,6 +339,7 @@ pub(crate) fn run(
     );
     let mut shown: Option<(usize, u64)> = None;
     let mut current: Option<(Picture, bool)> = None;
+    let mut stream_generation = shared.stream_generation();
     let mut visible = preview;
     let mut message = MSG::default();
     let mut check_layout = Instant::now();
@@ -410,7 +411,13 @@ pub(crate) fn run(
                     // (60 -> 360 Hz on the same monitor): re-read it
                     // on every bounds check, or polling ticks and the
                     // pacer keep the old period for the whole session.
-                    let new_hz = target.refresh_hz();
+                    // 0 is a failed query mid mode-change, not a
+                    // refresh rate; keep the old one until a real
+                    // value reads back.
+                    let new_hz = match target.refresh_hz() {
+                        0 => hz,
+                        read => read,
+                    };
                     if bounds != new_bounds || new_hz != hz {
                         let hz_changed = new_hz != hz;
                         hz = new_hz;
@@ -524,6 +531,13 @@ pub(crate) fn run(
         }
         if shared.stopped() {
             break;
+        }
+        // A rebuild kills the stream current came from; warping it
+        // into the new stream can address another frame's slot.
+        if shared.stream_generation() != stream_generation {
+            stream_generation = shared.stream_generation();
+            current = None;
+            shown = None;
         }
         let now = Instant::now();
         if !preview && visible && shared.failed() {

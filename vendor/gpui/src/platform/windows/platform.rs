@@ -268,7 +268,9 @@ impl WindowsPlatform {
                     let mut visible = false;
                     for hwnd in all_windows.read().iter() {
                         unsafe {
-                            if IsWindowVisible(hwnd.as_raw()).as_bool() {
+                            if IsWindowVisible(hwnd.as_raw()).as_bool()
+                                && !IsIconic(hwnd.as_raw()).as_bool()
+                            {
                                 visible = true;
                                 let _ =
                                     RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);

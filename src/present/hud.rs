@@ -546,6 +546,7 @@ impl Painter {
                                 Ok(painted) => {
                                     let mut hash =
                                         u64::from(painted.width) << 32 | u64::from(painted.height);
+                                    hash ^= u64::from(painted.left) << 16 | u64::from(painted.top);
                                     for byte in &painted.pixels {
                                         hash =
                                             (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);

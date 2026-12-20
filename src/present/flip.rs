@@ -402,7 +402,10 @@ impl VBlank {
         // on an unphased timer.
         if waited {
             self.failures = 0;
-        } else if self.output.is_some() {
+        } else {
+            // Including output == None: enumeration can fail at
+            // creation (driver reset) and must not park the
+            // session on an unphased timer for good.
             self.failures += 1;
             if self.failures > 60 {
                 *self = Self::new(self.monitor);

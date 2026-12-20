@@ -332,6 +332,7 @@ impl Panel {
                     cx.notify();
                     return;
                 }
+                panel.app.engine_error = None;
                 panel.app.set_enabled(true);
                 cx.notify();
             });

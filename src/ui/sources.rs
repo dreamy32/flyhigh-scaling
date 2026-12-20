@@ -605,16 +605,31 @@ impl Panel {
                     |own, value| own.warp_fov = value,
                     cx,
                 ));
-                game.push(self.own_row(
-                    "app-mouse-path",
+                if effective.camera_warp && !effective.warp_only() {
+                    game.push(self.own_row(
+                        "app-mouse-path",
                     "New frames follow the mouse",
                     "Each new frame is drawn from where the mouse had turned the camera at its own moment. Shows below about 40 fps.",
                     (own.mouse_path, g.mouse_path),
                     &[(true, "On"), (false, "Off")],
-                    |own, value| own.mouse_path = value,
-                    cx,
-                ));
+                        |own, value| own.mouse_path = value,
+                        cx,
+                    ));
+                }
             }
+        }
+        if matches!(effective.content, Content::Video | Content::Anime) && effective.warp_only() {
+            // Warp only needs its field of view whatever the
+            // content says, as on the global page.
+            game.push(self.own_row(
+                "app-fov",
+                "Game field of view",
+                "The game's horizontal field of view, for the camera warp.",
+                (own.warp_fov, g.warp_fov),
+                &[(90, "90°"), (103, "103°"), (106, "106°"), (120, "120°")],
+                |own, value| own.warp_fov = value,
+                cx,
+            ));
         }
         let section = |title: &'static str| {
             div()

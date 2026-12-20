@@ -285,6 +285,9 @@ struct State {
     game: bool,
     warp_only: bool,
     pushed: Option<Picture>,
+    // Frame sequence for the recording; its own counter, so
+    // clearing latest on rebuild does not restart the numbering.
+    sequence: u64,
     generated: u64,
     error: Option<String>,
 }
@@ -343,6 +346,7 @@ pub(crate) struct Shared {
     /// comes back when a harder one clears.
     adapter_mismatch: AtomicBool,
     warning: Mutex<Option<String>>,
+    hdr: AtomicBool,
     /// Desired output-pool cap, updated on live pacing changes and
     /// rebuilds; the worker and warp apply it to the pool they hold.
     /// Zero until the first stream sizes it.
@@ -427,7 +431,9 @@ impl Side {
         // (alt-tab, a stalled game): feeding seconds of desktop
         // mouse into the stream poisons calibration and costs
         // thousands of FFI calls under the locks.
-        let recent = Instant::now() - Duration::from_millis(100);
+        let recent = Instant::now()
+            .checked_sub(Duration::from_millis(100))
+            .unwrap_or_else(Instant::now);
         let motion = if fresh {
             Vec::new()
         } else {
@@ -552,7 +558,18 @@ impl Shared {
     }
 
     pub(crate) fn warning(&self) -> Option<String> {
-        self.warning.lock().unwrap().clone()
+        // Priority: through-memory and different-GPU warnings live
+        // in the slot; HDR is the fallback, so it never blocks or
+        // is lost behind them.
+        self.warning
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| self.hdr.load(Ordering::Relaxed).then(|| HDR_WARNING.into()))
+    }
+
+    pub(crate) fn stream_generation(&self) -> u64 {
+        self.stream_generation.load(Ordering::Acquire)
     }
 
     /// Sharing with the GPU failed and frames go through system
@@ -885,7 +902,8 @@ impl Shared {
     pub(crate) fn capture(&self, width: u32, height: u32, arrived: Instant, pixels: Pixels) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.metrics.distinct.record(Instant::now());
-        let sequence = state.latest.as_ref().map_or(1, |frame| frame.sequence + 1);
+        state.sequence += 1;
+        let sequence = state.sequence;
         let picture = Picture {
             sequence,
             width,
@@ -2782,10 +2800,7 @@ impl Session {
                 format!("colour space {space}, {bits} bits per colour"),
             );
             if space == 12 {
-                let mut warning = shared.warning.lock().unwrap();
-                if warning.is_none() {
-                    *warning = Some(HDR_WARNING.into());
-                }
+                shared.hdr.store(true, Ordering::Relaxed);
             }
         }
         shared.log(
