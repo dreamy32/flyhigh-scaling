@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -69,6 +70,7 @@ impl FlyHighScaling {
             source_error: None,
             sessions: HashMap::new(),
             started: HashMap::new(),
+            restarts: HashMap::new(),
             active_apps: HashMap::new(),
         };
         app.refresh();
@@ -303,7 +305,19 @@ impl FlyHighScaling {
             }
         };
         let started = &mut self.started;
+        let restarts = &mut self.restarts;
         self.sessions.retain(|target, session| {
+            // A dead session (device lost, sleep, resize error) used
+            // to stay in the map forever: wanted never changed, so
+            // reconcile never restarted it. Drop it and retry with
+            // backoff; a healthy session clears its failure count.
+            if session.failed() {
+                let failures = restarts.get(target).map_or(0, |(n, _)| *n) + 1;
+                let delay = Duration::from_millis((500_u64 << failures.min(4)).min(8_000));
+                restarts.insert(*target, (failures, Instant::now() + delay));
+                started.remove(target);
+                return false;
+            }
             let keep = match (started.get(target), wanted.get(target)) {
                 (Some(had), Some(want)) if had == want => true,
                 (Some(had), Some(want)) if had.live_change(want) => {
@@ -335,7 +349,16 @@ impl FlyHighScaling {
             }
             keep
         });
+        self.restarts
+            .retain(|target, _| wanted.contains_key(target));
         for (target, generation) in wanted {
+            if self
+                .restarts
+                .get(&target)
+                .is_some_and(|(_, at)| Instant::now() < *at)
+            {
+                continue;
+            }
             self.sessions.entry(target).or_insert_with(|| {
                 started.insert(target, generation);
                 Session::start(
