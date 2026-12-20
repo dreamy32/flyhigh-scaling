@@ -473,7 +473,10 @@ fn bundle_in(
         "files": inventory,
         "notes": notes,
     });
-    let mut manifest = serde_json::to_vec_pretty(&manifest)?;
+    // Redact the serialized manifest whole: fields added later
+    // must not leak a home path by being forgotten here.
+    let manifest = redact(&serde_json::to_string_pretty(&manifest)?, home);
+    let mut manifest = manifest.into_bytes();
     manifest.push(b'\n');
 
     // Two bundles in the same second get distinct names rather
@@ -544,6 +547,9 @@ fn redact(text: &str, home: &str) -> String {
         return text.to_owned();
     }
     let mut spellings = vec![
+        // Plain, JSON-escaped, and JSON-inside-JSON (a log line
+        // quoting engine JSON with a path in it).
+        home.replace('\\', "\\\\\\\\"),
         home.replace('\\', "\\\\"),
         home.to_owned(),
         home.replace('\\', "/"),
@@ -865,12 +871,25 @@ impl Writer {
     fn open(shared: &Shared, settings: Value) -> Result<Self> {
         let target = shared.target().context("no source")?;
         let name = computer::application(target);
-        let open = folder()?.join(format!(
-            "FlyHighScaling_{}_{}.{OPEN}",
+        // Two sessions of one app in the same second (two monitors,
+        // a fast restart) must not share a folder: create_dir, not
+        // create_dir_all, and suffix until it is ours alone.
+        let folder = folder()?;
+        let stem = format!(
+            "FlyHighScaling_{}_{}",
             name.trim_end_matches(".exe"),
             computer::local_time()
-        ));
-        fs::create_dir_all(&open)?;
+        );
+        let mut open = folder.join(format!("{stem}.{OPEN}"));
+        for extra in 2.. {
+            match fs::create_dir(&open) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open = folder.join(format!("{stem}_{extra}.{OPEN}"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let facts = json!({
             "version": 2,
             "app": env!("CARGO_PKG_VERSION"),
@@ -957,7 +976,12 @@ impl Writer {
         };
         facts["capture_adapter"] = adapter;
         if let Ok(bytes) = serde_json::to_vec_pretty(&facts) {
-            let _ = fs::write(&path, bytes);
+            // Atomic: a crash mid-write used to leave a truncated
+            // session.json, and pack then deleted the recording.
+            let partial = path.with_extension("json.part");
+            if fs::write(&partial, bytes).is_ok() {
+                let _ = fs::rename(&partial, &path);
+            }
         }
     }
 
@@ -1008,13 +1032,16 @@ impl Writer {
 }
 
 fn pack(open: &Path, keep: bool) -> Result<Option<PathBuf>> {
-    let facts: Option<Value> = fs::read(open.join("session.json"))
-        .ok()
-        .and_then(|facts| serde_json::from_slice(&facts).ok());
-    let Some(facts) = facts.filter(|_| keep) else {
+    if !keep {
         fs::remove_dir_all(open)?;
         return Ok(None);
-    };
+    }
+    // A damaged session.json must not delete a whole recording:
+    // salvage with synthesized facts, frames and seconds intact.
+    let facts: Value = fs::read(open.join("session.json"))
+        .ok()
+        .and_then(|facts| serde_json::from_slice(&facts).ok())
+        .unwrap_or_else(|| json!({"version": 2, "recovered": true}));
     let mut files: Vec<PathBuf> = fs::read_dir(open)?
         .flatten()
         .map(|entry| entry.path())
