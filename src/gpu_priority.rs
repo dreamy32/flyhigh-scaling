@@ -115,20 +115,27 @@ mod tests;
 /// the applied class is the maximum, Normal only when none remain.
 static WANTED: Mutex<Option<HashMap<u64, Class>>> = Mutex::new(None);
 
-/// Register `class` for `session`; returns the class to apply.
-pub(crate) fn want(session: u64, class: Class) -> Class {
+/// Register `class` for `session` and run `apply` with the
+/// arbitrated class while still holding the lock. Applying
+/// after unlocking let a fast toggle land a stale class (say
+/// Normal from a release) on top of a newer Realtime.
+pub(crate) fn want<T>(session: u64, class: Class, apply: impl FnOnce(Class) -> T) -> T {
     let mut wanted = WANTED.lock().unwrap();
     let wanted = wanted.get_or_insert_with(HashMap::new);
     wanted.insert(session, class);
-    wanted.values().copied().max().unwrap_or(Class::Normal)
+    apply(wanted.values().copied().max().unwrap_or(Class::Normal))
 }
 
-/// Drop `session`'s registration; returns the class to apply.
-pub(crate) fn release(session: u64) -> Class {
+/// Drop `session`'s registration and run `apply` with the
+/// arbitrated class under the same lock; see `want`.
+pub(crate) fn release<T>(session: u64, apply: impl FnOnce(Class) -> T) -> T {
     let mut wanted = WANTED.lock().unwrap();
-    let Some(wanted) = wanted.as_mut() else {
-        return Class::Normal;
+    let class = match wanted.as_mut() {
+        Some(wanted) => {
+            wanted.remove(&session);
+            wanted.values().copied().max().unwrap_or(Class::Normal)
+        }
+        None => Class::Normal,
     };
-    wanted.remove(&session);
-    wanted.values().copied().max().unwrap_or(Class::Normal)
+    apply(class)
 }

@@ -411,7 +411,10 @@ struct Side {
     imported: HashMap<u64, u32>,
     no_import: bool,
     outputs: Option<Outputs>,
-    mouse_read: u64,
+    /// `None` until the first drain: an empty hub also reports
+    /// cursor 0, and that must not make the first real batch
+    /// after startup look like stale backlog to discard.
+    mouse_read: Option<u64>,
     captured: Option<bool>,
 }
 
@@ -420,11 +423,11 @@ impl Side {
         let Some(stream) = self.stream.as_mut() else {
             return Ok(());
         };
-        let fresh = self.mouse_read == 0;
-        let (motion, read) = crate::mouse::since(self.mouse_read);
-        self.mouse_read = read;
+        let fresh = self.mouse_read.is_none();
+        let (motion, read) = crate::mouse::since(self.mouse_read.unwrap_or(0));
+        self.mouse_read = Some(read);
         // A fresh Side (session start, every rebuild/resize) has
-        // cursor 0: replaying the whole 3 s hub buffer into the new
+        // never read: replaying the whole 3 s hub buffer into the new
         // stream is thousands of FFI calls under GENERATION+side and
         // poisons calibration with stale motion. Start from now.
         // Motion older than a frame or two is a pause's backlog
@@ -596,7 +599,7 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         let polling = self.polling.load(Ordering::Relaxed);
         let options = pacer_options(
-            runtime.pacer_defaults(),
+            runtime.pacer_defaults()?,
             &state.pacing,
             content,
             polling,
@@ -1451,11 +1454,15 @@ impl Shared {
         let _gpu = GENERATION.lock();
         self.stream_generation.fetch_add(1, Ordering::AcqRel);
         *self.side.lock().unwrap() = Side::default();
-        let class = crate::gpu_priority::release(self.id);
-        if let Some(runtime) = self.runtime.get() {
-            let _ = runtime.set_gpu_priority(class == crate::gpu_priority::Class::Realtime);
-        }
-        let _ = crate::gpu_priority::set(class);
+        // Applied under the arbitration lock (see gpu_priority::want):
+        // applying after unlocking let a stale class land on top of
+        // a newer session's.
+        crate::gpu_priority::release(self.id, |class| {
+            if let Some(runtime) = self.runtime.get() {
+                let _ = runtime.set_gpu_priority(class == crate::gpu_priority::Class::Realtime);
+            }
+            let _ = crate::gpu_priority::set(class);
+        });
     }
 
     fn set_gpu_priority(&self, runtime: &Arc<Runtime>) {
@@ -1482,21 +1489,28 @@ impl Shared {
         // sessions: the engine class used to latch realtime
         // forever, and one session ending dropped the process
         // class under another still running.
-        let class = crate::gpu_priority::want(
+        // Both applies run under the arbitration lock, so a fast
+        // toggle cannot land a stale class over a newer one;
+        // logging stays outside it.
+        let (class, engine, process) = crate::gpu_priority::want(
             self.id,
             if realtime {
                 Class::Realtime
             } else {
                 Class::High
             },
+            |class| {
+                let engine = self
+                    .runtime
+                    .get()
+                    .map(|runtime| runtime.set_gpu_priority(class == Class::Realtime));
+                (class, engine, crate::gpu_priority::set(class))
+            },
         );
-        let realtime = class == Class::Realtime;
-        if let Some(runtime) = self.runtime.get()
-            && let Err(error) = runtime.set_gpu_priority(realtime)
-        {
+        if let Some(Err(error)) = engine {
             self.log("warn", "gpu.priority_failed", format!("FlyHigh: {error:#}"));
         }
-        match crate::gpu_priority::set(class) {
+        match process {
             Ok(()) => self.log("info", "gpu.priority", format!("{class:?}{why}")),
             Err(error) => self.log("warn", "gpu.priority_failed", format!("{class:?}: {error}")),
         }
@@ -2012,6 +2026,16 @@ impl Worker<'_> {
         self.outputs_retry_at = Some(Instant::now() + backoff);
     }
 
+    /// The pool proved itself (a queued mid, or a warp-only
+    /// preallocate: warp never queues). Merely making the pool
+    /// must not reset the count: make succeeding and then
+    /// preallocate/queue failing used to pin every retry at the
+    /// 2 s backoff forever instead of escalating.
+    fn note_outputs_ok(&mut self) {
+        self.outputs_failures = 0;
+        self.outputs_retry_at = None;
+    }
+
     fn drop_stream(&mut self, side: &mut Side) {
         *side = Side::default();
         self.shared.stream_generation.fetch_add(1, Ordering::AcqRel);
@@ -2067,8 +2091,6 @@ impl Worker<'_> {
         match Outputs::new(&self.runtime, size, device, cap) {
             Ok(outputs) => {
                 side.outputs = Some(outputs);
-                self.outputs_failures = 0;
-                self.outputs_retry_at = None;
             }
             Err(error) => {
                 self.shared.log(
@@ -2165,11 +2187,19 @@ impl Worker<'_> {
             (made, outputs.cap(), error)
         };
         match error {
-            None => self.shared.log(
-                "info",
-                "generation.outputs_pool",
-                format!("preallocated {made}/{cap} textures"),
-            ),
+            None => {
+                // Warp-only never queues a mid, so a clean
+                // preallocate is its proof; other modes reset on
+                // the first queued mid (see note_outputs_ok).
+                if generation.warp_only() {
+                    self.note_outputs_ok();
+                }
+                self.shared.log(
+                    "info",
+                    "generation.outputs_pool",
+                    format!("preallocated {made}/{cap} textures"),
+                )
+            }
             Some(error) if made > 0 => self.shared.log(
                 "warn",
                 "generation.outputs_pool",
@@ -2325,17 +2355,17 @@ impl Worker<'_> {
         let taken = outputs.take(stream)?;
         self.shared.note_pool(outputs);
         let Some((out, frame)) = taken else {
+            self.note_outputs_ok();
             return Ok(Queued::Exhausted);
         };
         if !stream.generate_into(t, out)? {
+            self.note_outputs_ok();
             return Ok(Queued::NotWritten);
         }
         let held = stream.held_output(out);
-        Ok(Queued::Sent {
-            frame,
-            held,
-            mark: outputs.mark()?,
-        })
+        let mark = outputs.mark()?;
+        self.note_outputs_ok();
+        Ok(Queued::Sent { frame, held, mark })
     }
 
     fn serve(&mut self, requests: Vec<Request>) -> anyhow::Result<()> {
@@ -2738,9 +2768,31 @@ impl Drop for TimerResolution {
     }
 }
 
+/// Sets the flag when the supervisor thread ends, however it
+/// ends: dropping a Session only asks it to stop, and the app
+/// must not start a replacement on the same target (two
+/// captures, two overlays, double VRAM) until this is set.
+struct Finished(Arc<AtomicBool>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Releases the stream even if the worker panics: a leaked
+/// GPU-priority registration would pin the process class.
+struct ReleaseStream(Arc<Shared>);
+
+impl Drop for ReleaseStream {
+    fn drop(&mut self) {
+        self.0.release_stream();
+    }
+}
+
 pub(crate) struct Session {
     shared: Arc<Shared>,
-    _timer: TimerResolution,
+    finished: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -2822,9 +2874,16 @@ impl Session {
                 "uncapped": present::uncapped(),
             }),
         );
+        let finished = Arc::new(AtomicBool::new(false));
         let supervisor = shared.clone();
+        let supervisor_finished = Finished(finished.clone());
 
         thread::spawn(move || {
+            // The timer guard lives here, not in Session: dropping
+            // the Session must not lower the resolution under a
+            // supervisor that is still tearing down.
+            let _timer = timer;
+            let _finished = supervisor_finished;
             let capture = match target.start(supervisor.clone()) {
                 Ok(capture) => capture,
                 Err(error) => {
@@ -2835,6 +2894,7 @@ impl Session {
             };
             let worker = supervisor.clone();
             let generator = thread::spawn(move || {
+                let _release = ReleaseStream(worker.clone());
                 let _mmcss = crate::mmcss::games();
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -2845,7 +2905,6 @@ impl Session {
                 if let Err(error) = worker.interpolate(&engine) {
                     worker.fail("engine.failed", format!("{error:#}"));
                 }
-                worker.release_stream();
             });
 
             if let Err(error) = present::run(target, &supervisor, preview, tearing, &debug, || {
@@ -2868,14 +2927,30 @@ impl Session {
             supervisor.log("info", "session.stopped", "Session ended");
         });
 
-        Self {
-            shared,
-            _timer: timer,
-        }
+        Self { shared, finished }
     }
 
     pub(crate) fn failed(&self) -> bool {
         self.shared.failed()
+    }
+
+    /// Ask the supervisor to stop without dropping the Session:
+    /// the app parks it in its dying list until `finished`.
+    pub(crate) fn stop(&self) {
+        self.shared.stop();
+    }
+
+    /// The supervisor thread has ended; only then may a new
+    /// session start on the same target.
+    pub(crate) fn finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Alive with frames and no error: the only state that earns
+    /// a restart-backoff reset for age alone.
+    pub(crate) fn healthy(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        !self.shared.stopped() && state.error.is_none() && state.latest.is_some()
     }
 
     pub(crate) fn rebuild(&self, generation: Generation) {

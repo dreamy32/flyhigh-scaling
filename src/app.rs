@@ -29,6 +29,12 @@ pub(crate) struct FlyHighScaling {
     pub(crate) engine_error: Option<String>,
     pub(crate) source_error: Option<String>,
     pub(crate) sessions: HashMap<Target, Session>,
+    /// Stopped sessions whose supervisor is still tearing down.
+    /// Dropping a Session only asks it to stop; a replacement on
+    /// the same target waits here until the old one is finished,
+    /// or two captures/overlays overlap. Never joined on the UI
+    /// thread: reconcile just reaps finished entries.
+    dying: Vec<(Target, Session)>,
     started: HashMap<Target, Generation>,
     /// Failed sessions restart with backoff instead of latching
     /// dead until a manual toggle: target -> (failures, next try).
@@ -72,6 +78,7 @@ impl FlyHighScaling {
             engine_error,
             source_error: None,
             sessions: HashMap::new(),
+            dying: Vec::new(),
             started: HashMap::new(),
             restarts: HashMap::new(),
             active_apps: HashMap::new(),
@@ -113,11 +120,13 @@ impl FlyHighScaling {
         }
         self.prefs.generation = generation;
         self.save_preferences();
+        self.restarts.clear();
         self.reconcile();
     }
 
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -128,6 +137,7 @@ impl FlyHighScaling {
     pub(crate) fn add_application(&mut self, path: &str, title: Option<&str>) {
         if self.prefs.add_application(path, title) {
             self.save_preferences();
+            self.restarts.clear();
             self.reconcile();
         }
     }
@@ -138,6 +148,7 @@ impl FlyHighScaling {
         self.prefs.matching.remove(path);
         self.prefs.app_settings.remove(path);
         self.save_preferences();
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -156,6 +167,7 @@ impl FlyHighScaling {
             self.prefs.matching.insert(key.to_owned(), rule);
         }
         self.save_preferences();
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -172,6 +184,7 @@ impl FlyHighScaling {
             None => self.prefs.rates.remove(path),
         };
         self.save_preferences();
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -182,6 +195,7 @@ impl FlyHighScaling {
             self.prefs.app_settings.insert(path.to_owned(), own);
         }
         self.save_preferences();
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -192,14 +206,16 @@ impl FlyHighScaling {
         self.prefs.gpu = selector.clone();
         self.save_preferences();
         crate::framegen::set_adapter(selector);
-        self.sessions.clear();
+        self.stop_sessions();
+        self.restarts.clear();
         self.reconcile();
     }
 
     pub(crate) fn set_preview(&mut self, preview: bool) {
         self.prefs.preview = preview;
         self.save_preferences();
-        self.sessions.clear();
+        self.stop_sessions();
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -207,14 +223,16 @@ impl FlyHighScaling {
         self.prefs.uncapped = uncapped;
         crate::present::set_uncapped(uncapped);
         self.save_preferences();
-        self.sessions.clear();
+        self.stop_sessions();
+        self.restarts.clear();
         self.reconcile();
     }
 
     pub(crate) fn set_tearing(&mut self, tearing: bool) {
         self.prefs.tearing = tearing;
         self.save_preferences();
-        self.sessions.clear();
+        self.stop_sessions();
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -222,7 +240,8 @@ impl FlyHighScaling {
         self.prefs.record = record;
         crate::recording::set(record);
         self.save_preferences();
-        self.sessions.clear();
+        self.stop_sessions();
+        self.restarts.clear();
         self.reconcile();
     }
 
@@ -270,13 +289,25 @@ impl FlyHighScaling {
             }
         }
         self.save_preferences();
+        self.restarts.clear();
         self.reconcile();
     }
 
+    /// Park every live session in `dying`, asking each supervisor
+    /// to stop: moving a Session does not drop it, so without the
+    /// explicit stop it would never finish.
+    fn stop_sessions(&mut self) {
+        for (target, session) in self.sessions.drain().collect::<Vec<_>>() {
+            session.stop();
+            self.dying.push((target, session));
+        }
+        self.started.clear();
+    }
+
     pub(crate) fn reconcile(&mut self) {
+        self.dying.retain(|(_, session)| !session.finished());
         let Some(engine) = self.engine.clone().filter(|_| self.active()) else {
-            self.sessions.clear();
-            self.started.clear();
+            self.stop_sessions();
             self.active_apps.clear();
             return;
         };
@@ -307,64 +338,87 @@ impl FlyHighScaling {
                     .collect()
             }
         };
-        let started = &mut self.started;
-        let restarts = &mut self.restarts;
-        self.sessions.retain(|target, session| {
+        for target in self.sessions.keys().copied().collect::<Vec<_>>() {
             // A dead session (device lost, sleep, resize error) used
             // to stay in the map forever: wanted never changed, so
-            // reconcile never restarted it. Drop it and retry with
-            // backoff; a healthy session clears its failure count.
-            if session.age() > Duration::from_secs(30) {
-                // Half a minute healthy earns a clean slate; without
-                // this, four sleeps over the app's life make every
-                // later restart wait the maximum backoff.
-                restarts.remove(target);
-            }
-            if session.failed() {
-                let failures = restarts.get(target).map_or(0, |(n, _)| *n) + 1;
-                let delay = Duration::from_millis((500_u64 << failures.min(4)).min(8_000));
-                restarts.insert(*target, (failures, Instant::now() + delay));
-                started.remove(target);
-                return false;
-            }
-            let keep = match (started.get(target), wanted.get(target)) {
-                (Some(had), Some(want)) if had == want => true,
-                (Some(had), Some(want)) if had.live_change(want) => {
-                    match session.set_pacing(*want) {
-                        Ok(()) => {
-                            started.insert(*target, *want);
+            // reconcile never restarted it. Park it in `dying` and
+            // retry with backoff; a healthy session clears its
+            // failure count.
+            let keep = {
+                let session = &self.sessions[&target];
+                if session.age() > Duration::from_secs(30) && session.healthy() {
+                    // Half a minute with frames and no error earns a
+                    // clean slate; without this, four sleeps over the
+                    // app's life make every later restart wait the
+                    // maximum backoff. Age alone must not clear it:
+                    // a session that died at 31 s is not healthy.
+                    self.restarts.remove(&target);
+                }
+                if session.failed() {
+                    let failures = self.restarts.get(&target).map_or(0, |(n, _)| *n) + 1;
+                    // 1 s, 2, 4, 8, 16, 32, then a 60 s cap: a
+                    // permanently unavailable capture must not spin
+                    // a restart cycle every 8 s forever. Any manual
+                    // toggle or setter clears the gate at once.
+                    let delay = Duration::from_millis((500_u64 << failures.min(7)).min(60_000));
+                    self.restarts
+                        .insert(target, (failures, Instant::now() + delay));
+                    false
+                } else {
+                    match (self.started.get(&target), wanted.get(&target)) {
+                        (Some(had), Some(want)) if had == want => true,
+                        (Some(had), Some(want)) if had.live_change(want) => {
+                            match session.set_pacing(*want) {
+                                Ok(()) => {
+                                    self.started.insert(target, *want);
+                                    true
+                                }
+                                Err(error) => {
+                                    diagnostics::event(
+                                        "warn",
+                                        "pacer.options_failed",
+                                        None,
+                                        format!("{error:#}"),
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        (Some(had), Some(want)) if had.rebuild_change(want) => {
+                            session.rebuild(*want);
+                            self.started.insert(target, *want);
                             true
                         }
-                        Err(error) => {
-                            diagnostics::event(
-                                "warn",
-                                "pacer.options_failed",
-                                None,
-                                format!("{error:#}"),
-                            );
-                            false
-                        }
+                        _ => false,
                     }
                 }
-                (Some(had), Some(want)) if had.rebuild_change(want) => {
-                    session.rebuild(*want);
-                    started.insert(*target, *want);
-                    true
-                }
-                _ => false,
             };
             if !keep {
-                started.remove(target);
+                self.started.remove(&target);
+                if let Some(session) = self.sessions.remove(&target) {
+                    session.stop();
+                    self.dying.push((target, session));
+                }
             }
-            keep
-        });
+        }
         self.restarts
             .retain(|target, _| wanted.contains_key(target));
+        let started = &mut self.started;
         for (target, generation) in wanted {
             if self
                 .restarts
                 .get(&target)
                 .is_some_and(|(_, at)| Instant::now() < *at)
+            {
+                continue;
+            }
+            // The previous session on this target is still tearing
+            // down; starting now would overlap two captures and
+            // overlays. A later reconcile starts it once finished.
+            if self
+                .dying
+                .iter()
+                .any(|(dying, session)| *dying == target && !session.finished())
             {
                 continue;
             }
