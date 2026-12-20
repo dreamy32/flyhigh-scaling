@@ -595,7 +595,8 @@ pub(crate) fn run(
                 // Diagnostics sort and format under locks and call into the
                 // engine for a JSON report: none of that belongs on the
                 // present thread between vblank slots.
-                let (shared, ways, debug) = (shared.clone(), ways, debug.load(Ordering::Relaxed));
+                let (shared, mut ways, debug) =
+                    (shared.clone(), ways, debug.load(Ordering::Relaxed));
                 let (window, changed) = (handle.0 as isize, status != last_status);
                 ways = [0; 3];
                 let _ = std::thread::Builder::new()
