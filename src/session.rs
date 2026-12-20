@@ -2610,7 +2610,10 @@ fn pacer_options(
     options.delay_floor_ms = if content == Content::Game { 0. } else { 34. };
     options.queue_capacity = queue_capacity(generation, content, refresh_hz);
     options.target_fps = f64::from(generation.fps);
-    options.limit_to_display = u32::from(generation.limit_to_display);
+    // Uncapped is the explicit opt-in to frames past the refresh rate;
+    // it overrides the cap while it is on, without rewriting the setting.
+    options.limit_to_display =
+        u32::from(generation.limit_to_display && !crate::present::uncapped());
     options.compute_budget = match generation.gpu_limit {
         // 90% of the GPU for generation starves the game, lengthens the
         // source interval and feeds back into more delay.
@@ -2872,6 +2875,10 @@ impl Session {
 
     pub(crate) fn warning(&self) -> Option<String> {
         self.shared.warning()
+    }
+
+    pub(crate) fn generation(&self) -> Generation {
+        self.shared.generation()
     }
 
     pub(crate) fn status(&self) -> String {

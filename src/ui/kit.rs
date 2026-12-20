@@ -823,7 +823,7 @@ impl RenderOnce for Segmented {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = theme(cx);
         let inset = self.inset;
-        let pad = if self.compact { 10. } else { 14. };
+        let pad = if self.compact { 7. } else { 14. };
         let (well, chosen, on_chosen) = if inset {
             (t.background, t.accent, t.on_accent)
         } else {

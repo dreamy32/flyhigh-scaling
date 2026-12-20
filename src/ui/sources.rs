@@ -595,7 +595,7 @@ impl Panel {
                 )
                 .badge("Experimental"),
             );
-            if effective.camera_warp {
+            if effective.camera_warp || effective.warp_only() {
                 game.push(self.own_row(
                     "app-fov",
                     "Game field of view",

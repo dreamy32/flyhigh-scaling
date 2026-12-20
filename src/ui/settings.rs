@@ -659,6 +659,13 @@ impl Panel {
                 .end(pills(&rate)),
         ];
         if g.warp_only() {
+            // Warp is the whole mode here, so its field of view belongs on
+            // this page, not behind the Camera warp toggle in Advanced.
+            rows.push(
+                Row::new("warp-fov", "Game field of view")
+                    .hint("The horizontal angle at 16:9. Some games give the vertical one: Minecraft's 90 is 120 here, its Normal (70) is 103.")
+                    .end(pills(&warp_fov)),
+            );
             return stack().child(group(rows, &t));
         }
         rows.extend(amount);
@@ -746,10 +753,10 @@ impl Panel {
                     .end(pills(&spread)),
             );
         }
-        if g.content != Content::Video {
+        if game || g.content == Content::Auto {
             rows.push(
                 Row::new("even", "Even frame pacing")
-                    .hint("Frames wait up to one refresh so that they go out at an even rhythm. Smoother, a little later.")
+                    .hint("In games, frames wait up to one refresh so that they go out at an even rhythm. Smoother, a little later.")
                     .end(Switch::new(g.even_pacing))
                     .on_click(set(|g| g.even_pacing = !g.even_pacing)),
             );
@@ -943,10 +950,13 @@ impl Panel {
 
     pub(super) fn ease_live_cost(&mut self) {
         const EASE: f32 = 0.28;
+        // The cost that drives Auto render scale must come from a session
+        // actually on Auto, not whichever session the map yields first.
         let live = self
             .app
             .sessions
             .values()
+            .filter(|session| session.generation().render_scale == 0)
             .find_map(|session| session.live_cost());
         self.live_cost = live.map(|(cost, fps, _, _)| match self.live_cost {
             None => (cost, fps),
@@ -983,10 +993,19 @@ impl Panel {
     }
 
     pub(super) fn follow_auto_scale(&mut self) {
-        if self.app.prefs.generation.render_scale != 0 {
+        // Auto may be per-app while the global setting is fixed; follow
+        // whichever running session asked for Auto. One scale is shared
+        // process-wide, so simultaneous Auto sessions share the result.
+        let Some(auto) = self
+            .app
+            .sessions
+            .values()
+            .find(|session| session.generation().render_scale == 0)
+        else {
             self.auto_votes = None;
             return;
-        }
+        };
+        let auto_generation = auto.generation();
         let Some((cost, fps)) = self.live_cost.filter(|_| !self.app.sessions.is_empty()) else {
             self.auto_votes = None;
             return;
@@ -1001,11 +1020,7 @@ impl Panel {
             return;
         }
         let now = crate::gpu_cost::auto_scale_now();
-        let factor = self
-            .app
-            .prefs
-            .generation
-            .ceiling(crate::gpu_cost::main_refresh());
+        let factor = auto_generation.ceiling(crate::gpu_cost::main_refresh());
         let wanted = crate::gpu_cost::auto_scale_live(cost, now, fps, factor);
         if wanted == now {
             self.auto_votes = None;
@@ -1265,7 +1280,7 @@ impl Panel {
                         cx.notify();
                     })),
                 Row::new("uncapped", "Uncapped")
-                    .hint("Every generated frame goes to the screen at once, without waiting for the next refresh: the FPS counter goes past the refresh rate.\nThe monitor still refreshes at its own rate, so each refresh shows parts of several frames: the picture tears. The least delay.")
+                    .hint("Every generated frame goes to the screen at once, without waiting for the next refresh: the FPS counter goes past the refresh rate.\nThe monitor still refreshes at its own rate, so each refresh shows parts of several frames: the picture tears. The least delay.\nGeneration is uncapped with it, whatever Cap at refresh rate says.")
                     .end(Switch::new(uncapped))
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.app.set_uncapped(!uncapped);
