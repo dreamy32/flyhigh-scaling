@@ -371,6 +371,7 @@ pub(crate) fn run(
     let always_polls = tearing && poll_setting.as_deref() == Ok("always");
     let mut polled;
     let mut last_poll = Instant::now();
+    let mut last_warp: Option<Instant> = None;
 
     while !shared.stopped() {
         unsafe {
@@ -505,9 +506,23 @@ pub(crate) fn run(
         if let Some(next) = next {
             current = Some(next);
         }
-        let warped = current
-            .as_ref()
-            .and_then(|(frame, generated)| Some((shared.warp(frame)?, *generated && fresh)));
+        // The uncapped tick runs every millisecond, and warping on
+        // every tick would queue warp GPU work and GENERATION lock
+        // waits far past anything the display can show. Cap successful
+        // warps at twice the refresh rate there; a skipped tick still
+        // draws a fresh frame unwarped, and the next due tick warps it.
+        let warp_due = uncapped_tick.is_none()
+            || last_warp.is_none_or(|at| now.duration_since(at) >= period / 2);
+        let warped = if warp_due {
+            current
+                .as_ref()
+                .and_then(|(frame, generated)| Some((shared.warp(frame)?, *generated && fresh)))
+        } else {
+            None
+        };
+        if warped.is_some() {
+            last_warp = Some(now);
+        }
         let for_overlay = warped.is_none() && !fresh;
         let draw = match warped {
             Some(warped) => Some(warped),

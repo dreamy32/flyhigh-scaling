@@ -54,6 +54,7 @@ pub(crate) struct Outputs {
     fence: ID3D11Fence,
     done: Owned<HANDLE>,
     waiter: Option<Arc<Waiter>>,
+    warp_waiter: Option<Arc<Waiter>>,
     value: u64,
 }
 
@@ -91,6 +92,7 @@ impl Outputs {
                 fence,
                 done,
                 waiter: None,
+                warp_waiter: None,
                 value: 0,
             })
         }
@@ -170,13 +172,17 @@ impl Outputs {
     /// keep the GPU queue fed and collect the cost when the fence lands.
     pub(crate) fn finish_async(&mut self) -> Result<(Arc<Waiter>, u64)> {
         let mark = self.mark()?;
-        if self.waiter.is_none() {
-            self.waiter = Some(Arc::new(Waiter {
-                fence: self.fence.clone(),
-                done: unsafe { Owned::new(CreateEventW(None, false, false, PCWSTR::null())?) },
-            }));
-        }
-        Ok((self.waiter.clone().unwrap(), mark))
+        Ok((cached_waiter(&mut self.waiter, &self.fence)?, mark))
+    }
+
+    /// Like `finish_async`, but on the warp thread's own waiter: the
+    /// pair-cost collector may be waiting on the shared one at the same
+    /// time, and two waits on one auto-reset event would wake only one
+    /// of them. Warp runs on the present thread alone, so its waiter is
+    /// never waited on concurrently either.
+    pub(crate) fn finish_warp(&mut self) -> Result<(Arc<Waiter>, u64)> {
+        let mark = self.mark()?;
+        Ok((cached_waiter(&mut self.warp_waiter, &self.fence)?, mark))
     }
 
     pub(crate) fn mark(&mut self) -> Result<u64> {
@@ -215,6 +221,16 @@ impl Waiter {
     pub(crate) fn wait(&self, mark: u64) -> Result<()> {
         wait(&self.fence, &self.done, mark)
     }
+}
+
+fn cached_waiter(slot: &mut Option<Arc<Waiter>>, fence: &ID3D11Fence) -> Result<Arc<Waiter>> {
+    if slot.is_none() {
+        *slot = Some(Arc::new(Waiter {
+            fence: fence.clone(),
+            done: unsafe { Owned::new(CreateEventW(None, false, false, PCWSTR::null())?) },
+        }));
+    }
+    Ok(slot.clone().unwrap())
 }
 
 fn wait(fence: &ID3D11Fence, done: &Owned<HANDLE>, mark: u64) -> Result<()> {

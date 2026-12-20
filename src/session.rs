@@ -667,7 +667,16 @@ impl Shared {
             return None;
         };
         let mut mouse_read = started;
-        let turned = (|| -> anyhow::Result<Option<Pixels>> {
+        // Submit under GENERATION+side, wait after both are dropped:
+        // the fence wait used to hold GENERATION for the whole warp GPU
+        // time, stalling the worker's pair/mid submits behind it. The
+        // present thread still waits before drawing, so warp_lead keeps
+        // measuring submit-to-ready and the vblank lead stays honest;
+        // only the worker is unblocked. Submissions stay ordered on the
+        // engine queue (one fence, increasing marks), and the output
+        // texture's Arc is held across the wait, so the pool cannot
+        // hand it to a mid meanwhile.
+        let turned = (|| -> anyhow::Result<Option<(Pixels, Arc<Waiter>, u64)>> {
             let mut side = self.side.lock().unwrap();
             let side = &mut *side;
             let held = match (frame.held, &frame.pixels) {
@@ -707,15 +716,18 @@ impl Shared {
             {
                 return Ok(None);
             }
-            side.outputs.as_mut().unwrap().finish()?;
-            let delivered = Some(Pixels::Gpu(texture));
-            #[cfg(test)]
-            if let Some(pixels) = &delivered {
-                tests_warp_sample(mouse_read, pixels);
-            }
-            Ok(delivered)
+            let (waiter, mark) = side.outputs.as_mut().unwrap().finish_warp()?;
+            Ok(Some((Pixels::Gpu(texture), waiter, mark)))
         })();
         drop(gpu);
+        let turned = turned.and_then(|turned| match turned {
+            Some((pixels, waiter, mark)) => waiter.wait(mark).map(|()| {
+                #[cfg(test)]
+                tests_warp_sample(mouse_read, &pixels);
+                Some(pixels)
+            }),
+            None => Ok(None),
+        });
         match turned {
             Ok(Some(pixels)) => {
                 let took = started.elapsed();
@@ -1612,55 +1624,20 @@ impl Worker<'_> {
             }
             announced
         };
-        self.serve(requests)?;
+        // Submit the mids, queue the pair behind them, then wait and
+        // answer: waiting first left a GPU bubble between the last mid
+        // and the pair. Answers still precede pushed/pair_ready below,
+        // so the pacer sees the same call order as before.
+        let batch = self.submit(requests)?;
 
-        let pending = {
-            let _gpu = GENERATION.lock();
-            let mut side = self.shared.side.lock().unwrap();
-            if self.shared.generation().camera_warp
-                && let Some(target) = self.shared.target
-            {
-                side.feed_mouse(target)?;
-            }
-            let started = Instant::now();
-            side.stream
-                .as_mut()
-                .unwrap()
-                .push(slot, host_ms(arrived), !wants_pair)?;
-            // Do not wait for the pair here: mids queue behind it on the GPU
-            // and present is fence-gated, so blocking only drains the
-            // pipeline and stalls warp behind the GENERATION lock. The
-            // collector stamps the cost when the fence lands.
-            let pending = if wants_pair {
-                Some(match side.outputs.as_mut() {
-                    Some(outputs) => match outputs.finish_async() {
-                        Ok((waiter, mark)) => Ok((waiter, mark, started)),
-                        Err(error) => Err((Some(error), started)),
-                    },
-                    None => Err((None, started)),
-                })
-            } else {
-                None
-            };
-            // Read the report string here (the stream lives behind
-            // GENERATION+side), parse it after both locks are dropped.
-            // The outer Option is "due", the inner "stream exists", so
-            // a missing stream still clears the calibration as before.
-            let calibration_report = (self.shared.generation().camera_warp
-                && self.calibration_read.elapsed() >= Duration::from_millis(250))
-            .then(|| {
-                self.calibration_read = Instant::now();
-                side.stream.as_ref().map(|stream| stream.report())
-            });
-            drop(side);
-            drop(_gpu);
-            if let Some(report) = calibration_report {
-                let calibration = report.as_deref().and_then(calibration);
-                self.shared.state.lock().unwrap().metrics.calibration = calibration;
-            }
-            pending
-        };
-        match pending {
+        let pending = self.push_pair(slot, arrived, wants_pair);
+        // Answer even if the push failed: the mids are already on the
+        // GPU, and leaving them unanswered would strand their requests
+        // in the pacer.
+        if let Some(batch) = batch {
+            self.answer(batch)?;
+        }
+        match pending? {
             Some(Ok((waiter, mark, started))) => {
                 let job = (waiter, mark, started, self.pair_generation);
                 if let Err(error) = self.pair_tx.send(job) {
@@ -1724,6 +1701,60 @@ impl Worker<'_> {
             self.times.pop_front();
         }
         Ok(())
+    }
+
+    /// Queue the pair on the GPU and signal its fence mark for the
+    /// cost collector, without waiting for it.
+    fn push_pair(
+        &mut self,
+        slot: u32,
+        arrived: Instant,
+        wants_pair: bool,
+    ) -> anyhow::Result<PairPending> {
+        let _gpu = GENERATION.lock();
+        let mut side = self.shared.side.lock().unwrap();
+        if self.shared.generation().camera_warp
+            && let Some(target) = self.shared.target
+        {
+            side.feed_mouse(target)?;
+        }
+        let started = Instant::now();
+        side.stream
+            .as_mut()
+            .unwrap()
+            .push(slot, host_ms(arrived), !wants_pair)?;
+        // Do not wait for the pair here: mids queue behind it on the GPU
+        // and present is fence-gated, so blocking only drains the
+        // pipeline and stalls warp behind the GENERATION lock. The
+        // collector stamps the cost when the fence lands.
+        let pending = if wants_pair {
+            Some(match side.outputs.as_mut() {
+                Some(outputs) => match outputs.finish_async() {
+                    Ok((waiter, mark)) => Ok((waiter, mark, started)),
+                    Err(error) => Err((Some(error), started)),
+                },
+                None => Err((None, started)),
+            })
+        } else {
+            None
+        };
+        // Read the report string here (the stream lives behind
+        // GENERATION+side), parse it after both locks are dropped.
+        // The outer Option is "due", the inner "stream exists", so
+        // a missing stream still clears the calibration as before.
+        let calibration_report = (self.shared.generation().camera_warp
+            && self.calibration_read.elapsed() >= Duration::from_millis(250))
+        .then(|| {
+            self.calibration_read = Instant::now();
+            side.stream.as_ref().map(|stream| stream.report())
+        });
+        drop(side);
+        drop(_gpu);
+        if let Some(report) = calibration_report {
+            let calibration = report.as_deref().and_then(calibration);
+            self.shared.state.lock().unwrap().metrics.calibration = calibration;
+        }
+        Ok(pending)
     }
 
     fn rebuild(&mut self, frame: &Picture) -> anyhow::Result<()> {
@@ -1945,11 +1976,8 @@ impl Worker<'_> {
         if !supported(wanted.size) {
             return Ok(());
         }
-        let (first, limit) = if self.shared.content() == Content::Game {
-            GAME_FRAMES
-        } else {
-            VIDEO_FRAMES
-        };
+        let game = self.shared.content() == Content::Game;
+        let (first, limit) = if game { GAME_FRAMES } else { VIDEO_FRAMES };
         let _gpu = GENERATION.lock();
         let mut guard = self.shared.side.lock().unwrap();
         let side = &mut *guard;
@@ -1960,7 +1988,12 @@ impl Worker<'_> {
         let fresh = have == 0;
         let count = if fresh {
             self.new_stream(side, wanted.size, Some(&wanted.device), false)?;
-            first
+            // A game pool that runs dry grows one frame per supply,
+            // allocating and importing under GENERATION exactly when
+            // the pipeline is busiest. Fill to the limit here instead,
+            // alongside the stream warm-up that already holds the lock;
+            // video keeps growing on demand, its limit is far larger.
+            if game { limit } else { first }
         } else if wanted.more {
             (have + 1).min(limit)
         } else {
@@ -2045,11 +2078,26 @@ impl Worker<'_> {
     }
 
     fn serve(&mut self, requests: Vec<Request>) -> anyhow::Result<()> {
+        match self.submit(requests)? {
+            Some(batch) => self.answer(batch),
+            None => Ok(()),
+        }
+    }
+
+    /// Submit every wanted mid to the GPU and hand back the batch to
+    /// answer once their fences land. Split from `answer` so `source`
+    /// can queue the pair behind the mids before waiting on them: the
+    /// wait-then-push order left the GPU idle for a CPU wakeup plus the
+    /// answer loop between the last mid and the pair. The pacer still
+    /// sees generated/skipped for the mids before pushed/pair_ready,
+    /// exactly as when the pair was pushed after the answers; only the
+    /// GPU submission moved earlier.
+    fn submit(&mut self, requests: Vec<Request>) -> anyhow::Result<Option<Batch>> {
         self.collect_pair_costs()?;
         let wanted: Vec<Request> = {
             let mut state = self.shared.state.lock().unwrap();
             let Some(playback) = state.playback.as_mut() else {
-                return Ok(());
+                return Ok(None);
             };
             requests
                 .into_iter()
@@ -2064,7 +2112,7 @@ impl Worker<'_> {
                 .collect()
         };
         if wanted.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let game = self.shared.content() == Content::Game;
         let back = usize::from(!game);
@@ -2080,7 +2128,7 @@ impl Worker<'_> {
             let _gpu = GENERATION.lock();
             let mut side = self.shared.side.lock().unwrap();
             let Some(size) = side.stream.as_ref().map(|stream| stream.size) else {
-                return Ok(());
+                return Ok(None);
             };
             let mut made = Vec::with_capacity(wanted.len());
             for request in &wanted {
@@ -2152,6 +2200,30 @@ impl Worker<'_> {
             };
             (made, waiter, size)
         };
+        Ok(Some(Batch {
+            wanted,
+            made,
+            waiter,
+            size: (width, height),
+            started,
+            pair,
+        }))
+    }
+
+    /// Wait each submitted mid's fence in order and answer the pacer.
+    /// Costs are stamped at fence completion as before; when `source`
+    /// queued the pair in between, a mid that finished during the push
+    /// submit stamps its cost at the wait's return instead, overstating
+    /// the first such mid by at most the push's CPU time.
+    fn answer(&mut self, batch: Batch) -> anyhow::Result<()> {
+        let Batch {
+            wanted,
+            made,
+            waiter,
+            size: (width, height),
+            started,
+            pair,
+        } = batch;
         let mut last = started;
         for (request, made) in wanted.iter().zip(made) {
             let (generated, cost) = match made {
@@ -2225,6 +2297,20 @@ enum Queued {
 enum Made {
     Queued(Queued),
     Done(Option<(Pixels, Option<Held>)>, Duration),
+}
+
+/// A queued pair's fence mark for the cost collector, or why there is
+/// none to wait on. `None` when no pair was wanted at all.
+type PairPending = Option<Result<(Arc<Waiter>, u64, Instant), (Option<anyhow::Error>, Instant)>>;
+
+/// Mids submitted to the GPU, waiting to be answered to the pacer.
+struct Batch {
+    wanted: Vec<Request>,
+    made: Vec<Made>,
+    waiter: Option<Waiter>,
+    size: (u32, u32),
+    started: Instant,
+    pair: (Option<Instant>, Option<Instant>),
 }
 
 fn calibration(report: &str) -> Option<WarpCalibration> {
