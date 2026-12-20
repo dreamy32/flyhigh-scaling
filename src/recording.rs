@@ -356,10 +356,17 @@ fn bundle_in(
     // The log rotates by size, so both files whole can be months
     // of activity. The bundle takes the last two runs of the app:
     // this one, and the one before it, where a crash would be.
-    let log: String = ["previous.jsonl", "flyhighscaling.jsonl"]
-        .iter()
-        .filter_map(|name| fs::read_to_string(base.join("logs").join(name)).ok())
-        .collect();
+    let mut log = String::new();
+    for name in ["previous.jsonl", "flyhighscaling.jsonl"] {
+        if let Ok(bytes) = fs::read(base.join("logs").join(name)) {
+            if !log.is_empty() && !log.ends_with('\n') {
+                log.push('\n');
+            }
+            // Lossy: a torn last line from a crash is exactly the
+            // log a bundle exists for.
+            log.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
     if log.is_empty() {
         missing.push("logs/flyhighscaling.jsonl".into());
         notes.push("No log file was found.".into());
@@ -588,8 +595,9 @@ fn redact(text: &str, home: &str) -> String {
 fn redact_users(text: &str) -> String {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let sep = |c: char| c == '\\' || c == '/';
-    let delim =
-        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '|' | ';' | ',' | '=');
+    // An account name can hold an apostrophe, comma or equals sign;
+    // only whitespace and quoting end a component.
+    let delim = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '|');
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut index = 0;
     while index < chars.len() {
@@ -646,15 +654,52 @@ fn redact_users(text: &str) -> String {
                 .iter()
                 .any(|name| account.eq_ignore_ascii_case(name));
             if at > account_start && !shared {
-                // Walk back over the path prefix (drive, UNC host
-                // and share) to the last delimiter.
+                // Walk back over the path prefix only: a drive, a
+                // UNC host and share, the \\?\UNC spelling. A plain
+                // folder before `users` (a backup of a profile) is
+                // not prefix and stays.
+                let floor = spans.last().map_or(0, |&(_, to)| to);
                 let mut begin = start;
-                while begin > 0 {
-                    let c = chars[begin - 1].1;
-                    if delim(c) {
+                loop {
+                    let mut probe = begin;
+                    while probe > 0 && sep(chars[probe - 1].1) {
+                        probe -= 1;
+                    }
+                    let comp_end = probe;
+                    while probe > 0 && !sep(chars[probe - 1].1) && !delim(chars[probe - 1].1) {
+                        probe -= 1;
+                    }
+                    if probe == comp_end || chars[probe].0 < floor {
                         break;
                     }
-                    begin -= 1;
+                    let comp: String = chars[probe..comp_end].iter().map(|&(_, c)| c).collect();
+                    let unc_host = {
+                        let mut before = probe;
+                        while before > 0 && sep(chars[before - 1].1) {
+                            before -= 1;
+                        }
+                        before < probe && (before == 0 || delim(chars[before - 1].1))
+                    };
+                    let include = comp.contains(':')
+                        || comp.contains('$')
+                        || comp == "?"
+                        || comp.eq_ignore_ascii_case("unc")
+                        || unc_host;
+                    if !include {
+                        break;
+                    }
+                    begin = probe;
+                    if comp.contains(':') {
+                        break;
+                    }
+                }
+                // A leading separator run (UNC) goes with the span.
+                let mut lead = begin;
+                while lead > 0 && sep(chars[lead - 1].1) {
+                    lead -= 1;
+                }
+                if lead < begin && (lead == 0 || delim(chars[lead - 1].1)) {
+                    begin = lead;
                 }
                 let from = chars[begin].0;
                 let to = chars.get(at).map_or(text.len(), |&(at, _)| at);
@@ -673,7 +718,11 @@ fn redact_users(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     for (from, to) in spans {
-        if from < copied {
+        // A second users component inside the first path (a backup
+        // of another profile) clamps to what is already copied
+        // instead of being skipped with its account in the clear.
+        let from = from.max(copied);
+        if to <= copied {
             continue;
         }
         out.push_str(&text[copied..from]);
@@ -684,44 +733,48 @@ fn redact_users(text: &str) -> String {
     out
 }
 
-/// Replace a lone path component equal to `user` with `~`.
+/// Replace the account name as a lone path component with `~`,
+/// taking the path prefix with it: a UNC host name is as
+/// identifying as the account after it.
 fn redact_component(text: &str, user: &str) -> String {
     if user.is_empty() {
         return text.to_owned();
     }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let user: Vec<char> = user.chars().collect();
     let sep = |c: char| c == '\\' || c == '/';
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    let mut index = 0;
-    while index < chars.len() {
-        let start = index;
-        while index < chars.len() && !sep(chars[index].1) && !chars[index].1.is_whitespace() {
-            index += 1;
-        }
-        let component: String = chars[start..index].iter().map(|&(_, c)| c).collect();
-        let before_sep = start > 0 && sep(chars[start - 1].1);
-        let after_sep = index >= chars.len() || sep(chars[index].1);
-        if before_sep && after_sep && component.eq_ignore_ascii_case(user) {
-            // Take the path prefix with it: a UNC host name is as
-            // identifying as the account after it.
-            let mut begin = start;
+    let mut index = 1;
+    while index + user.len() <= chars.len() {
+        let before_sep = sep(chars[index - 1].1);
+        let matches = chars[index..index + user.len()]
+            .iter()
+            .zip(&user)
+            .all(|(&(_, c), &u)| c.to_lowercase().eq(u.to_lowercase()));
+        let after = chars.get(index + user.len()).map(|&(_, c)| c);
+        let after_ok = after.is_none_or(|c| {
+            sep(c) || c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']')
+        });
+        if before_sep && matches && after_ok {
+            let mut begin = index;
             while begin > 0 {
                 let c = chars[begin - 1].1;
-                if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '|' | ';' | ',' | '=')
+                if c.is_whitespace()
+                    || matches!(c, '"' | '<' | '>' | '|' | '(' | '[' | '`' | ';' | ',' | '=')
                 {
                     break;
                 }
                 begin -= 1;
             }
             if chars[begin].0 < copied {
-                begin = start;
+                begin = index;
             }
             out.push_str(&text[copied..chars[begin].0]);
             out.push('~');
+            index += user.len();
             copied = chars.get(index).map_or(text.len(), |&(at, _)| at);
-        }
-        if index == start {
+        } else {
             index += 1;
         }
     }
@@ -798,32 +851,39 @@ fn redacted_recording(path: &Path, home: &str) -> Result<Vec<u8>> {
 /// name at its end, and window titles (which can name a document,
 /// a chat, a video) dropped. Everything else is kept as stored.
 fn sanitized_settings(settings: &Value) -> Value {
-    let mut settings = sanitized(settings);
+    let mut settings = settings.clone();
     // Monitor entries are PnP device interface names: model plus a
     // stable instance id, sometimes the serial. Only the count is
-    // diagnostic.
-    if let Some(map) = settings.as_object_mut() {
-        if let Some(monitors) = map.get_mut("monitors") {
-            let count = monitors.as_array().map_or(0, Vec::len);
-            *monitors = Value::from(count);
-        }
-        for (key, value) in map.iter_mut() {
-            if key.starts_with("monitor:") {
-                *value = Value::String("monitor".into());
+    // diagnostic, and per-monitor keys become one plain key. This
+    // runs before sanitized(), whose basename would collapse every
+    // monitor to the same GUID and dedupe the count away.
+    fn monitors(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if let Some(list) = map.get_mut("monitors") {
+                    let count = list.as_array().map_or(0, Vec::len);
+                    *list = Value::from(count);
+                }
+                let keys: Vec<String> = map
+                    .keys()
+                    .filter(|key| key.starts_with("monitor:") || key.contains("display#"))
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    if let Some(value) = map.remove(&key) {
+                        map.insert("monitor".into(), value);
+                    }
+                }
+                for value in map.values_mut() {
+                    monitors(value);
+                }
             }
-        }
-        // Keys built from a monitor id leak it as the key itself.
-        let keys: Vec<String> = map
-            .keys()
-            .filter(|key| key.contains("display#"))
-            .cloned()
-            .collect();
-        for key in keys {
-            if let Some(value) = map.remove(&key) {
-                map.insert("monitor".into(), value);
-            }
+            Value::Array(items) => items.iter_mut().for_each(monitors),
+            _ => {}
         }
     }
+    monitors(&mut settings);
+    let mut settings = sanitized(&settings);
     if let Some(matching) = settings.get_mut("matching").and_then(Value::as_object_mut) {
         for rule in matching.values_mut() {
             if let Some(rule) = rule.as_object_mut() {
@@ -1284,17 +1344,22 @@ fn log(facts: &Value) -> String {
     )
 }
 
-/// The last two `app.started` segments of the log.
+/// The last two `app.started` segments of the log. With no start
+/// marker (rotation cut it, an older version), the tail only:
+/// both files whole is the history this exists to avoid.
 fn recent_runs(log: &str) -> String {
     let starts: Vec<usize> = log
-        .match_indices("\"app.started\"")
+        .match_indices("\"event\":\"app.started\"")
         .map(|(at, _)| log[..at].rfind('\n').map_or(0, |line| line + 1))
         .collect();
-    let from = starts
-        .get(starts.len().saturating_sub(2))
-        .copied()
-        .unwrap_or(0);
-    log[from..].to_owned()
+    match starts.get(starts.len().saturating_sub(2)) {
+        Some(&from) if !starts.is_empty() => log[from..].to_owned(),
+        _ => {
+            let tail = log.len().saturating_sub(64 * 1024);
+            let from = log[tail..].find('\n').map_or(tail, |at| tail + at + 1);
+            log[from..].to_owned()
+        }
+    }
 }
 
 fn session_lines(log: &str, session: u64, started: u64, home: &str) -> String {

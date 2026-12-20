@@ -558,4 +558,17 @@ fn redaction_covers_other_accounts_and_spellings() {
         redact(r"C:\Users\Ann Smith\game", r"C:\Users\Ann Smith"),
         r"~\game"
     );
+    // A backup of another profile inside this one, an apostrophe
+    // in the account name, a lone component with a space or at the
+    // end of a quoted path.
+    assert_eq!(
+        redact(r"C:\Users\Bob\backup\Users\Alice\game", home),
+        r"~\backup\~\game"
+    );
+    assert_eq!(redact(r"C:\Users\O'Brien\game", home), r"~\game");
+    assert_eq!(
+        redact(r"Z:\Ann Smith\game", r"C:\Users\Ann Smith"),
+        r"~\game"
+    );
+    assert_eq!(redact(r#""Z:\Alexander""#, home), r#""~""#);
 }
