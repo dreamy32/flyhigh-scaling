@@ -17,7 +17,7 @@ Goal: minimum felt input lag. Interpolation cannot beat one source interval
 | Layered overlay window | `WS_EX_LAYERED` disqualifies independent flip / hardware planes on many setups → DWM composition | Removed; click-through via `WS_EX_TRANSPARENT` + `WM_NCHITTEST` |
 | Composed present lead | Present 1 ms before vblank misses DWM sampling for that refresh → +1 whole refresh (16.7 ms at 60 Hz) | Composed output presents a quarter period early; direct flip keeps 1 ms |
 | Relative vblank sleep | `WaitForVBlank` returning late shifted every present past vblank | Sleep to an absolute deadline; median (not minimum) measured period |
-| Pacer options | Engine `delay_floor_ms` default 60 left unpinned, `queue_capacity` ≥ 24, `compute_budget` 0.9 starving the game | Game: floor 0, queue = factor + 2, budget 0.6 |
+| Pacer options | Engine `delay_floor_ms` default 60 left unpinned, `queue_capacity` ≥ 24, `compute_budget` 0.9 starving the game | Game: floor 0, queue = max(ceiling + 2, 6) for games, budget 0.6 |
 | Defaults | Auto up to x8, render scale pinned 100 %, GPU priority Auto starting at High for ~1 s, browser games classified Video (+1 frame lookahead) | Up to x4, render scale Auto, Auto priority starts realtime and demotes, fullscreen browser = Game |
 | Lowest latency preset | Spread 50 %, content Auto, priority Auto, render 100 % — not lowest | Spread 25 %, content Game, priority Realtime, render Auto. Warp untouched (experimental, opt-in only) |
 
@@ -164,6 +164,38 @@ tails, frame ids) that exists to prove the latency numbers on
 hardware and can shrink after validation. Comments are denser
 than the base codebase (6 comment lines in 26k); they mostly
 explain why, and the concurrency invariants need them.
+
+## Fourth pass (2026-12-20, uncovered ground)
+
+Six lines: UI dead ends, bundle privacy, start/focus/sleep,
+multi-monitor/HDR/VRR, x32/360 Hz limits and idle power, docs
+against code. Fixed: warp-only field of view unreachable, even
+pacing offered for Anime where it does nothing, Uncapped defeated
+by Cap at refresh rate, per-app Auto render scale never following
+live, compact pills overflowing the minimum width; bundle
+redaction covering only the exact USERPROFILE (8.3 names, renamed
+or other accounts, UNC hosts, mixed separators and an empty
+USERPROFILE all leaked; monitor PnP ids rode along; the log was
+both rotated files whole); sessions whose capture closed without
+an error staying dead forever, restart backoff never clearing,
+preload failure enabling anyway, stale frames surviving rebuild,
+mouse backlog after a pause feeding calibration; refresh changes
+not reapplying pacer options/pool, stale vblank median after a
+refresh change, vblank never re-resolving, monitor overlay losing
+topmost, pacer request buffer overflowing at x32 video, HDR
+displays silently going SDR (now logged and warned; carrying HDR
+needs a wider engine input); idle wakeups in the gpui vsync
+thread, PDH sampling with no reader, and an unchanged HUD forcing
+full-frame presents. Redaction is fuzzed: 200,000 random path
+spellings, the account never survives.
+
+Deliberately not done: parking a session through minimize/
+occlusion instead of teardown (the right fix for alt-tab, but a
+session-state change to make with hardware to test on), a VRR
+cap at Hz-3 (needs `display_headroom` semantics from the engine),
+rational refresh rates for 59.94/119.88 tearing grids, skipping
+warp redraws of a static frame (unknown engine settle behaviour),
+slowing the 50 ms UI poll in the tray (it is the hotkey latency).
 
 ## Latency budget after the fixes (code estimates, 60 fps game)
 
