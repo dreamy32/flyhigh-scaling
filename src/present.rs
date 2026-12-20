@@ -595,7 +595,7 @@ pub(crate) fn run(
                 // Diagnostics sort and format under locks and call into the
                 // engine for a JSON report: none of that belongs on the
                 // present thread between vblank slots.
-                let (shared, ways, debug) = (shared.clone(), ways, debug.load(Ordering::Relaxed));
+                let (shared, debug) = (shared.clone(), debug.load(Ordering::Relaxed));
                 let (window, changed) = (handle.0 as isize, status != last_status);
                 // The closure takes the counts; the loop starts a fresh
                 // window. (Resetting the shadowed copy reset nothing.)
