@@ -10,9 +10,10 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
 ```
 
 - **Capture.** Each frame is copied into a texture FlyHigh reads directly. Repeated frames are found by comparing the
-  whole frame on the GPU.
+  whole frame on the GPU. If the capture and engine GPUs differ, frames may have to pass through system memory
+  instead; the app warns instead of doing it silently.
 - **Generation.** FlyHigh writes new frames straight into the texture the overlay draws, and signals them with a shared
-  D3D11 fence. No copies.
+  D3D11 fence. On the normal path there are no extra copies; the system-memory fallback above is the exception.
 - **Scheduling.** FlyHigh's pacer ticks from the monitor's vblank, picks the multiplier and lowers it when generation
   falls behind. A frame that is not ready for its tick is replaced by the source frame.
 - **Between ticks.** When the output skips DWM and tearing is allowed, frames go out as soon as they are ready rather
@@ -21,8 +22,10 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
   lookahead for an even pace. Capture asks Windows for a 1 ms minimum update interval: left alone, Windows 11
   24H2 delivers captured frames only every ~16.6 ms, whatever the game and monitor do.
 
-Frames never leave the GPU. A frame is queued 1 ms before the vblank it goes out on, or a quarter of a refresh
-early when DWM composes the output, so it makes that refresh's composition instead of the next one.
+A frame is queued 1 ms before the vblank it goes out on (plus the warp lead when camera warp is on), or a
+quarter of a refresh early when DWM composes the output, so it makes that refresh's composition instead of
+the next one. HDR is not carried through: capture and output are 8-bit SDR, so an HDR game is tone-mapped by
+Windows before capture and the overlay is SDR.
 
 ## FlyHigh engine
 
@@ -44,4 +47,4 @@ Building the app yourself: [Build from source](building.md).
 - [gpui](https://github.com/zed-industries/zed) 0.2.2, Apache-2.0, in `vendor/gpui` with small patches marked
   `FLYHIGHSCALING PATCH`.
 - [Lexend](https://github.com/googlefonts/lexend), SIL Open Font License 1.1 (`assets/fonts/OFL-Lexend.txt`).
-- The full list of components and their licences is in **Settings → About**.
+- The main components and their licences are in **Settings → About**.

@@ -13,8 +13,11 @@ binaries are signed — and the WDSI step even then, if a detection shows.
       `assemblyIdentity` follow automatically; check the built exe's
       Properties → Details shows the new version and `FlyHighScaling.exe`
       as Original filename.
-- [ ] Build the archive with `scripts/package.ps1` from a clean tree.
-      No packers (UPX etc.) — they raise detection rates, not lower them.
+- [ ] Build the archive with `scripts/package.ps1` from a clean tree
+      (check `git status` yourself; the script does not, and it
+      downloads the engine through setup). No packers (UPX etc.) —
+      they raise detection rates, not lower them. Signing and
+      hashes below are manual steps; the script does neither.
 - [ ] If signing is set up: Authenticode-sign **both**
       `FlyHighScaling.exe` and `flyhigh/lib/flyhigh.dll`, SHA-256 digest,
       with an RFC 3161 timestamp (so signatures stay valid after the
@@ -41,10 +44,11 @@ None is set up yet; in rough order of fit:
 - **SignPath Foundation** — free code signing for open-source projects.
   Needs an OSI-approved `LICENSE` in this repo (there is none today), a
   public repository, and the signed artifact built from source in
-  GitHub Actions. Open question: the bundled `flyhigh.dll` is a
-  proprietary engine binary not built from this repo, which may not
-  qualify — the exe could be signed this way while the DLL is not, or
-  the engine needs its own arrangement. Approval is manual.
+  GitHub Actions. Open question: the bundled `flyhigh.dll` is built
+  from the FlyHigh engine repo (Apache-2.0; model weights CC BY-NC),
+  not this one, which may not qualify — the exe could be signed this
+  way while the DLL is not, or the engine needs its own arrangement.
+  Approval is manual.
 - **Azure Artifact Signing** (formerly Trusted Signing) — Microsoft's
   subscription signing service, cheap, cloud HSM included. Individuals
   only in the US/Canada; organizations in more regions. Identity
