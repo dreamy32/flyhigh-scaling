@@ -261,12 +261,15 @@ impl Api {
         })?;
         unsafe {
             let dll = Library::load_with_flags(
-                absolute,
+                &absolute,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )?;
+            )
+            .with_context(|| format!("Failed to load FlyHigh library at {}", absolute.display()))?;
             let abi_version: unsafe extern "C" fn(*mut u32, *mut u32) = *dll
                 .get(b"fh_abi_version")
-                .context("This FlyHigh release has no C ABI version: it is older than 0.11.")?;
+                .context(
+                    "This FlyHigh release has no C ABI version (fh_abi_version): it is older than 0.11.",
+                )?;
             let (mut major, mut minor) = (0, 0);
             abi_version(&mut major, &mut minor);
             ensure!(
@@ -274,70 +277,187 @@ impl Api {
                 "This FlyHigh release speaks C ABI {major}.{minor}; FlyHighScaling needs {ABI_MAJOR}.{ABI_MINOR} or a later 1.x."
             );
             Ok(Self {
-                last_error: *dll.get(b"fh_last_error")?,
-                set_gpu_priority: *dll.get(b"fh_set_gpu_priority")?,
-                engine_options: *dll.get(b"fh_engine_options_init")?,
-                create_engine: *dll.get(b"fh_engine_create")?,
-                drop_engine: *dll.get(b"fh_engine_destroy")?,
-                engine_info: *dll.get(b"fh_engine_info")?,
-                model_from_bytes: *dll.get(b"fh_model_from_bytes")?,
-                drop_model: *dll.get(b"fh_model_destroy")?,
-                session_options: *dll.get(b"fh_session_options_init")?,
-                stream_options: *dll.get(b"fh_stream_options_init")?,
-                stream_create: *dll.get(b"fh_stream_create")?,
-                stream_destroy: *dll.get(b"fh_stream_destroy")?,
-                stream_add_output: *dll.get(b"fh_stream_add_output")?,
-                stream_add_input: *dll.get(b"fh_stream_add_input")?,
-                stream_next_input: *dll.get(b"fh_stream_next_input")?,
-                stream_write: *dll.get(b"fh_stream_write_rgba")?,
-                stream_write_mask: *dll.get(b"fh_stream_write_mask")?,
-                stream_classify: *dll.get(b"fh_stream_classify")?,
-                stream_push: *dll.get(b"fh_stream_push")?,
-                stream_push_idle: *dll.get(b"fh_stream_push_idle")?,
-                stream_resolve_stats: *dll.get(b"fh_stream_resolve_stats")?,
-                stream_generate: *dll.get(b"fh_stream_generate")?,
-                stream_read: *dll.get(b"fh_stream_read_rgba")?,
-                stream_import_d3d11: *dll.get(b"fh_stream_import_d3d11")?,
-                stream_import_output_d3d11: *dll.get(b"fh_stream_import_output_d3d11")?,
-                d3d11_fence_import: *dll.get(b"fh_d3d11_fence_import")?,
-                vk_signal: *dll.get(b"fh_vk_signal")?,
-                vk_semaphore_destroy: *dll.get(b"fh_vk_semaphore_destroy")?,
-                stream_warm_up: *dll.get(b"fh_stream_warm_up")?,
-                stream_mouse: *dll.get(b"fh_stream_mouse")?,
-                stream_set_mouse_captured: *dll.get(b"fh_stream_set_mouse_captured")?,
-                stream_warp: *dll.get(b"fh_stream_warp")?,
-                stream_report: *dll.get(b"fh_stream_report_json")?,
+                last_error: *dll
+                    .get(b"fh_last_error")
+                    .context("flyhigh.dll is missing fh_last_error")?,
+                set_gpu_priority: *dll
+                    .get(b"fh_set_gpu_priority")
+                    .context("flyhigh.dll is missing fh_set_gpu_priority")?,
+                engine_options: *dll
+                    .get(b"fh_engine_options_init")
+                    .context("flyhigh.dll is missing fh_engine_options_init")?,
+                create_engine: *dll
+                    .get(b"fh_engine_create")
+                    .context("flyhigh.dll is missing fh_engine_create")?,
+                drop_engine: *dll
+                    .get(b"fh_engine_destroy")
+                    .context("flyhigh.dll is missing fh_engine_destroy")?,
+                engine_info: *dll
+                    .get(b"fh_engine_info")
+                    .context("flyhigh.dll is missing fh_engine_info")?,
+                model_from_bytes: *dll
+                    .get(b"fh_model_from_bytes")
+                    .context("flyhigh.dll is missing fh_model_from_bytes")?,
+                drop_model: *dll
+                    .get(b"fh_model_destroy")
+                    .context("flyhigh.dll is missing fh_model_destroy")?,
+                session_options: *dll
+                    .get(b"fh_session_options_init")
+                    .context("flyhigh.dll is missing fh_session_options_init")?,
+                stream_options: *dll
+                    .get(b"fh_stream_options_init")
+                    .context("flyhigh.dll is missing fh_stream_options_init")?,
+                stream_create: *dll
+                    .get(b"fh_stream_create")
+                    .context("flyhigh.dll is missing fh_stream_create")?,
+                stream_destroy: *dll
+                    .get(b"fh_stream_destroy")
+                    .context("flyhigh.dll is missing fh_stream_destroy")?,
+                stream_add_output: *dll
+                    .get(b"fh_stream_add_output")
+                    .context("flyhigh.dll is missing fh_stream_add_output")?,
+                stream_add_input: *dll
+                    .get(b"fh_stream_add_input")
+                    .context("flyhigh.dll is missing fh_stream_add_input")?,
+                stream_next_input: *dll
+                    .get(b"fh_stream_next_input")
+                    .context("flyhigh.dll is missing fh_stream_next_input")?,
+                stream_write: *dll
+                    .get(b"fh_stream_write_rgba")
+                    .context("flyhigh.dll is missing fh_stream_write_rgba")?,
+                stream_write_mask: *dll
+                    .get(b"fh_stream_write_mask")
+                    .context("flyhigh.dll is missing fh_stream_write_mask")?,
+                stream_classify: *dll
+                    .get(b"fh_stream_classify")
+                    .context("flyhigh.dll is missing fh_stream_classify")?,
+                stream_push: *dll
+                    .get(b"fh_stream_push")
+                    .context("flyhigh.dll is missing fh_stream_push")?,
+                stream_push_idle: *dll
+                    .get(b"fh_stream_push_idle")
+                    .context("flyhigh.dll is missing fh_stream_push_idle")?,
+                stream_resolve_stats: *dll
+                    .get(b"fh_stream_resolve_stats")
+                    .context("flyhigh.dll is missing fh_stream_resolve_stats")?,
+                stream_generate: *dll
+                    .get(b"fh_stream_generate")
+                    .context("flyhigh.dll is missing fh_stream_generate")?,
+                stream_read: *dll
+                    .get(b"fh_stream_read_rgba")
+                    .context("flyhigh.dll is missing fh_stream_read_rgba")?,
+                stream_import_d3d11: *dll
+                    .get(b"fh_stream_import_d3d11")
+                    .context("flyhigh.dll is missing fh_stream_import_d3d11")?,
+                stream_import_output_d3d11: *dll
+                    .get(b"fh_stream_import_output_d3d11")
+                    .context("flyhigh.dll is missing fh_stream_import_output_d3d11")?,
+                d3d11_fence_import: *dll
+                    .get(b"fh_d3d11_fence_import")
+                    .context("flyhigh.dll is missing fh_d3d11_fence_import")?,
+                vk_signal: *dll
+                    .get(b"fh_vk_signal")
+                    .context("flyhigh.dll is missing fh_vk_signal")?,
+                vk_semaphore_destroy: *dll
+                    .get(b"fh_vk_semaphore_destroy")
+                    .context("flyhigh.dll is missing fh_vk_semaphore_destroy")?,
+                stream_warm_up: *dll
+                    .get(b"fh_stream_warm_up")
+                    .context("flyhigh.dll is missing fh_stream_warm_up")?,
+                stream_mouse: *dll
+                    .get(b"fh_stream_mouse")
+                    .context("flyhigh.dll is missing fh_stream_mouse")?,
+                stream_set_mouse_captured: *dll
+                    .get(b"fh_stream_set_mouse_captured")
+                    .context("flyhigh.dll is missing fh_stream_set_mouse_captured")?,
+                stream_warp: *dll
+                    .get(b"fh_stream_warp")
+                    .context("flyhigh.dll is missing fh_stream_warp")?,
+                stream_report: *dll
+                    .get(b"fh_stream_report_json")
+                    .context("flyhigh.dll is missing fh_stream_report_json")?,
                 #[cfg(test)]
-                engine_report: *dll.get(b"fh_engine_report_json")?,
-                warp_options: *dll.get(b"fh_warp_options_init")?,
-                stream_set_warp_options: *dll.get(b"fh_stream_set_warp_options")?,
-                pacer_options: *dll.get(b"fh_pacer_options_init")?,
-                pacer_create: *dll.get(b"fh_pacer_create")?,
-                pacer_set_options: *dll.get(b"fh_pacer_set_options")?,
-                pacer_destroy: *dll.get(b"fh_pacer_destroy")?,
-                pacer_tick: *dll.get(b"fh_pacer_tick")?,
-                pacer_poll: *dll.get(b"fh_pacer_poll")?,
-                pacer_next_due: *dll.get(b"fh_pacer_next_due")?,
-                pacer_source_frame: *dll.get(b"fh_pacer_source_frame")?,
-                pacer_requests: *dll.get(b"fh_pacer_requests")?,
-                pacer_generated: *dll.get(b"fh_pacer_generated")?,
-                pacer_skipped: *dll.get(b"fh_pacer_skipped")?,
-                pacer_request_deadline: *dll.get(b"fh_pacer_request_deadline")?,
-                pacer_pair_ready: *dll.get(b"fh_pacer_pair_ready")?,
-                pacer_cost_sample: *dll.get(b"fh_pacer_cost_sample")?,
-                pacer_wants_pair: *dll.get(b"fh_pacer_wants_pair")?,
-                pacer_mode_change: *dll.get(b"fh_pacer_mode_change")?,
-                pacer_reset: *dll.get(b"fh_pacer_reset")?,
-                pacer_report: *dll.get(b"fh_pacer_report_json")?,
-                pacer_record: *dll.get(b"fh_pacer_record")?,
-                pacer_trace: *dll.get(b"fh_pacer_trace_json")?,
+                engine_report: *dll
+                    .get(b"fh_engine_report_json")
+                    .context("flyhigh.dll is missing fh_engine_report_json")?,
+                warp_options: *dll
+                    .get(b"fh_warp_options_init")
+                    .context("flyhigh.dll is missing fh_warp_options_init")?,
+                stream_set_warp_options: *dll
+                    .get(b"fh_stream_set_warp_options")
+                    .context("flyhigh.dll is missing fh_stream_set_warp_options")?,
+                pacer_options: *dll
+                    .get(b"fh_pacer_options_init")
+                    .context("flyhigh.dll is missing fh_pacer_options_init")?,
+                pacer_create: *dll
+                    .get(b"fh_pacer_create")
+                    .context("flyhigh.dll is missing fh_pacer_create")?,
+                pacer_set_options: *dll
+                    .get(b"fh_pacer_set_options")
+                    .context("flyhigh.dll is missing fh_pacer_set_options")?,
+                pacer_destroy: *dll
+                    .get(b"fh_pacer_destroy")
+                    .context("flyhigh.dll is missing fh_pacer_destroy")?,
+                pacer_tick: *dll
+                    .get(b"fh_pacer_tick")
+                    .context("flyhigh.dll is missing fh_pacer_tick")?,
+                pacer_poll: *dll
+                    .get(b"fh_pacer_poll")
+                    .context("flyhigh.dll is missing fh_pacer_poll")?,
+                pacer_next_due: *dll
+                    .get(b"fh_pacer_next_due")
+                    .context("flyhigh.dll is missing fh_pacer_next_due")?,
+                pacer_source_frame: *dll
+                    .get(b"fh_pacer_source_frame")
+                    .context("flyhigh.dll is missing fh_pacer_source_frame")?,
+                pacer_requests: *dll
+                    .get(b"fh_pacer_requests")
+                    .context("flyhigh.dll is missing fh_pacer_requests")?,
+                pacer_generated: *dll
+                    .get(b"fh_pacer_generated")
+                    .context("flyhigh.dll is missing fh_pacer_generated")?,
+                pacer_skipped: *dll
+                    .get(b"fh_pacer_skipped")
+                    .context("flyhigh.dll is missing fh_pacer_skipped")?,
+                pacer_request_deadline: *dll
+                    .get(b"fh_pacer_request_deadline")
+                    .context("flyhigh.dll is missing fh_pacer_request_deadline")?,
+                pacer_pair_ready: *dll
+                    .get(b"fh_pacer_pair_ready")
+                    .context("flyhigh.dll is missing fh_pacer_pair_ready")?,
+                pacer_cost_sample: *dll
+                    .get(b"fh_pacer_cost_sample")
+                    .context("flyhigh.dll is missing fh_pacer_cost_sample")?,
+                pacer_wants_pair: *dll
+                    .get(b"fh_pacer_wants_pair")
+                    .context("flyhigh.dll is missing fh_pacer_wants_pair")?,
+                pacer_mode_change: *dll
+                    .get(b"fh_pacer_mode_change")
+                    .context("flyhigh.dll is missing fh_pacer_mode_change")?,
+                pacer_reset: *dll
+                    .get(b"fh_pacer_reset")
+                    .context("flyhigh.dll is missing fh_pacer_reset")?,
+                pacer_report: *dll
+                    .get(b"fh_pacer_report_json")
+                    .context("flyhigh.dll is missing fh_pacer_report_json")?,
+                pacer_record: *dll
+                    .get(b"fh_pacer_record")
+                    .context("flyhigh.dll is missing fh_pacer_record")?,
+                pacer_trace: *dll
+                    .get(b"fh_pacer_trace_json")
+                    .context("flyhigh.dll is missing fh_pacer_trace_json")?,
                 _dll: dll,
             })
         }
     }
 
     fn error(&self, action: &str) -> anyhow::Error {
-        let message = unsafe { CStr::from_ptr((self.last_error)()) }.to_string_lossy();
+        let ptr = unsafe { (self.last_error)() };
+        let message = if ptr.is_null() {
+            std::borrow::Cow::Borrowed("no error message")
+        } else {
+            unsafe { CStr::from_ptr(ptr) }.to_string_lossy()
+        };
         anyhow!("FlyHigh {action}: {message}")
     }
 
@@ -362,22 +482,28 @@ impl Api {
     /// starts from a fresh 64 KiB.
     fn json_into(scratch: &mut Vec<u8>, write: impl Fn(*mut c_char, usize) -> i32) -> String {
         const SCRATCH_KEEP: usize = 4 * 1024 * 1024;
-        let mut size = scratch.len().max(64 * 1024);
+        const MAX_SIZE: usize = 16 * 1024 * 1024;
+        let mut size = scratch.len().clamp(64 * 1024, MAX_SIZE);
         let written = loop {
             if scratch.len() < size {
                 scratch.resize(size, 0);
             }
             let written = write(scratch.as_mut_ptr().cast(), size);
-            if written > 0 || size >= 512 * 1024 * 1024 {
+            if (written > 0 && written as usize <= size) || size >= MAX_SIZE {
                 break written;
             }
-            size *= 4;
+            size = (size * 4).max(written.max(0) as usize).min(MAX_SIZE);
         };
-        let text = if written <= 0 {
+        let text = if written <= 0 || written as usize > size {
+            crate::diagnostics::event(
+                "warn",
+                "engine.json_failed",
+                None,
+                format!("FlyHigh JSON call returned {written} for a {size}-byte buffer"),
+            );
             String::new()
         } else {
-            let length = (written as usize).min(size);
-            String::from_utf8_lossy(&scratch[..length])
+            String::from_utf8_lossy(&scratch[..written as usize])
                 .trim_end_matches('\0')
                 .to_string()
         };
@@ -579,11 +705,14 @@ impl Runtime {
         self.api.check(set, "GPU priority").map(|set| set == 1)
     }
 
-    pub(crate) fn pacer_defaults(&self) -> PacerOptions {
+    pub(crate) fn pacer_defaults(&self) -> Result<PacerOptions> {
         unsafe {
             let mut options: PacerOptions = std::mem::zeroed();
-            let _ = (self.api.pacer_options)(&mut options, size_of::<PacerOptions>());
-            options
+            self.api.check(
+                (self.api.pacer_options)(&mut options, size_of::<PacerOptions>()),
+                "pacer options",
+            )?;
+            Ok(options)
         }
     }
 }
@@ -957,7 +1086,7 @@ impl Stream {
                     (api.stream_add_input)(self.handle.as_ptr(), self.engine()),
                     "input slot",
                 )?,
-                slot => slot,
+                slot => api.check(slot, "input slot")?,
             } as u32;
             api.check(
                 (api.stream_write)(
@@ -1307,7 +1436,11 @@ impl Pacer {
     pub(crate) fn request_deadline(&self, request: u64) -> f64 {
         let api = self.api();
         let ms = unsafe { (api.pacer_request_deadline)(self.handle.as_ptr(), request) };
-        if ms < 0.0 { f64::NEG_INFINITY } else { ms }
+        if ms.is_finite() && ms >= 0.0 {
+            ms
+        } else {
+            f64::NEG_INFINITY
+        }
     }
 
     pub(crate) fn pair_ready(&mut self, now_ms: f64) -> Result<usize> {

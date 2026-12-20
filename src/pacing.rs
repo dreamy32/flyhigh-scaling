@@ -102,15 +102,17 @@ impl Playback {
     }
 
     pub(crate) fn set_pacer_options(&mut self, now: Instant, options: &PacerOptions) -> Result<()> {
+        let x2_held = self.x2_held && holds_x2(options);
+        self.apply_options(now, options, x2_held)?;
         self.keep = kept_for(options.queue_capacity);
         self.options = *options;
-        self.x2_held &= holds_x2(options);
-        self.apply_options(now)
+        self.x2_held = x2_held;
+        Ok(())
     }
 
-    fn apply_options(&mut self, now: Instant) -> Result<()> {
-        let mut options = self.options;
-        if self.x2_held {
+    fn apply_options(&mut self, now: Instant, options: &PacerOptions, x2_held: bool) -> Result<()> {
+        let mut options = *options;
+        if x2_held {
             options.limit_to_display = 0;
             options.max_factor = 2;
         }
@@ -124,8 +126,9 @@ impl Playback {
             .frame(host_ms(now), f64::from(refresh_hz), work)
             && holds_x2(&self.options);
         if held != self.x2_held {
+            let options = self.options;
+            self.apply_options(now, &options, held)?;
             self.x2_held = held;
-            self.apply_options(now)?;
         }
         Ok(())
     }

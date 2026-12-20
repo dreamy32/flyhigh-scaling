@@ -23,7 +23,7 @@ fn the_bundled_engine_is_the_one_the_tests_pin() {
 #[test]
 #[ignore = "loads the FlyHigh runtime from runtime/flyhigh or FLYHIGHSCALING_SMOKE_ENGINE"]
 fn pacer_defaults_cross_the_abi_intact() {
-    let options = runtime().pacer_defaults();
+    let options = runtime().pacer_defaults().unwrap();
     println!("{options:?}");
     assert_eq!(options.max_factor, 8);
     assert_eq!(options.limit_to_display, 1);
@@ -44,7 +44,7 @@ fn pacer_defaults_cross_the_abi_intact() {
 fn pacer_takes_every_output_rate() {
     let runtime = runtime();
     for (mode, factor, target_fps) in [(0, 2, 144.), (1, 4, 144.), (2, 2, 144.), (3, 2, 90.)] {
-        let mut options = runtime.pacer_defaults();
+        let mut options = runtime.pacer_defaults().unwrap();
         options.mode = mode;
         options.factor = factor;
         options.target_fps = target_fps;
@@ -60,7 +60,7 @@ fn pacer_takes_every_output_rate() {
 #[ignore = "requires the extracted FlyHigh release"]
 fn pacer_takes_new_options_while_running() {
     let runtime = runtime();
-    let mut pacer = Pacer::new(runtime.clone(), &runtime.pacer_defaults()).unwrap();
+    let mut pacer = Pacer::new(runtime.clone(), &runtime.pacer_defaults().unwrap()).unwrap();
     pacer.tick(0.0).unwrap();
     let mut options = pacer.options();
     options.mode = 1;
@@ -214,7 +214,7 @@ fn present_moving_bar(content: crate::preferences::Content) -> u32 {
     println!("{}", runtime.info);
     let size = (320, 180);
     let mut stream = Stream::new(runtime.clone(), size, &Default::default(), content).unwrap();
-    let mut options = runtime.pacer_defaults();
+    let mut options = runtime.pacer_defaults().unwrap();
     options.lookahead = u32::from(video);
     let mut pacer = Pacer::new(runtime.clone(), &options).unwrap();
     let frame = |n: u32| {
@@ -525,7 +525,7 @@ fn replayed_trace_presents_every_source() {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let runtime = runtime();
     let recorded = &trace["options"];
-    let mut options = runtime.pacer_defaults();
+    let mut options = runtime.pacer_defaults().unwrap();
     options.mode = 0;
     options.max_factor = recorded["max_factor"].as_u64().unwrap() as u32;
     options.lookahead = u32::from(recorded["lookahead"].as_bool().unwrap());
@@ -1287,7 +1287,7 @@ fn the_crosshair_mask_is_a_small_cross_in_the_middle() {
 fn pacer_takes_factors_up_to_32() {
     let runtime = runtime();
     for factor in [16, 32] {
-        let mut options = runtime.pacer_defaults();
+        let mut options = runtime.pacer_defaults().unwrap();
         options.mode = 1;
         options.factor = factor;
         options.max_factor = factor;

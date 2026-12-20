@@ -7,7 +7,7 @@ fn auto_around(fps: f64, hold: bool) -> (usize, f64) {
     const TICK_MS: f64 = 1000.0 / 240.0;
     const SECONDS: f64 = 60.0;
     let runtime = crate::test_support::runtime();
-    let mut options = runtime.pacer_defaults();
+    let mut options = runtime.pacer_defaults().unwrap();
     options.low_latency = 1;
     options.max_factor = 8;
     let mut playback = Playback::new(Pacer::new(runtime, &options).unwrap(), false);
