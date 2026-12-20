@@ -588,7 +588,7 @@ pub(crate) fn run(
                     let wanted = debug.load(Ordering::Relaxed)
                         || COUNTER.load(Ordering::Relaxed)
                         || shared.recorder().is_some()
-                        || stats_every % 30 == 0;
+                        || stats_every.is_multiple_of(30);
                     // With tearing the composition mode decides polling,
                     // so sample it on every present; display lag keeps
                     // the cheaper cadence.

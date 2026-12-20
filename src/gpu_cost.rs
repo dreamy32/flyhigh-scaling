@@ -299,9 +299,9 @@ mod tests {
         assert_eq!(auto_scale_live(cost(9.0, 1.5), 100, 60., 2), 75);
         let just = at_scale(cost(10.0, 0.6), 50);
         assert_eq!(auto_scale(cost(10.0, 0.6), 60., 2), 75);
-        assert_eq!(auto_scale_live(just, 50, 60.), 50);
+        assert_eq!(auto_scale_live(just, 50, 60., 2), 50);
         let light = at_scale(cost(4.0, 0.8), 50);
-        assert_eq!(auto_scale_live(light, 50, 60.), 100);
+        assert_eq!(auto_scale_live(light, 50, 60., 2), 100);
         assert_eq!(auto_scale_live(cost(9.0, 1.5), 100, 30., 2), 100);
         assert_eq!(auto_scale_live(cost(1.6, 1.2), 100, 227., 2), 100);
     }
@@ -438,7 +438,7 @@ mod tests {
                 cost.pair_ms,
                 cost.mid_ms,
                 fit(cost, 8, 60.).fits,
-                auto_scale(cost, 60.),
+                auto_scale(cost, 60., 8),
                 started.elapsed()
             );
         }

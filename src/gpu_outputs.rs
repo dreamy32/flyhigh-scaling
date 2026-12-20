@@ -214,7 +214,7 @@ impl Outputs {
     }
 
     pub(crate) fn wait(&self, mark: u64) -> Result<()> {
-        wait(&self.fence, &self.done, mark)
+        wait(&self.fence, &self.done, mark, WAIT_MS).map(|_| ())
     }
 
     pub(crate) fn waiter(&self) -> Result<Waiter> {
