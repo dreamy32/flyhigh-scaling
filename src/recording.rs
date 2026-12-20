@@ -283,8 +283,10 @@ Attach this zip to your GitHub issue. It holds:
                   one, plus its session.json on its own
   gpu-costs.json  this GPU's measured generation cost, when measured
 
-No picture, no sound and no key presses are in here, and your
-account name is taken out of the paths. The recording holds frame
+No picture, no sound and no key presses are in here. Paths under
+your account's home folder are replaced with ~ wherever they are
+found, including inside the recording; program and window names
+the log mentions are not removed. The recording holds frame
 timings and load, never what was on the screen.
 ";
 
@@ -321,7 +323,6 @@ pub(crate) fn bundle(inputs: BundleInputs) -> Result<PathBuf> {
 
 enum Entry {
     Bytes(Vec<u8>),
-    File(PathBuf),
 }
 
 struct BundleFile {
@@ -407,15 +408,18 @@ fn bundle_in(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            match fs::metadata(&path) {
-                Ok(info) => files.push(BundleFile {
-                    name: format!("recording/{name}"),
-                    bytes: info.len(),
-                    entry: Entry::File(path.clone()),
-                }),
+            // The recording is rebuilt entry by entry with the home
+            // folder redacted, never nested as it was: its own
+            // session.json and log.jsonl carry unredacted paths. If
+            // it cannot be rebuilt it is left out entirely rather
+            // than included raw.
+            match redacted_recording(&path, home) {
+                Ok(bytes) => push_bytes(&mut files, &format!("recording/{name}"), bytes),
                 Err(error) => {
                     missing.push(format!("recording/{name}"));
-                    notes.push(format!("The newest recording could not be read: {error}"));
+                    notes.push(format!(
+                        "The newest recording could not be read and redacted: {error:#}"
+                    ));
                 }
             }
             match recording_session(&path, home) {
@@ -510,9 +514,6 @@ fn bundle_in(
             archive.start_file(file.name.clone(), options)?;
             match &file.entry {
                 Entry::Bytes(bytes) => archive.write_all(bytes)?,
-                Entry::File(path) => {
-                    std::io::copy(&mut File::open(path)?, &mut archive)?;
-                }
             }
         }
         archive.finish()?.flush()?;
@@ -550,13 +551,84 @@ fn recording_session(path: &Path, home: &str) -> Result<Option<Vec<u8>>> {
 
 /// Take the account's home folder out of text, in the plain,
 /// JSON-escaped and forward-slash spellings a path can appear in.
+/// Matching is case-insensitive (Windows paths are), and the match
+/// must end at a path-component boundary: `C:\\Users\\Ann` must not
+/// eat the head of `C:\\Users\\Anna\\...`, which is a different
+/// account's folder, nor of `Ann.bak` or `Ann-2`.
 fn redact(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches(['\\', '/']);
     if home.is_empty() {
         return text.to_owned();
     }
-    text.replace(&home.replace('\\', "\\\\"), "~")
-        .replace(home, "~")
-        .replace(&home.replace('\\', "/"), "~")
+    let mut spellings = vec![
+        home.replace('\\', "\\\\"),
+        home.to_owned(),
+        home.replace('\\', "/"),
+        home.replace('/', "\\"),
+    ];
+    spellings.sort();
+    spellings.dedup();
+    let mut out = text.to_owned();
+    for spelling in &spellings {
+        out = redact_spelling(&out, spelling);
+    }
+    out
+}
+
+fn redact_spelling(text: &str, needle: &str) -> String {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut copied = 0;
+    while index + needle.len() <= chars.len() {
+        let before_ok = index == 0 || !chars[index - 1].1.is_alphanumeric();
+        let after = chars.get(index + needle.len()).map(|&(_, c)| c);
+        let after_ok = after.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'));
+        if before_ok
+            && after_ok
+            && chars[index..index + needle.len()]
+                .iter()
+                .zip(&needle)
+                .all(|(&(_, c), &n)| same(c, n))
+        {
+            out.push_str(&text[copied..chars[index].0]);
+            out.push('~');
+            index += needle.len();
+            copied = chars.get(index).map_or(text.len(), |&(at, _)| at);
+        } else {
+            index += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// The newest recording rebuilt with every entry redacted: the
+/// nested zip's own session.json and log.jsonl hold home paths the
+/// bundle must not carry. Entries are all text (csv, json, jsonl);
+/// anything that is not is passed through lossily rather than raw,
+/// which for a text recording never happens in practice.
+fn redacted_recording(path: &Path, home: &str) -> Result<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(File::open(path)?)?;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_owned();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        writer.start_file(name, options)?;
+        writer.write_all(redact(&String::from_utf8_lossy(&bytes), home).as_bytes())?;
+    }
+    Ok(writer.finish()?.into_inner())
 }
 
 /// Settings fit to send: every folder path reduced to the program
@@ -1004,7 +1076,6 @@ fn log(facts: &Value) -> String {
 }
 
 fn session_lines(log: &str, session: u64, started: u64, home: &str) -> String {
-    let home = home.replace('\\', "\\\\");
     let mut lines = String::new();
     for line in log.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -1017,11 +1088,7 @@ fn session_lines(log: &str, session: u64, started: u64, home: &str) -> String {
             lines.clear();
         }
         if entry["session"].is_null() || entry["session"] == session {
-            if home.is_empty() {
-                lines += line;
-            } else {
-                lines += &line.replace(&home, "~");
-            }
+            lines += &redact(line, home);
             lines.push('\n');
         }
     }

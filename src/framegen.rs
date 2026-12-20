@@ -355,9 +355,13 @@ impl Api {
 
     /// Like `json`, but reuses the caller's scratch buffer: the pacer
     /// report is read several times a second and a fresh zeroed 64 KiB
-    /// allocation each time is pure overhead. The buffer only ever
-    /// grows, and only when the engine asks for more room.
+    /// allocation each time is pure overhead. The buffer grows only
+    /// when the engine asks for more room, and a buffer that grew
+    /// past `SCRATCH_KEEP` for one huge report is dropped instead of
+    /// being pinned for the stream's whole life; the next call
+    /// starts from a fresh 64 KiB.
     fn json_into(scratch: &mut Vec<u8>, write: impl Fn(*mut c_char, usize) -> i32) -> String {
+        const SCRATCH_KEEP: usize = 4 * 1024 * 1024;
         let mut size = scratch.len().max(64 * 1024);
         let written = loop {
             if scratch.len() < size {
@@ -369,13 +373,18 @@ impl Api {
             }
             size *= 4;
         };
-        if written <= 0 {
-            return String::new();
+        let text = if written <= 0 {
+            String::new()
+        } else {
+            let length = (written as usize).min(size);
+            String::from_utf8_lossy(&scratch[..length])
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        if scratch.len() > SCRATCH_KEEP {
+            *scratch = Vec::new();
         }
-        let length = (written as usize).min(size);
-        String::from_utf8_lossy(&scratch[..length])
-            .trim_end_matches('\0')
-            .to_string()
+        text
     }
 }
 

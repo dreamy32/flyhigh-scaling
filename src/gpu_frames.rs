@@ -455,6 +455,13 @@ struct AsyncInner {
     /// compares against it.
     submitted: Option<Arc<GpuFrame>>,
     disabled: bool,
+    /// One deliverer at a time owns verdict order; delivery itself
+    /// happens outside this lock (see `deliver_loop`).
+    delivering: bool,
+    /// Frames abandoned after a failed blocking readback, held so
+    /// the pool cannot recycle a texture a queued dispatch may
+    /// still be writing. Released only with the whole state.
+    quarantined: Vec<Arc<GpuFrame>>,
     stats: AsyncStats,
     logged_at: u64,
 }
@@ -462,6 +469,9 @@ struct AsyncInner {
 struct AsyncState {
     inner: Mutex<AsyncInner>,
     wake: Condvar,
+    /// Notified when a deliverer finishes, for drain/shutdown
+    /// waiters that must not overtake verdicts in flight.
+    delivered: Condvar,
     stopped: AtomicBool,
     context: ID3D11DeviceContext,
     sink: Arc<dyn AsyncSink>,
@@ -651,6 +661,7 @@ impl Frames {
         }
         let context = unsafe { self.device.GetImmediateContext()? };
         let state = Arc::new(AsyncState {
+            delivered: Condvar::new(),
             inner: Mutex::new(AsyncInner {
                 slots,
                 pending: VecDeque::new(),
@@ -658,6 +669,8 @@ impl Frames {
                 counted: None,
                 submitted: None,
                 disabled: false,
+                delivering: false,
+                quarantined: Vec::new(),
                 stats: AsyncStats::default(),
                 logged_at: 0,
             }),
@@ -692,12 +705,14 @@ impl Frames {
         let Some(state) = self.async_state.take() else {
             return;
         };
+        if deliver {
+            drain(&state);
+        } else {
+            abandon(&state);
+        }
         {
             let mut inner = state.inner.lock().unwrap();
             if deliver {
-                if !inner.disabled {
-                    drain(&state, &mut inner);
-                }
                 self.previous = inner.counted.take();
             }
             log_stats(&inner, "shutdown");
@@ -787,51 +802,55 @@ impl Frames {
         pool: &FramePool,
         composed: Instant,
     ) -> Result<AsyncOutcome> {
-        // The lock is held across the submit: it serialises slot
-        // claims and verdict delivery, and the work under it is
-        // queueing GPU commands, not waiting for them, except for the
-        // deliberate stall and drain below. Delivery under the lock
-        // calls into the session, which never calls back into here.
-        let mut inner = state.inner.lock().unwrap();
-        if inner.disabled {
-            return Ok(AsyncOutcome::Sync(inner.counted.take()));
-        }
         // Whatever has landed since the last callback is delivered
         // now, in order, before this frame is even dispatched; the
         // resolver thread is the backstop for when no next callback
-        // comes (a scene that just went static).
-        resolve_ready(state, &mut inner);
-        if inner.disabled {
-            return Ok(AsyncOutcome::Sync(inner.counted.take()));
-        }
-        if inner
-            .submitted
-            .as_ref()
-            .is_some_and(|submitted| submitted.size != size)
-        {
-            // A frame of the old size must never be delivered after
-            // one of the new size: drain blocking, then start the
-            // comparison chain over, as the synchronous path does by
-            // dropping `previous`.
-            drain(state, &mut inner);
+        // comes (a scene that just went static). Delivery runs
+        // outside the inner lock, so it cannot stall a submit behind
+        // the sink's session locks, nor the sink behind a submit.
+        resolve_ready(state);
+        // The lock is held across the submit itself: it serialises
+        // slot claims against the deliverer popping pending, and the
+        // work under it is queueing GPU commands, not waiting for
+        // them. The deliberate stall and drain drop it and re-check.
+        let mut inner = loop {
+            let mut inner = state.inner.lock().unwrap();
             if inner.disabled {
                 return Ok(AsyncOutcome::Sync(inner.counted.take()));
             }
-            inner.decider.reset();
-            inner.counted = None;
-            inner.submitted = None;
-        }
-        if inner.pending.len() >= RING {
-            // The ring is full and the oldest verdict has not landed:
-            // block on that one only. This is the synchronous stall,
-            // reached only when the GPU queue is a full ring behind.
-            inner.stats.stalls += 1;
-            resolve_one(state, &mut inner, true);
-            resolve_ready(state, &mut inner);
-            if inner.disabled {
-                return Ok(AsyncOutcome::Sync(inner.counted.take()));
+            if inner
+                .submitted
+                .as_ref()
+                .is_some_and(|submitted| submitted.size != size)
+            {
+                // A frame of the old size must never be delivered
+                // after one of the new size: drain blocking, then
+                // start the comparison chain over, as the
+                // synchronous path does by dropping `previous`.
+                drop(inner);
+                drain(state);
+                let mut inner = state.inner.lock().unwrap();
+                if inner.disabled {
+                    return Ok(AsyncOutcome::Sync(inner.counted.take()));
+                }
+                inner.decider.reset();
+                inner.counted = None;
+                inner.submitted = None;
+                break inner;
             }
-        }
+            if inner.pending.len() >= RING {
+                // The ring is full and the oldest verdict has not
+                // landed: block on that one only. This is the
+                // synchronous stall, reached only when the GPU
+                // queue is a full ring behind.
+                inner.stats.stalls += 1;
+                drop(inner);
+                resolve_oldest(state);
+                resolve_ready(state);
+                continue;
+            }
+            break inner;
+        };
         let frame = match pool.take(&self.device, size) {
             Ok(frame) => frame,
             Err(accepted) => return Ok(AsyncOutcome::Done(accepted)),
@@ -907,133 +926,265 @@ fn resolver(state: &AsyncState) {
     // late is a frame shown late.
     let _mmcss = crate::mmcss::games();
     loop {
-        let mut inner = state.inner.lock().unwrap();
-        if state.stopped.load(Ordering::Acquire) {
-            return;
+        {
+            let inner = state.inner.lock().unwrap();
+            if state.stopped.load(Ordering::Acquire) {
+                drop(inner);
+                // Backstop for a receiver dropped without
+                // shutdown_async: never drop pending frame Arcs
+                // while their dispatches may still be queued.
+                abandon(state);
+                return;
+            }
+            if inner.disabled || inner.pending.is_empty() {
+                drop(state.wake.wait(inner).unwrap());
+                continue;
+            }
         }
-        if inner.disabled || inner.pending.is_empty() {
-            drop(state.wake.wait(inner).unwrap());
-            continue;
+        resolve_ready(state);
+        let inner = state.inner.lock().unwrap();
+        if !inner.disabled && !inner.pending.is_empty() {
+            // The oldest verdict has not landed yet (or another
+            // thread is delivering it); check again shortly instead
+            // of blocking on it, so a hung GPU queue stalls only the
+            // ring-full submit path, never this thread's shutdown.
+            drop(
+                state
+                    .wake
+                    .wait_timeout(inner, Duration::from_millis(1))
+                    .unwrap()
+                    .0,
+            );
         }
-        resolve_ready(state, &mut inner);
-        if inner.disabled || inner.pending.is_empty() {
-            continue;
-        }
-        // The oldest verdict has not landed yet; check again shortly
-        // instead of blocking on it, so a hung GPU queue stalls only
-        // the ring-full submit path, never this thread's shutdown.
-        drop(
-            state
-                .wake
-                .wait_timeout(inner, Duration::from_millis(1))
-                .unwrap()
-                .0,
-        );
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolve {
+    /// Every verdict whose readback has landed, oldest first.
+    Ready,
+    /// All pending verdicts, blocking on each readback.
+    Drain,
+    /// The oldest verdict only, blocking (the ring-full stall).
+    Oldest,
 }
 
 /// Deliver every pending verdict whose readback has landed, oldest
 /// first. Stops at the first that is still drawing: verdicts are
 /// decided strictly in submission order, because the decider's aside
 /// mask is only meaningful sequentially.
-fn resolve_ready(state: &AsyncState, inner: &mut AsyncInner) {
-    while !inner.disabled && resolve_one(state, inner, false) {}
+fn resolve_ready(state: &AsyncState) {
+    deliver_loop(state, Resolve::Ready);
 }
 
 /// Deliver all pending verdicts, blocking on each readback. Used on
 /// a size change and on shutdown, where order matters more than the
-/// stall. A readback error disables the async path (see `disable`).
-fn drain(state: &AsyncState, inner: &mut AsyncInner) {
-    while !inner.disabled && !inner.pending.is_empty() {
-        resolve_one(state, inner, true);
-    }
-}
-
-/// Resolve the oldest pending frame. Returns whether progress was
-/// made. A non-waiting map that reports still-drawing is the normal
-/// not-ready answer; any other readback error disables async dedup
-/// and drains the ring blocking, rather than propagating into the
-/// capture callback, where an error means permanent CPU fallback.
-fn resolve_one(state: &AsyncState, inner: &mut AsyncInner, blocking: bool) -> bool {
-    let Some(front) = inner.pending.front() else {
-        return false;
-    };
-    let slot = front.slot;
-    match map_flag(&state.context, &inner.slots[slot].read, blocking) {
-        Ok(Some(changed)) => {
-            let pending = inner.pending.pop_front().unwrap();
-            deliver(state, inner, pending, changed);
-            if inner.stats.resolved - inner.logged_at >= 600 {
-                inner.logged_at = inner.stats.resolved;
-                log_stats(inner, "running");
+/// stall. Waits out a deliverer already in flight rather than
+/// overtaking it. A readback error disables the async path.
+fn drain(state: &AsyncState) {
+    loop {
+        {
+            let mut inner = state.inner.lock().unwrap();
+            while inner.delivering {
+                inner = state.delivered.wait(inner).unwrap();
             }
-            true
+            if inner.pending.is_empty() {
+                return;
+            }
         }
-        Ok(None) if !blocking => false,
-        Ok(None) => {
-            disable(
-                state,
-                inner,
-                "blocking flag readback reported still-drawing",
-            );
-            true
-        }
-        Err(error) => {
-            disable(state, inner, &format!("flag readback failed: {error:#}"));
-            true
-        }
+        deliver_loop(state, Resolve::Drain);
     }
 }
 
-/// Turn async dedup off for the rest of this capture and drain the
-/// ring blocking, delivering what is still readable. If even the
-/// blocking readback fails, the pending frames are abandoned and the
-/// counted frame forgotten, so the synchronous path resumes with a
-/// forced `New` — and, if the device is truly broken, fails there in
-/// the usual way instead of here.
-fn disable(state: &AsyncState, inner: &mut AsyncInner, why: &str) {
-    if inner.disabled {
+/// Block until the oldest verdict is delivered and a ring slot is
+/// free, or the path disabled itself trying.
+fn resolve_oldest(state: &AsyncState) {
+    loop {
+        {
+            let mut inner = state.inner.lock().unwrap();
+            while inner.delivering && inner.pending.len() >= RING && !inner.disabled {
+                inner = state.delivered.wait(inner).unwrap();
+            }
+            if inner.disabled || inner.pending.len() < RING {
+                return;
+            }
+        }
+        deliver_loop(state, Resolve::Oldest);
+    }
+}
+
+/// Abandon pending verdicts without delivering them (the session is
+/// stopping): wait out any deliverer, then blocking-map each
+/// pending slot so the queued dispatch is known complete before
+/// its frame Arc is dropped. A slot whose blocking map still fails
+/// has its frames quarantined in the state instead, so the pool
+/// can never recycle a texture the GPU may still be writing.
+fn abandon(state: &AsyncState) {
+    let pending: Vec<Pending> = {
+        let mut inner = state.inner.lock().unwrap();
+        while inner.delivering {
+            inner = state.delivered.wait(inner).unwrap();
+        }
+        inner.counted = None;
+        inner.submitted = None;
+        inner.pending.drain(..).collect()
+    };
+    if pending.is_empty() {
         return;
     }
-    inner.disabled = true;
-    crate::diagnostics::event(
-        "warn",
-        "capture.async_dedup_disabled",
-        None,
-        format!(
-            "{why}; draining {} pending, then synchronous",
-            inner.pending.len()
-        ),
-    );
-    while let Some(front) = inner.pending.front() {
-        let slot = front.slot;
-        match map_flag(&state.context, &inner.slots[slot].read, true) {
-            Ok(Some(changed)) => {
-                let pending = inner.pending.pop_front().unwrap();
-                deliver(state, inner, pending, changed);
+    let reads: Vec<ID3D11Buffer> = {
+        let inner = state.inner.lock().unwrap();
+        pending
+            .iter()
+            .map(|pending| inner.slots[pending.slot].read.clone())
+            .collect()
+    };
+    let mut quarantined = Vec::new();
+    for (pending, read) in pending.into_iter().zip(reads) {
+        if !matches!(map_flag(&state.context, &read, true), Ok(Some(_))) {
+            quarantined.push(pending.frame);
+            quarantined.extend(pending.reference);
+        }
+    }
+    if !quarantined.is_empty() {
+        state.inner.lock().unwrap().quarantined.extend(quarantined);
+    }
+}
+
+/// The one deliverer: claims the role under the lock, then maps,
+/// decides and calls the sink outside it, so delivery neither
+/// stalls submits behind the sink's locks nor waits on the inner
+/// lock while holding session state. Verdict order is submission
+/// order because only the claimed deliverer pops `pending`, and
+/// the decider travels with the role. A readback error disables
+/// async dedup and drains the ring blocking, delivering what is
+/// still readable; if even that fails, the rest are abandoned via
+/// the quarantine in `abandon_pending`, the counted frame is
+/// forgotten, and the synchronous path resumes with a forced `New`.
+fn deliver_loop(state: &AsyncState, mode: Resolve) {
+    let mut decider = {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.delivering || inner.pending.is_empty() {
+            return;
+        }
+        if inner.disabled && mode == Resolve::Ready {
+            return;
+        }
+        inner.delivering = true;
+        std::mem::take(&mut inner.decider)
+    };
+    let mut blocking = mode != Resolve::Ready;
+    let mut resolved_one = false;
+    'deliver: loop {
+        let read = {
+            let inner = state.inner.lock().unwrap();
+            match inner.pending.front() {
+                Some(front) if !(mode == Resolve::Oldest && resolved_one && !inner.disabled) => {
+                    inner.slots[front.slot].read.clone()
+                }
+                _ => break 'deliver,
             }
-            _ => {
-                inner.pending.clear();
-                inner.counted = None;
-                break;
+        };
+        match map_flag(&state.context, &read, blocking) {
+            Ok(Some(changed)) => {
+                let pending = {
+                    let mut inner = state.inner.lock().unwrap();
+                    inner.pending.pop_front().expect("only the deliverer pops")
+                };
+                deliver(state, &mut decider, pending, changed);
+                resolved_one = true;
+            }
+            Ok(None) if !blocking => break 'deliver,
+            failed => {
+                let why = match failed {
+                    Ok(None) => "blocking flag readback reported still-drawing".to_owned(),
+                    Err(error) => format!("flag readback failed: {error:#}"),
+                    Ok(Some(_)) => unreachable!(),
+                };
+                let already_disabled = {
+                    let mut inner = state.inner.lock().unwrap();
+                    let already = inner.disabled;
+                    if !already {
+                        inner.disabled = true;
+                        crate::diagnostics::event(
+                            "warn",
+                            "capture.async_dedup_disabled",
+                            None,
+                            format!(
+                                "{why}; draining {} pending, then synchronous",
+                                inner.pending.len()
+                            ),
+                        );
+                    }
+                    already
+                };
+                if already_disabled {
+                    // Even the blocking drain cannot read this slot:
+                    // abandon what is left, quarantining frames
+                    // whose completion cannot be proven.
+                    abandon_pending(state);
+                    break 'deliver;
+                }
+                // Drain the rest blocking, delivering what is readable.
+                blocking = true;
             }
         }
     }
-    inner.submitted = None;
-    log_stats(inner, "disabled");
+    let mut inner = state.inner.lock().unwrap();
+    inner.decider = decider;
+    inner.delivering = false;
+    if inner.disabled {
+        inner.submitted = None;
+        log_stats(&inner, "disabled");
+    }
+    drop(inner);
+    state.delivered.notify_all();
     state.wake.notify_all();
 }
 
-/// Decide one resolved frame and hand it to the sink. The readback
-/// landing proves the dispatch that wrote the frame has completed,
-/// so delivering it now carries the same guarantee the synchronous
-/// blocking map gave.
-fn deliver(state: &AsyncState, inner: &mut AsyncInner, pending: Pending, changed: Changed) {
+/// Abandon the pending queue from inside the deliverer role: same
+/// completion wait and quarantine as `abandon`, without waiting on
+/// a deliverer (this thread is it).
+fn abandon_pending(state: &AsyncState) {
+    let pending: Vec<Pending> = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.counted = None;
+        inner.submitted = None;
+        inner.pending.drain(..).collect()
+    };
+    let reads: Vec<ID3D11Buffer> = {
+        let inner = state.inner.lock().unwrap();
+        pending
+            .iter()
+            .map(|pending| inner.slots[pending.slot].read.clone())
+            .collect()
+    };
+    let mut quarantined = Vec::new();
+    for (pending, read) in pending.into_iter().zip(reads) {
+        if !matches!(map_flag(&state.context, &read, true), Ok(Some(_))) {
+            quarantined.push(pending.frame);
+            quarantined.extend(pending.reference);
+        }
+    }
+    if !quarantined.is_empty() {
+        state.inner.lock().unwrap().quarantined.extend(quarantined);
+    }
+}
+
+/// Decide one resolved frame and hand it to the sink, outside the
+/// inner lock. The readback landing proves the dispatch that wrote
+/// the frame has completed, so delivering it now carries the same
+/// guarantee the synchronous blocking map gave.
+fn deliver(state: &AsyncState, decider: &mut Decider, pending: Pending, changed: Changed) {
     assert_eq!(pending.size, pending.frame.size);
     let changed = pending.reference.is_some().then_some(changed);
-    let verdict = inner.decider.decide(changed, &mut |mask| {
+    let verdict = decider.decide(changed, &mut |mask| {
         state.sink.counts(pending.composed, mask)
     });
+    state
+        .sink
+        .delivered(&state.context, verdict, &pending.frame, pending.composed);
+    let mut inner = state.inner.lock().unwrap();
     inner.stats.resolved += 1;
     match verdict {
         Verdict::New => {
@@ -1043,9 +1194,10 @@ fn deliver(state: &AsyncState, inner: &mut AsyncInner, pending: Pending, changed
         Verdict::Repeat => inner.stats.repeat += 1,
         Verdict::Aside => inner.stats.aside += 1,
     }
-    state
-        .sink
-        .delivered(&state.context, verdict, &pending.frame, pending.composed);
+    if inner.stats.resolved - inner.logged_at >= 600 {
+        inner.logged_at = inner.stats.resolved;
+        log_stats(&inner, "running");
+    }
 }
 
 fn log_stats(inner: &AsyncInner, when: &str) {

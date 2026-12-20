@@ -188,10 +188,21 @@ fn pool_cap_follows_the_pacer_queue() {
             output_cap(&generation, content),
         )
     };
-    assert_eq!(at(2, Content::Game), (6, 12));
-    assert_eq!(at(4, Content::Game), (6, 12));
-    assert_eq!(at(32, Content::Game), (34, 40));
-    assert_eq!(at(4, Content::Video), (24, 30));
-    assert_eq!(at(32, Content::Video), (96, MAX_CAP));
+    assert_eq!(at(2, Content::Game), (6, 14));
+    assert_eq!(at(4, Content::Game), (6, 14));
+    assert_eq!(at(32, Content::Game), (34, 42));
+    assert_eq!(at(4, Content::Video), (24, 32));
+    assert_eq!(at(32, Content::Video), (40, MAX_CAP));
     assert_eq!(at(4, Content::Auto), at(4, Content::Game));
+    for ceiling in [1, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
+        for content in [Content::Game, Content::Video, Content::Anime, Content::Auto] {
+            let (queue, cap) = at(ceiling, content);
+            // keep (queue + 4) + present + warp + in-flight (2)
+            assert!(
+                queue as usize + 8 <= cap,
+                "ceiling {ceiling} {content:?}: queue {queue} cap {cap}"
+            );
+            assert!(cap <= MAX_CAP);
+        }
+    }
 }

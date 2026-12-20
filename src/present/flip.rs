@@ -402,6 +402,15 @@ impl VBlank {
                     self.intervals.push_back(interval);
                     let at = self.sorted.partition_point(|known| *known < interval);
                     self.sorted.insert(at, interval);
+                    // Self-heal: if the two ever disagree (the aged-out
+                    // interval was not found above, say), rebuild the
+                    // sorted copy instead of letting it grow past
+                    // INTERVALS and skew the median for good.
+                    if self.sorted.len() != self.intervals.len() {
+                        self.sorted.clear();
+                        self.sorted.extend(self.intervals.iter().copied());
+                        self.sorted.sort_unstable();
+                    }
                 }
             }
             None if !waited => {

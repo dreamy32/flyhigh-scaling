@@ -401,14 +401,25 @@ fn a_bundle_carries_the_logs_and_the_newest_recording() {
     let log = String::from_utf8_lossy(bundle_entry(&entries, "logs/flyhighscaling.jsonl"));
     assert!(log.contains(r"~\\app") && !log.contains("Someone"), "{log}");
     assert!(bundle_entry(&entries, "logs/previous.jsonl").starts_with(b"{"));
-    assert_eq!(
+    // The nested recording is rebuilt with its entries redacted,
+    // never nested as it was: its own session.json held the home
+    // path in the clear.
+    let nested_path = base.path().join("nested.zip");
+    fs::write(
+        &nested_path,
         bundle_entry(
             &entries,
-            "recording/FlyHighScaling_game_2026-12-20_04-00-00.zip"
+            "recording/FlyHighScaling_game_2026-12-20_04-00-00.zip",
         ),
-        fs::read(&recording).unwrap().as_slice(),
-        "the recording is nested as it was"
+    )
+    .unwrap();
+    let nested = bundle_entries(&nested_path);
+    let nested_session = String::from_utf8_lossy(bundle_entry(&nested, "session.json"));
+    assert!(
+        nested_session.contains(r"~\\game") && !nested_session.contains("Someone"),
+        "{nested_session}"
     );
+    assert_eq!(bundle_entry(&nested, "seconds.csv"), b"s,captured\n0,60\n");
     let session = String::from_utf8_lossy(bundle_entry(&entries, "recording/session.json"));
     assert!(
         session.contains(r"~\\game") && !session.contains("Someone"),
@@ -484,4 +495,20 @@ fn only_the_newest_bundles_are_kept() {
             .count(),
         BUNDLES
     );
+}
+
+#[test]
+fn redaction_is_case_insensitive_and_stops_at_component_boundaries() {
+    let home = r"C:\Users\Ann";
+    assert_eq!(redact(r"c:\users\ann\game", home), r"~\game");
+    assert_eq!(redact(r"C:\\USERS\\ANN\\game", home), r"~\\game");
+    assert_eq!(redact("C:/Users/Ann/game", home), "~/game");
+    assert_eq!(redact(r#""C:\Users\Ann""#, home), r#""~""#);
+    // A different account whose name starts with this one, and
+    // sibling files, are not this home folder.
+    assert_eq!(redact(r"C:\Users\Anna\game", home), r"C:\Users\Anna\game");
+    assert_eq!(redact(r"C:\Users\Ann.bak", home), r"C:\Users\Ann.bak");
+    assert_eq!(redact(r"C:\Users\Ann-2\game", home), r"C:\Users\Ann-2\game");
+    assert_eq!(redact("nothing here", ""), "nothing here");
+    assert_eq!(redact(r"C:\Users\Ann\game", "C:\\Users\\Ann\\"), r"~\game");
 }

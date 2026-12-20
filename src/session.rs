@@ -341,6 +341,11 @@ pub(crate) struct Shared {
     engine_gpu: Option<String>,
     capture_adapter: Mutex<Option<AdapterInfo>>,
     capture_adapter_noted: AtomicBool,
+    capture_adapter_unknown_logged: AtomicBool,
+    /// Bumped every time a stream is dropped or released; a warp
+    /// that was waiting on its fence across the drop discards its
+    /// result instead of presenting a frame of the old stream.
+    stream_generation: AtomicU64,
     /// Capture and the chosen engine GPU are different adapters, as
     /// far as the selector resolves; remembered so the soft warning
     /// comes back when a harder one clears.
@@ -362,6 +367,10 @@ pub(crate) struct Shared {
     /// else waits and then reads the fresh copy. Lock order is
     /// cache before state, never the reverse.
     pacer_cache: Mutex<Option<(Instant, Arc<str>)>>,
+    /// Bumped after a new playback is installed; a report read that
+    /// started before the bump must not cache the old pacer's
+    /// report over the new one's.
+    pacer_generation: AtomicU64,
 }
 
 const PACER_REPORT_TTL: Duration = Duration::from_millis(150);
@@ -487,17 +496,24 @@ impl Shared {
     /// engine GPU on another adapter earns the soft warning here,
     /// before any frame has had to prove it the slow way.
     pub(crate) fn note_capture_adapter(&self, adapter: Option<AdapterInfo>) {
+        // Latch only on a real adapter: a failed lookup must not
+        // silence a later attempt that succeeds.
+        let Some(adapter) = adapter else {
+            if !self
+                .capture_adapter_unknown_logged
+                .swap(true, Ordering::AcqRel)
+            {
+                self.log(
+                    "warn",
+                    "capture.adapter",
+                    "unknown: the capture device has no DXGI adapter",
+                );
+            }
+            return;
+        };
         if self.capture_adapter_noted.swap(true, Ordering::AcqRel) {
             return;
         }
-        let Some(adapter) = adapter else {
-            self.log(
-                "warn",
-                "capture.adapter",
-                "unknown: the capture device has no DXGI adapter",
-            );
-            return;
-        };
         self.log(
             "info",
             "capture.adapter",
@@ -551,8 +567,6 @@ impl Shared {
     }
 
     fn new_playback(&self, runtime: &Arc<Runtime>) -> anyhow::Result<()> {
-        // A new pacer must not be described by the old one's report.
-        *self.pacer_cache.lock().unwrap() = None;
         let content = self.content();
         let generation = self.generation();
         let mut state = self.state.lock().unwrap();
@@ -567,6 +581,15 @@ impl Shared {
         state.game = content == Content::Game;
         state.playback = Some(playback);
         state.cadence = (generation.even_pacing && content == Content::Game).then(Default::default);
+        drop(state);
+        // A new pacer must not be described by the old one's report.
+        // Bump and clear only after the install, and never under the
+        // state lock (lock order is cache before state): a report
+        // read in flight across the swap sees the generation change
+        // and does not cache, and anything it cached before the bump
+        // is cleared here.
+        self.pacer_generation.fetch_add(1, Ordering::AcqRel);
+        *self.pacer_cache.lock().unwrap() = None;
         Ok(())
     }
 
@@ -661,6 +684,7 @@ impl Shared {
             return None;
         }
         let target = self.target?;
+        let stream_generation = self.stream_generation.load(Ordering::Acquire);
         let started = Instant::now();
         let Some(gpu) = GENERATION.try_lock_for(WARP_WAIT) else {
             self.state.lock().unwrap().metrics.warp_missed += 1;
@@ -728,6 +752,16 @@ impl Shared {
             }),
             None => Ok(None),
         });
+        // The stream was dropped or rebuilt while the warp fence was
+        // in flight: the result belongs to the old stream, so drop
+        // it and present unwarped, as for a missed warp.
+        let turned = match turned {
+            Ok(Some(_)) if self.stream_generation.load(Ordering::Acquire) != stream_generation => {
+                self.state.lock().unwrap().metrics.warp_missed += 1;
+                Ok(None)
+            }
+            turned => turned,
+        };
         match turned {
             Ok(Some(pixels)) => {
                 let took = started.elapsed();
@@ -1034,6 +1068,7 @@ impl Shared {
         {
             return Some(report.clone());
         }
+        let generation = self.pacer_generation.load(Ordering::Acquire);
         let report: Arc<str> = self
             .state
             .lock()
@@ -1042,7 +1077,11 @@ impl Shared {
             .as_mut()?
             .report()
             .into();
-        *cache = Some((Instant::now(), report.clone()));
+        // Cache only if no new playback was installed while the FFI
+        // call ran; the report itself is still returned either way.
+        if self.pacer_generation.load(Ordering::Acquire) == generation {
+            *cache = Some((Instant::now(), report.clone()));
+        }
         Some(report)
     }
 
@@ -1334,6 +1373,7 @@ impl Shared {
 
     fn release_stream(&self) {
         let _gpu = GENERATION.lock();
+        self.stream_generation.fetch_add(1, Ordering::AcqRel);
         *self.side.lock().unwrap() = Side::default();
         if let Some(runtime) = self.runtime.get() {
             let _ = runtime.set_gpu_priority(false);
@@ -1426,14 +1466,25 @@ impl Shared {
         // One collector for the worker's whole life: it blocks on each
         // pair fence and stamps the cost when the fence actually lands,
         // so the worker neither waits nor guesses the cost at collect
-        // time. It ends when the worker drops the sender.
-        let (pair_tx, pair_jobs) = mpsc::channel::<(Arc<Waiter>, u64, Instant, u64)>();
+        // time. It ends when the worker drops the sender. The job
+        // channel is bounded and the worker only try_sends: if the
+        // collector falls behind (a fence that will not land), stale
+        // samples are dropped instead of queueing without bound
+        // behind a wait that no longer describes the current pair.
+        let (pair_tx, pair_jobs) = mpsc::sync_channel::<(Arc<Waiter>, u64, Instant, u64)>(4);
         let (pair_done, pair_rx) = mpsc::channel::<(u64, Duration)>();
         thread::spawn(move || {
             // The cost it stamps feeds pacing; waking late after the
             // fence lands would inflate every pair sample.
             let _mmcss = crate::mmcss::games();
+            let mut wait_failed = 0_u64;
             while let Ok((waiter, mark, started, generation)) = pair_jobs.recv() {
+                // Older than ~100 ms the sample describes a stall, not
+                // the pair cost pacing wants, and waiting on it only
+                // delays fresher jobs behind it.
+                if started.elapsed() > Duration::from_millis(100) {
+                    continue;
+                }
                 match waiter.wait(mark) {
                     Ok(()) => {
                         if pair_done.send((generation, started.elapsed())).is_err() {
@@ -1442,8 +1493,18 @@ impl Shared {
                     }
                     // Timed out (or the fence failed): the elapsed time
                     // is the wait, not the pair, so send no sample.
+                    // Latched: the first failure and every hundredth,
+                    // not one log line per pair while the fence is bad.
                     Err(error) => {
-                        diagnostics::event("warn", "pair.wait_failed", None, format!("{error:#}"))
+                        wait_failed += 1;
+                        if wait_failed == 1 || wait_failed.is_multiple_of(100) {
+                            diagnostics::event(
+                                "warn",
+                                "pair.wait_failed",
+                                None,
+                                format!("{error:#} ({wait_failed} so far)"),
+                            );
+                        }
                     }
                 }
             }
@@ -1455,6 +1516,9 @@ impl Shared {
             times: VecDeque::new(),
             held: VecDeque::new(),
             outputs_failed: false,
+            outputs_failures: 0,
+            outputs_retry_at: None,
+            pair_wait_failed: 0,
             pool_exhausted_logged: false,
             calibration_read: Instant::now(),
             pair_tx,
@@ -1517,9 +1581,17 @@ struct Worker<'a> {
     times: VecDeque<Instant>,
     held: VecDeque<Pixels>,
     outputs_failed: bool,
+    /// Consecutive output-pool failures and when the next attempt is
+    /// allowed: a pool that cannot be made is retried on rebuilds
+    /// with backoff, not on every frame that drops the stream.
+    outputs_failures: u32,
+    outputs_retry_at: Option<Instant>,
+    /// Worker-side pair.wait_failed lines, latched like the
+    /// collector's: first and every hundredth.
+    pair_wait_failed: u64,
     pool_exhausted_logged: bool,
     calibration_read: Instant,
-    pair_tx: mpsc::Sender<(Arc<Waiter>, u64, Instant, u64)>,
+    pair_tx: mpsc::SyncSender<(Arc<Waiter>, u64, Instant, u64)>,
     pair_rx: mpsc::Receiver<(u64, Duration)>,
     pair_generation: u64,
 }
@@ -1545,6 +1617,17 @@ impl Worker<'_> {
         match latest {
             Some(cost) => self.record_pair_cost(cost),
             None => Ok(()),
+        }
+    }
+
+    fn note_pair_wait_failed(&mut self, message: &str) {
+        self.pair_wait_failed += 1;
+        if self.pair_wait_failed == 1 || self.pair_wait_failed.is_multiple_of(100) {
+            self.shared.log(
+                "warn",
+                "pair.wait_failed",
+                format!("{message} ({} so far)", self.pair_wait_failed),
+            );
         }
     }
 
@@ -1631,30 +1714,43 @@ impl Worker<'_> {
         // answer: waiting first left a GPU bubble between the last mid
         // and the pair. Answers still precede pushed/pair_ready below,
         // so the pacer sees the same call order as before.
-        let batch = self.submit(requests)?;
+        let (batch, submit_error) = self.submit(requests);
 
         let pending = self.push_pair(slot, arrived, wants_pair);
-        // Answer even if the push failed: the mids are already on the
-        // GPU, and leaving them unanswered would strand their requests
-        // in the pacer.
-        if let Some(batch) = batch {
-            self.answer(batch)?;
+        // Answer even if the push (or part of the submit) failed: the
+        // mids are already on the GPU, and leaving them unanswered
+        // would strand their requests in the pacer. The first error
+        // is returned only once every request has its answer.
+        let mut first_error = submit_error;
+        if let Some(batch) = batch
+            && let Err(error) = self.answer(batch)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         match pending? {
             Some(Ok((waiter, mark, started))) => {
                 let job = (waiter, mark, started, self.pair_generation);
-                if let Err(error) = self.pair_tx.send(job) {
-                    self.shared
-                        .log("warn", "pair.wait_failed", "pair cost collector is gone");
-                    self.record_pair_cost(error.0.2.elapsed())?;
+                match self.pair_tx.try_send(job) {
+                    Ok(()) => {}
+                    // Collector behind: drop this sample. The next
+                    // pair's sample is fresher anyway, and queueing
+                    // stale jobs behind a stuck fence helps nothing.
+                    Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(job)) => {
+                        self.note_pair_wait_failed("pair cost collector is gone");
+                        self.record_pair_cost(job.2.elapsed())?;
+                    }
                 }
             }
             // No outputs to fence on, or signalling failed: fall back to
             // the CPU-side cost, as before the async collector.
             Some(Err((error, started))) => {
                 if let Some(error) = error {
-                    self.shared
-                        .log("warn", "pair.wait_failed", format!("{error:#}"));
+                    self.note_pair_wait_failed(&format!("{error:#}"));
                 }
                 self.record_pair_cost(started.elapsed())?;
             }
@@ -1817,8 +1913,27 @@ impl Worker<'_> {
         Ok(report)
     }
 
+    /// The output pool failed again: remember when it may be retried.
+    /// Backoff doubles per consecutive failure (2 s, 4 s, ... 60 s),
+    /// so a permanently broken pool is not remade on every rebuild
+    /// or size change, while a transient failure still recovers.
+    fn note_outputs_failed(&mut self) {
+        self.outputs_failed = true;
+        self.outputs_failures = self.outputs_failures.saturating_add(1);
+        let backoff = Duration::from_secs((1_u64 << self.outputs_failures.min(6)).min(60));
+        self.outputs_retry_at = Some(Instant::now() + backoff);
+    }
+
     fn drop_stream(&mut self, side: &mut Side) {
         *side = Side::default();
+        self.shared.stream_generation.fetch_add(1, Ordering::AcqRel);
+        // A rebuild may retry the output pool once the backoff has
+        // run out; until then the failed latch stays, so the pool is
+        // not attempted again on the very next frame.
+        if self.outputs_failed && self.outputs_retry_at.is_none_or(|at| at <= Instant::now()) {
+            self.outputs_failed = false;
+            self.outputs_retry_at = None;
+        }
         // Pair costs still in flight belong to the old stream; the new
         // generation tag keeps them out of the next playback. Rebuild
         // and new_stream both pass through here.
@@ -1860,14 +1975,18 @@ impl Worker<'_> {
             };
             self.shared.pool_cap.store(cap, Ordering::Relaxed);
             match Outputs::new(&self.runtime, size, device, cap) {
-                Ok(outputs) => side.outputs = Some(outputs),
+                Ok(outputs) => {
+                    side.outputs = Some(outputs);
+                    self.outputs_failures = 0;
+                    self.outputs_retry_at = None;
+                }
                 Err(error) => {
                     self.shared.log(
                         "warn",
                         "generation.outputs_unavailable",
                         format!("{error:#}"),
                     );
-                    self.outputs_failed = true;
+                    self.note_outputs_failed();
                     self.shared.warn_through_memory();
                 }
             }
@@ -1941,7 +2060,7 @@ impl Worker<'_> {
                     format!("{error:#}"),
                 );
                 side.outputs = None;
-                self.outputs_failed = true;
+                self.note_outputs_failed();
                 self.shared.warn_through_memory();
             }
         }
@@ -2081,8 +2200,16 @@ impl Worker<'_> {
     }
 
     fn serve(&mut self, requests: Vec<Request>) -> anyhow::Result<()> {
-        match self.submit(requests)? {
-            Some(batch) => self.answer(batch),
+        let (batch, submit_error) = self.submit(requests);
+        let mut first_error = submit_error;
+        if let Some(batch) = batch
+            && let Err(error) = self.answer(batch)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -2095,12 +2222,18 @@ impl Worker<'_> {
     /// sees generated/skipped for the mids before pushed/pair_ready,
     /// exactly as when the pair was pushed after the answers; only the
     /// GPU submission moved earlier.
-    fn submit(&mut self, requests: Vec<Request>) -> anyhow::Result<Option<Batch>> {
-        self.collect_pair_costs()?;
+    ///
+    /// Errors do not abandon the batch: the first one is collected
+    /// and returned beside the batch, every wanted request still
+    /// gets submitted or answered `None`, and the caller returns
+    /// the error only after answering. A request left unanswered
+    /// strands in the pacer and stalls every later one behind it.
+    fn submit(&mut self, requests: Vec<Request>) -> (Option<Batch>, Option<anyhow::Error>) {
+        let mut first_error = self.collect_pair_costs().err();
         let wanted: Vec<Request> = {
             let mut state = self.shared.state.lock().unwrap();
             let Some(playback) = state.playback.as_mut() else {
-                return Ok(None);
+                return (None, first_error);
             };
             requests
                 .into_iter()
@@ -2115,7 +2248,7 @@ impl Worker<'_> {
                 .collect()
         };
         if wanted.is_empty() {
-            return Ok(None);
+            return (None, first_error);
         }
         let game = self.shared.content() == Content::Game;
         let back = usize::from(!game);
@@ -2131,7 +2264,18 @@ impl Worker<'_> {
             let _gpu = GENERATION.lock();
             let mut side = self.shared.side.lock().unwrap();
             let Some(size) = side.stream.as_ref().map(|stream| stream.size) else {
-                return Ok(None);
+                // No stream to generate on (dropped, not yet remade):
+                // dismiss every wanted request instead of stranding
+                // them in the pacer unanswered.
+                drop(side);
+                drop(_gpu);
+                let mut state = self.shared.state.lock().unwrap();
+                if let Some(playback) = state.playback.as_mut() {
+                    for request in &wanted {
+                        playback.dismiss(request);
+                    }
+                }
+                return (None, first_error);
             };
             let mut made = Vec::with_capacity(wanted.len());
             for request in &wanted {
@@ -2153,7 +2297,7 @@ impl Worker<'_> {
                         self.shared
                             .log("warn", "generation.outputs_failed", format!("{error:#}"));
                         side.outputs = None;
-                        self.outputs_failed = true;
+                        self.note_outputs_failed();
                         self.shared.warn_through_memory();
                         Queued::NoTexture
                     }
@@ -2186,7 +2330,18 @@ impl Worker<'_> {
                     Queued::NoTexture | Queued::Exhausted => {
                         self.shared.pool_downloads.fetch_add(1, Ordering::Relaxed);
                         let at = Instant::now();
-                        let generated = self.download(&mut side, request.t)?;
+                        // A failed download answers this request
+                        // `None` and is reported after the batch;
+                        // the rest still get their mids.
+                        let generated = match self.download(&mut side, request.t) {
+                            Ok(generated) => generated,
+                            Err(error) => {
+                                if first_error.is_none() {
+                                    first_error = Some(error);
+                                }
+                                None
+                            }
+                        };
                         Made::Done(generated, at.elapsed())
                     }
                     Queued::NotWritten => Made::Done(None, Duration::ZERO),
@@ -2203,14 +2358,17 @@ impl Worker<'_> {
             };
             (made, waiter, size)
         };
-        Ok(Some(Batch {
-            wanted,
-            made,
-            waiter,
-            size: (width, height),
-            started,
-            pair,
-        }))
+        (
+            Some(Batch {
+                wanted,
+                made,
+                waiter,
+                size: (width, height),
+                started,
+                pair,
+            }),
+            first_error,
+        )
     }
 
     /// Wait each submitted mid's fence in order and answer the pacer.
@@ -2228,6 +2386,7 @@ impl Worker<'_> {
             pair,
         } = batch;
         let mut last = started;
+        let mut first_error = None;
         for (request, made) in wanted.iter().zip(made) {
             let (generated, cost) = match made {
                 Made::Queued(Queued::Sent { frame, held, mark }) => {
@@ -2262,8 +2421,8 @@ impl Worker<'_> {
                 state.metrics.synthesis = cost;
                 state.metrics.completed.record(now);
             }
-            if let Some(playback) = state.playback.as_mut() {
-                playback.answer(
+            if let Some(playback) = state.playback.as_mut()
+                && let Err(error) = playback.answer(
                     now,
                     request,
                     generated.map(|(pixels, held)| Picture {
@@ -2275,12 +2434,20 @@ impl Worker<'_> {
                         held,
                     }),
                     cost,
-                )?;
+                )
+                && first_error.is_none()
+            {
+                // Keep answering the rest of the batch; the first
+                // error is returned once everyone has an answer.
+                first_error = Some(error);
             }
             drop(state);
             self.shared.generated_signal.set();
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2377,26 +2544,37 @@ const FLYHIGH_COMPUTE_BUDGET: f64 = 0.9;
 /// timeBeginPeriod/timeEndPeriod pair.
 struct TimerResolution;
 
-static TIMER_USERS: Mutex<usize> = Mutex::new(0);
+static TIMER: Mutex<(usize, bool)> = Mutex::new((0, false));
 
 impl TimerResolution {
     fn new() -> Self {
-        let mut users = TIMER_USERS.lock().unwrap();
-        if *users == 0 {
-            unsafe {
-                windows::Win32::Media::timeBeginPeriod(1);
+        let mut timer = TIMER.lock().unwrap();
+        if timer.0 == 0 {
+            // TIMERR_NOERROR is 0; anything else means the period was
+            // not raised, and a matching timeEndPeriod must not be
+            // issued for a begin that never took.
+            let result = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+            timer.1 = result == 0;
+            if !timer.1 {
+                diagnostics::event(
+                    "warn",
+                    "timer.resolution_failed",
+                    None,
+                    format!("timeBeginPeriod(1) returned {result}"),
+                );
             }
         }
-        *users += 1;
+        timer.0 += 1;
         Self
     }
 }
 
 impl Drop for TimerResolution {
     fn drop(&mut self) {
-        let mut users = TIMER_USERS.lock().unwrap();
-        *users -= 1;
-        if *users == 0 {
+        let mut timer = TIMER.lock().unwrap();
+        timer.0 = timer.0.saturating_sub(1);
+        if timer.0 == 0 && timer.1 {
+            timer.1 = false;
             unsafe {
                 windows::Win32::Media::timeEndPeriod(1);
             }

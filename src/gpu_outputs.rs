@@ -25,9 +25,21 @@ use crate::{
 pub(crate) const MAX_CAP: usize = 48;
 const WAIT_MS: u32 = 1000;
 
-/// How deep the pacer may queue generated frames for this content. The
-/// output pool is sized from the same number, so the two cannot drift.
-pub(crate) fn queue_capacity(generation: &Generation, content: Content) -> u32 {
+/// Textures that must fit in the pool beside the pacer queue itself:
+/// playback keeps `queue + 4` pictures (`pacing::kept_for`), and
+/// around them sit the frame being presented (1), a warp output (1)
+/// and the mids in flight while a batch is submitted (2). Queue,
+/// keep and cap are all derived with this one slack, so
+/// `keep + present + warp + in-flight <= cap` holds at every factor:
+/// game x32 is queue 34, keep 38, cap 42 (38 + 1 + 1 + 2 = 42); game
+/// x2 is queue 6, keep 10, cap 14. Video wants a queue of
+/// `3 * ceiling`, but the cap is clamped to `MAX_CAP`, so the queue
+/// is cut to fit under it instead of promising the pacer frames the
+/// pool cannot hold: video x32 is queue 40 under cap 48 (not 96),
+/// video x4 queue 24 under cap 32.
+const POOL_SLACK: u32 = 8;
+
+fn raw_queue(generation: &Generation, content: Content) -> u32 {
     match content {
         // Auto is unresolved only in estimates; a session resolves it to
         // Game or Video first, and most sources are games.
@@ -36,11 +48,21 @@ pub(crate) fn queue_capacity(generation: &Generation, content: Content) -> u32 {
     }
 }
 
+/// How deep the pacer may queue generated frames for this content. The
+/// output pool is sized from the same number, so the two cannot drift.
+pub(crate) fn queue_capacity(generation: &Generation, content: Content) -> u32 {
+    let raw = raw_queue(generation, content);
+    // Never promise more queue than the (clamped) pool can hold
+    // beside the slack above.
+    raw.min(output_cap(generation, content) as u32 - POOL_SLACK)
+}
+
 /// Pool bound: the pacer queue plus the frames in flight around it
-/// (being generated, being presented, warp), clamped so a small factor
-/// still has slack and x32 video cannot grow without limit.
+/// (see `POOL_SLACK`), clamped so x32 video cannot grow without
+/// limit. Game queues are small enough that the clamp never binds
+/// and the cap is exactly `queue + POOL_SLACK`.
 pub(crate) fn output_cap(generation: &Generation, content: Content) -> usize {
-    (queue_capacity(generation, content) + 6).clamp(12, MAX_CAP as u32) as usize
+    (raw_queue(generation, content) + POOL_SLACK).clamp(12, MAX_CAP as u32) as usize
 }
 
 pub(crate) struct Outputs {
