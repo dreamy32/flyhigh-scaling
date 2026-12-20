@@ -222,6 +222,13 @@ impl Button {
         self
     }
 
+    /// Narrower pills: seven settings tabs plus Reset must fit the
+    /// minimum window width.
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
     pub(crate) fn active(mut self, active: bool) -> Self {
         self.active = active;
         self
@@ -779,6 +786,7 @@ impl Render for Legend {
 pub(crate) struct Segmented {
     options: Vec<(ElementId, SharedString, bool, OnClick)>,
     inset: bool,
+    compact: bool,
 }
 
 impl Segmented {
@@ -786,6 +794,7 @@ impl Segmented {
         Self {
             options: Vec::new(),
             inset: false,
+            compact: false,
         }
     }
 
@@ -811,6 +820,7 @@ impl RenderOnce for Segmented {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = theme(cx);
         let inset = self.inset;
+        let pad = if self.compact { 10. } else { 14. };
         let (well, chosen, on_chosen) = if inset {
             (t.background, t.accent, t.on_accent)
         } else {
@@ -828,7 +838,7 @@ impl RenderOnce for Segmented {
                     .map(|(id, label, selected, handler)| {
                         let frame = div()
                             .h(px(OPTION_HEIGHT))
-                            .px(px(14.))
+                            .px(px(pad))
                             .flex()
                             .items_center()
                             .rounded_full()

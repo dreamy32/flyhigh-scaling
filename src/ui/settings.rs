@@ -92,7 +92,7 @@ impl Panel {
             .child(
                 SettingsTab::ALL
                     .into_iter()
-                    .fold(Segmented::new(), |pill, tab| {
+                    .fold(Segmented::new().compact(), |pill, tab| {
                         pill.option(
                             SharedString::from(format!("settings-tab-{}", tab.name())),
                             tab.name(),
