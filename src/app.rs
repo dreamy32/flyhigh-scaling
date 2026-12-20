@@ -30,6 +30,9 @@ pub(crate) struct FlyHighScaling {
     pub(crate) source_error: Option<String>,
     pub(crate) sessions: HashMap<Target, Session>,
     started: HashMap<Target, Generation>,
+    /// Failed sessions restart with backoff instead of latching
+    /// dead until a manual toggle: target -> (failures, next try).
+    restarts: HashMap<Target, (u32, Instant)>,
     active_apps: HashMap<Target, String>,
 }
 

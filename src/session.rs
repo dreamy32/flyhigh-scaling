@@ -2764,6 +2764,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn failed(&self) -> bool {
+        self.shared.failed()
+    }
+
     pub(crate) fn rebuild(&self, generation: Generation) {
         let generation = generation.for_session();
         *self.shared.generation.lock().unwrap() = generation;
