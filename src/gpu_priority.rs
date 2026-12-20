@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -14,7 +15,7 @@ use windows::{
     core::{s, w},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i32)]
 pub(crate) enum Class {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -106,3 +107,28 @@ pub(crate) fn slow_gpu() -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Process-wide arbitration: the D3DKMT class and the engine class
+/// are per-process, but sessions are per-monitor. One session
+/// ending used to drop the class to Normal under a second session
+/// still running realtime. Each session registers what it wants;
+/// the applied class is the maximum, Normal only when none remain.
+static WANTED: Mutex<Option<HashMap<u64, Class>>> = Mutex::new(None);
+
+/// Register `class` for `session`; returns the class to apply.
+pub(crate) fn want(session: u64, class: Class) -> Class {
+    let mut wanted = WANTED.lock().unwrap();
+    let wanted = wanted.get_or_insert_with(HashMap::new);
+    wanted.insert(session, class);
+    wanted.values().copied().max().unwrap_or(Class::Normal)
+}
+
+/// Drop `session`'s registration; returns the class to apply.
+pub(crate) fn release(session: u64) -> Class {
+    let mut wanted = WANTED.lock().unwrap();
+    let Some(wanted) = wanted.as_mut() else {
+        return Class::Normal;
+    };
+    wanted.remove(&session);
+    wanted.values().copied().max().unwrap_or(Class::Normal)
+}

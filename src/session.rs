@@ -1409,10 +1409,11 @@ impl Shared {
         let _gpu = GENERATION.lock();
         self.stream_generation.fetch_add(1, Ordering::AcqRel);
         *self.side.lock().unwrap() = Side::default();
+        let class = crate::gpu_priority::release(self.id);
         if let Some(runtime) = self.runtime.get() {
-            let _ = runtime.set_gpu_priority(false);
+            let _ = runtime.set_gpu_priority(class == crate::gpu_priority::Class::Realtime);
         }
-        let _ = crate::gpu_priority::set(crate::gpu_priority::Class::Normal);
+        let _ = crate::gpu_priority::set(class);
     }
 
     fn set_gpu_priority(&self, runtime: &Arc<Runtime>) {
@@ -1435,19 +1436,24 @@ impl Shared {
 
     fn apply_gpu_priority(&self, realtime: bool, why: &str) {
         use crate::gpu_priority::Class;
-        // Both mechanisms, both directions: the engine class used to latch
-        // realtime forever, and capture/present kept whatever D3DKMT class
-        // an earlier session had set.
+        // Both mechanisms, both directions, arbitrated across
+        // sessions: the engine class used to latch realtime
+        // forever, and one session ending dropped the process
+        // class under another still running.
+        let class = crate::gpu_priority::want(
+            self.id,
+            if realtime {
+                Class::Realtime
+            } else {
+                Class::High
+            },
+        );
+        let realtime = class == Class::Realtime;
         if let Some(runtime) = self.runtime.get()
             && let Err(error) = runtime.set_gpu_priority(realtime)
         {
             self.log("warn", "gpu.priority_failed", format!("FlyHigh: {error:#}"));
         }
-        let class = if realtime {
-            Class::Realtime
-        } else {
-            Class::High
-        };
         match crate::gpu_priority::set(class) {
             Ok(()) => self.log("info", "gpu.priority", format!("{class:?}{why}")),
             Err(error) => self.log("warn", "gpu.priority_failed", format!("{class:?}: {error}")),
