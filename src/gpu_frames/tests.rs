@@ -236,3 +236,111 @@ fn a_repeat_costs_this_much_gpu_time() {
         );
     }
 }
+
+/// A mask with one cell set, as a stand-in for "this part changed".
+fn cell(row: usize, column: u32) -> Changed {
+    let mut mask = [0; ROWS];
+    mask[row] = 1 << column;
+    mask
+}
+
+#[test]
+fn decider_first_frame_counts_and_repeats_drop() {
+    // A, then A again: the first frame has no reference and counts
+    // without asking; the repeat compares equal to the last
+    // submitted frame with nothing aside, so it drops, also without
+    // asking.
+    let mut decider = Decider::default();
+    let mut asked = 0;
+    let mut counts = |_: &Changed| {
+        asked += 1;
+        true
+    };
+    assert_eq!(decider.decide(None, &mut counts), Verdict::New);
+    assert_eq!(
+        decider.decide(Some([0; ROWS]), &mut counts),
+        Verdict::Repeat
+    );
+    assert_eq!(asked, 0);
+}
+
+#[test]
+fn decider_aside_accumulates_until_it_counts() {
+    // A-B-B where B's change is aside (say a taskbar clock): the
+    // second B compares equal to the submitted B, but the aside mask
+    // is still outstanding, so it is asked about again instead of
+    // dropping as a repeat. Once the quiet escape lets it count, the
+    // mask clears and the next B is a plain repeat.
+    let mut decider = Decider::default();
+    assert_eq!(decider.decide(None, &mut |_| true), Verdict::New);
+    let change = cell(17, 16);
+    let mut seen = Vec::new();
+    let mut refuse = |mask: &Changed| {
+        seen.push(*mask);
+        false
+    };
+    assert_eq!(decider.decide(Some(change), &mut refuse), Verdict::Aside);
+    assert_eq!(decider.decide(Some([0; ROWS]), &mut refuse), Verdict::Aside);
+    assert_eq!(seen, [change, change], "the aside mask is re-asked whole");
+    assert_eq!(
+        decider.decide(Some([0; ROWS]), &mut |mask| *mask == change),
+        Verdict::New,
+        "the quiet escape counts the accumulated mask"
+    );
+    assert_eq!(
+        decider.decide(Some([0; ROWS]), &mut |_| panic!("a repeat is not asked")),
+        Verdict::Repeat
+    );
+}
+
+#[test]
+fn decider_drift_ors_every_aside_step() {
+    // A-B-C, both steps aside in different cells: counts is asked
+    // about the union, which is what the synchronous path would see
+    // comparing C against the counted A directly.
+    let mut decider = Decider::default();
+    assert_eq!(decider.decide(None, &mut |_| true), Verdict::New);
+    let (first, second) = (cell(0, 1), cell(9, 20));
+    assert_eq!(decider.decide(Some(first), &mut |_| false), Verdict::Aside);
+    let mut seen = None;
+    let verdict = decider.decide(Some(second), &mut |mask| {
+        seen = Some(*mask);
+        true
+    });
+    assert_eq!(verdict, Verdict::New);
+    let mut union = first;
+    union[9] |= second[9];
+    assert_eq!(seen, Some(union));
+}
+
+#[test]
+fn decider_reversion_may_count_an_extra_new() {
+    // A-B-A: B was aside, then the picture reverts to the counted A.
+    // The OR mask still holds B's cells, so counts may let the
+    // reverted frame through as new. That extra New is the one
+    // allowed error; a dropped change would not be.
+    let mut decider = Decider::default();
+    assert_eq!(decider.decide(None, &mut |_| true), Verdict::New);
+    let change = cell(4, 4);
+    assert_eq!(decider.decide(Some(change), &mut |_| false), Verdict::Aside);
+    assert_eq!(decider.decide(Some(change), &mut |_| true), Verdict::New);
+}
+
+#[test]
+fn decider_reset_forgets_the_aside_mask() {
+    // A size change drains and resets: the next frame has no
+    // reference, counts unconditionally, and no stale aside cells
+    // leak into the new size's comparisons.
+    let mut decider = Decider::default();
+    assert_eq!(decider.decide(None, &mut |_| true), Verdict::New);
+    assert_eq!(
+        decider.decide(Some(cell(2, 2)), &mut |_| false),
+        Verdict::Aside
+    );
+    decider.reset();
+    assert_eq!(decider.decide(None, &mut |_| false), Verdict::New);
+    assert_eq!(
+        decider.decide(Some([0; ROWS]), &mut |_| panic!("a repeat is not asked")),
+        Verdict::Repeat
+    );
+}

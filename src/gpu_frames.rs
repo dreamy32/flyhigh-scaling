@@ -1,6 +1,11 @@
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use crate::{source_clock::Changed, zones::ROWS};
@@ -16,7 +21,8 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
                     DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
                 },
-                DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
+                DXGI_ERROR_WAS_STILL_DRAWING, DXGI_SHARED_RESOURCE_READ,
+                DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
             },
         },
     },
@@ -206,6 +212,86 @@ pub(crate) enum Accepted {
     Aside,
     Busy,
     Waiting,
+    /// Async dedup only: the dispatch is queued and the verdict will be
+    /// delivered through the sink, in submission order, once the flag
+    /// readback lands. The capture callback must not wait for it.
+    Pending,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Verdict {
+    New,
+    Repeat,
+    Aside,
+}
+
+/// The async dedup decision, pure and GPU-free.
+///
+/// The synchronous path compares every candidate against the last frame
+/// that counted, so an aside frame's difference is naturally still
+/// present in the next comparison. The async path cannot: it compares
+/// against the last *submitted* frame, because the verdict for the
+/// previous one may not have landed when the next dispatch is queued.
+/// `aside` is the OR of the changed masks of every aside frame since
+/// the last counted one, which restores the telescoping property: a
+/// cell that differs from the counted frame changed in some submitted
+/// step, so it is in that step's mask. The OR can also keep cells that
+/// later reverted (A-B-A), so the mask handed to `counts` is a
+/// superset of the true difference and the only possible error is an
+/// extra `New`, never a dropped change.
+#[derive(Default)]
+pub(crate) struct Decider {
+    aside: Changed,
+}
+
+impl Decider {
+    pub(crate) fn reset(&mut self) {
+        self.aside = [0; ROWS];
+    }
+
+    /// `changed` is the mask against the last submitted frame, or
+    /// `None` for a frame with no reference (the first, or the first
+    /// after a size change), which counts unconditionally, exactly as
+    /// the synchronous path treats a missing previous frame.
+    pub(crate) fn decide(
+        &mut self,
+        changed: Option<Changed>,
+        counts: &mut dyn FnMut(&Changed) -> bool,
+    ) -> Verdict {
+        let Some(changed) = changed else {
+            self.aside = [0; ROWS];
+            return Verdict::New;
+        };
+        if changed == [0; ROWS] && self.aside == [0; ROWS] {
+            return Verdict::Repeat;
+        }
+        let mut combined = self.aside;
+        for (cell, step) in combined.iter_mut().zip(changed) {
+            *cell |= step;
+        }
+        if counts(&combined) {
+            self.aside = [0; ROWS];
+            Verdict::New
+        } else {
+            self.aside = combined;
+            Verdict::Aside
+        }
+    }
+}
+
+/// Where async verdicts go. Implemented by the capture receiver: the
+/// resolver thread calls these in submission order, so `delivered`
+/// sees frames exactly as the synchronous callback would have, only
+/// later; `composed` is the frame's original composition time.
+pub(crate) trait AsyncSink: Send + Sync {
+    fn counts(&self, composed: Instant, changed: &Changed) -> bool;
+    fn delivered(
+        &self,
+        context: &ID3D11DeviceContext,
+        verdict: Verdict,
+        frame: &Arc<GpuFrame>,
+        composed: Instant,
+    );
 }
 
 #[derive(Default)]
@@ -276,6 +362,118 @@ impl FramePool {
     }
 }
 
+/// One comparison flag: the UAV the dispatch ORs into and the staging
+/// buffer it is copied to for the CPU readback. The synchronous path
+/// owns one; the async ring owns `RING` of them so a dispatch never
+/// overwrites a flag that has not been read back yet.
+struct FlagSlot {
+    flag: ID3D11Buffer,
+    view: ID3D11UnorderedAccessView,
+    read: ID3D11Buffer,
+}
+
+unsafe impl Send for FlagSlot {}
+
+fn flag_slot(device: &ID3D11Device) -> Result<FlagSlot> {
+    let flag_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 4 * ROWS as u32,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+        StructureByteStride: 0,
+    };
+    unsafe {
+        let mut flag = None;
+        device.CreateBuffer(&flag_desc, None, Some(&mut flag))?;
+        let flag: ID3D11Buffer = flag.context("No comparison buffer")?;
+        let view_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D11_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: ROWS as u32,
+                    Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
+                },
+            },
+        };
+        let mut view = None;
+        device.CreateUnorderedAccessView(&flag, Some(&view_desc), Some(&mut view))?;
+        let read_desc = D3D11_BUFFER_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..flag_desc
+        };
+        let mut read = None;
+        device.CreateBuffer(&read_desc, None, Some(&mut read))?;
+        Ok(FlagSlot {
+            flag,
+            view: view.context("No comparison view")?,
+            read: read.context("No comparison readback")?,
+        })
+    }
+}
+
+/// How many async comparisons may be in flight. Three covers a frame
+/// being dispatched, one waiting on the GPU queue and one being
+/// resolved; a fourth arrival stalls on the oldest, which is the
+/// synchronous behaviour as the worst case, never worse.
+const RING: usize = 3;
+
+struct Pending {
+    frame: Arc<GpuFrame>,
+    /// The frame the dispatch compared against; held so the pool
+    /// cannot recycle it while the queued dispatch still reads it.
+    /// `None` forces `New` (first frame, or first after a resize).
+    reference: Option<Arc<GpuFrame>>,
+    slot: usize,
+    composed: Instant,
+    size: (u32, u32),
+}
+
+#[derive(Default)]
+struct AsyncStats {
+    submitted: u64,
+    resolved: u64,
+    stalls: u64,
+    new: u64,
+    repeat: u64,
+    aside: u64,
+}
+
+struct AsyncInner {
+    slots: Vec<FlagSlot>,
+    pending: VecDeque<Pending>,
+    decider: Decider,
+    /// The last frame delivered as `New`; becomes `Frames::previous`
+    /// if the async path is disabled and the synchronous one resumes.
+    counted: Option<Arc<GpuFrame>>,
+    /// The last frame dispatched, counted or not: the next dispatch
+    /// compares against it.
+    submitted: Option<Arc<GpuFrame>>,
+    disabled: bool,
+    stats: AsyncStats,
+    logged_at: u64,
+}
+
+struct AsyncState {
+    inner: Mutex<AsyncInner>,
+    wake: Condvar,
+    stopped: AtomicBool,
+    context: ID3D11DeviceContext,
+    sink: Arc<dyn AsyncSink>,
+}
+
+// The immediate context is multithread-protected (set in
+// `Frames::new`), so the capture callback queueing dispatches and the
+// resolver thread mapping staging buffers on it are serialised by the
+// runtime; everything else here is behind the mutex.
+unsafe impl Send for AsyncState {}
+unsafe impl Sync for AsyncState {}
+
 pub(crate) struct Frames {
     device: ID3D11Device,
     input: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, (u32, u32))>,
@@ -286,6 +484,11 @@ pub(crate) struct Frames {
     flag: ID3D11Buffer,
     flag_view: ID3D11UnorderedAccessView,
     flag_read: ID3D11Buffer,
+    async_state: Option<Arc<AsyncState>>,
+    async_thread: Option<JoinHandle<()>>,
+    /// The async path was disabled (or shut down) and `previous` has
+    /// already been restored from it; accept synchronously from now.
+    async_off: bool,
 }
 
 impl Frames {
@@ -298,39 +501,7 @@ impl Frames {
                 .SetMultithreadProtected(true);
             let mut shader = None;
             device.CreateComputeShader(bytecode, None, Some(&mut shader))?;
-            let flag_desc = D3D11_BUFFER_DESC {
-                ByteWidth: 4 * ROWS as u32,
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
-                StructureByteStride: 0,
-            };
-            let mut flag = None;
-            device.CreateBuffer(&flag_desc, None, Some(&mut flag))?;
-            let flag: ID3D11Buffer = flag.context("No comparison buffer")?;
-            let view_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D11_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: ROWS as u32,
-                        Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
-                    },
-                },
-            };
-            let mut flag_view = None;
-            device.CreateUnorderedAccessView(&flag, Some(&view_desc), Some(&mut flag_view))?;
-            let read_desc = D3D11_BUFFER_DESC {
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-                ..flag_desc
-            };
-            let mut flag_read = None;
-            device.CreateBuffer(&read_desc, None, Some(&mut flag_read))?;
+            let slot = flag_slot(device)?;
             let mut sampler = None;
             device.CreateSamplerState(
                 &D3D11_SAMPLER_DESC {
@@ -350,9 +521,12 @@ impl Frames {
                 previous: None,
                 shader: shader.context("No comparison shader")?,
                 sampler: sampler.context("No capture sampler")?,
-                flag,
-                flag_view: flag_view.context("No comparison view")?,
-                flag_read: flag_read.context("No comparison readback")?,
+                flag: slot.flag,
+                flag_view: slot.view,
+                flag_read: slot.read,
+                async_state: None,
+                async_thread: None,
+                async_off: false,
             })
         }
     }
@@ -431,6 +605,111 @@ impl Frames {
         }
     }
 
+    /// Queue the copy-and-compare dispatch: writes `frame`, ORs the
+    /// changed cells against `previous` into `flag_view`. Shared by
+    /// the synchronous and async paths so both run the identical GPU
+    /// work; they differ only in when the flag is read back.
+    fn dispatch(
+        &self,
+        context: &ID3D11DeviceContext,
+        input: ID3D11ShaderResourceView,
+        previous: Option<ID3D11ShaderResourceView>,
+        frame: &GpuFrame,
+        flag_view: &ID3D11UnorderedAccessView,
+        size: (u32, u32),
+    ) {
+        unsafe {
+            context.ClearUnorderedAccessViewUint(flag_view, &[0; 4]);
+            context.CSSetShader(&self.shader, None);
+            context.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.CSSetShaderResources(0, Some(&[Some(input), previous]));
+            context.CSSetUnorderedAccessViews(
+                0,
+                2,
+                Some([Some(frame.target.clone()), Some(flag_view.clone())].as_ptr()),
+                None,
+            );
+            context.Dispatch(size.0.div_ceil(16), size.1.div_ceil(16), 1);
+            context.CSSetShaderResources(0, Some(&[None, None]));
+            context.CSSetUnorderedAccessViews(0, 2, Some([None, None].as_ptr()), None);
+            context.CSSetShader(None, None);
+        }
+    }
+
+    /// Turn on async dedup: verdicts are delivered through `sink` by a
+    /// resolver thread instead of blocking the capture callback on the
+    /// flag readback. Called once, before the first `accept`; on
+    /// error the caller stays on the synchronous path. The flag is
+    /// read from the environment by the caller, once.
+    pub(crate) fn enable_async(&mut self, sink: Arc<dyn AsyncSink>) -> Result<()> {
+        if self.async_state.is_some() || self.async_off {
+            return Ok(());
+        }
+        let mut slots = Vec::with_capacity(RING);
+        for _ in 0..RING {
+            slots.push(flag_slot(&self.device)?);
+        }
+        let context = unsafe { self.device.GetImmediateContext()? };
+        let state = Arc::new(AsyncState {
+            inner: Mutex::new(AsyncInner {
+                slots,
+                pending: VecDeque::new(),
+                decider: Decider::default(),
+                counted: None,
+                submitted: None,
+                disabled: false,
+                stats: AsyncStats::default(),
+                logged_at: 0,
+            }),
+            wake: Condvar::new(),
+            stopped: AtomicBool::new(false),
+            context,
+            sink,
+        });
+        let resolver_state = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("async-dedup".into())
+            .spawn(move || resolver(&resolver_state))
+            .context("Spawning the async dedup resolver")?;
+        self.async_state = Some(state);
+        self.async_thread = Some(thread);
+        crate::diagnostics::event(
+            "info",
+            "capture.async_dedup",
+            None,
+            format!("enabled, ring of {RING} flag slots"),
+        );
+        Ok(())
+    }
+
+    /// Stop the resolver thread. With `deliver`, pending verdicts are
+    /// drained blocking first (the GPU-fallback path, where the frames
+    /// are still valid); without, they are abandoned (the session is
+    /// stopping and nothing would display them). Either way the
+    /// thread is joined, so it never outlives the receiver or holds
+    /// the session alive through the sink.
+    pub(crate) fn shutdown_async(&mut self, deliver: bool) {
+        let Some(state) = self.async_state.take() else {
+            return;
+        };
+        {
+            let mut inner = state.inner.lock().unwrap();
+            if deliver {
+                if !inner.disabled {
+                    drain(&state, &mut inner);
+                }
+                self.previous = inner.counted.take();
+            }
+            log_stats(&inner, "shutdown");
+        }
+        state.stopped.store(true, Ordering::Release);
+        state.wake.notify_all();
+        if let Some(thread) = self.async_thread.take() {
+            let _ = thread.join();
+        }
+        self.async_off = true;
+    }
+
     pub(crate) fn accept(
         &mut self,
         context: &ID3D11DeviceContext,
@@ -438,8 +717,26 @@ impl Frames {
         source_size: (u32, u32),
         size: (u32, u32),
         pool: &FramePool,
+        composed: Instant,
         counts: &mut dyn FnMut(&Changed) -> bool,
     ) -> Result<Accepted> {
+        if !self.async_off
+            && let Some(state) = self.async_state.clone()
+        {
+            match self.accept_async(&state, context, source, source_size, size, pool, composed)? {
+                AsyncOutcome::Done(accepted) => return Ok(accepted),
+                // The async path disabled itself after a readback
+                // error; resume synchronously against the last frame
+                // that counted, exactly where the synchronous path
+                // would have been. This frame is then classified by
+                // the synchronous body below, so nothing is lost.
+                AsyncOutcome::Sync(counted) => {
+                    self.async_off = true;
+                    self.previous = counted;
+                }
+            }
+        }
+        let _ = composed;
         if self
             .previous
             .as_ref()
@@ -460,21 +757,8 @@ impl Frames {
         };
         let input = self.input(context, source, source_size)?;
         let previous = self.previous.as_ref().map(|previous| previous.view.clone());
+        self.dispatch(context, input, previous, &frame, &self.flag_view, size);
         unsafe {
-            context.ClearUnorderedAccessViewUint(&self.flag_view, &[0; 4]);
-            context.CSSetShader(&self.shader, None);
-            context.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            context.CSSetShaderResources(0, Some(&[Some(input), previous]));
-            context.CSSetUnorderedAccessViews(
-                0,
-                2,
-                Some([Some(frame.target.clone()), Some(self.flag_view.clone())].as_ptr()),
-                None,
-            );
-            context.Dispatch(size.0.div_ceil(16), size.1.div_ceil(16), 1);
-            context.CSSetShaderResources(0, Some(&[None, None]));
-            context.CSSetUnorderedAccessViews(0, 2, Some([None, None].as_ptr()), None);
-            context.CSSetShader(None, None);
             context.CopyResource(&self.flag_read, &self.flag);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&self.flag_read, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -491,6 +775,325 @@ impl Frames {
         }
         self.previous = Some(frame.clone());
         Ok(Accepted::New(frame))
+    }
+
+    fn accept_async(
+        &mut self,
+        state: &AsyncState,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+        source_size: (u32, u32),
+        size: (u32, u32),
+        pool: &FramePool,
+        composed: Instant,
+    ) -> Result<AsyncOutcome> {
+        // The lock is held across the submit: it serialises slot
+        // claims and verdict delivery, and the work under it is
+        // queueing GPU commands, not waiting for them, except for the
+        // deliberate stall and drain below. Delivery under the lock
+        // calls into the session, which never calls back into here.
+        let mut inner = state.inner.lock().unwrap();
+        if inner.disabled {
+            return Ok(AsyncOutcome::Sync(inner.counted.take()));
+        }
+        // Whatever has landed since the last callback is delivered
+        // now, in order, before this frame is even dispatched; the
+        // resolver thread is the backstop for when no next callback
+        // comes (a scene that just went static).
+        resolve_ready(state, &mut inner);
+        if inner.disabled {
+            return Ok(AsyncOutcome::Sync(inner.counted.take()));
+        }
+        if inner
+            .submitted
+            .as_ref()
+            .is_some_and(|submitted| submitted.size != size)
+        {
+            // A frame of the old size must never be delivered after
+            // one of the new size: drain blocking, then start the
+            // comparison chain over, as the synchronous path does by
+            // dropping `previous`.
+            drain(state, &mut inner);
+            if inner.disabled {
+                return Ok(AsyncOutcome::Sync(inner.counted.take()));
+            }
+            inner.decider.reset();
+            inner.counted = None;
+            inner.submitted = None;
+        }
+        if inner.pending.len() >= RING {
+            // The ring is full and the oldest verdict has not landed:
+            // block on that one only. This is the synchronous stall,
+            // reached only when the GPU queue is a full ring behind.
+            inner.stats.stalls += 1;
+            resolve_one(state, &mut inner, true);
+            resolve_ready(state, &mut inner);
+            if inner.disabled {
+                return Ok(AsyncOutcome::Sync(inner.counted.take()));
+            }
+        }
+        let frame = match pool.take(&self.device, size) {
+            Ok(frame) => frame,
+            Err(accepted) => return Ok(AsyncOutcome::Done(accepted)),
+        };
+        let Some(slot) = (0..RING).find(|slot| inner.pending.iter().all(|p| p.slot != *slot))
+        else {
+            // Unreachable while the stall above holds; dropping the
+            // frame as busy is the safe answer if it ever happens.
+            return Ok(AsyncOutcome::Done(Accepted::Busy));
+        };
+        let input = self.input(context, source, source_size)?;
+        let reference = inner.submitted.clone();
+        let previous = reference.as_ref().map(|reference| reference.view.clone());
+        self.dispatch(
+            context,
+            input,
+            previous,
+            &frame,
+            &inner.slots[slot].view,
+            size,
+        );
+        unsafe {
+            context.CopyResource(&inner.slots[slot].read, &inner.slots[slot].flag);
+            // Without the flush the queued work may sit in the
+            // command buffer until the next callback, and the
+            // resolver's map would keep reporting still-drawing.
+            context.Flush();
+        }
+        inner.pending.push_back(Pending {
+            frame: frame.clone(),
+            reference,
+            slot,
+            composed,
+            size,
+        });
+        inner.submitted = Some(frame);
+        inner.stats.submitted += 1;
+        state.wake.notify_all();
+        Ok(AsyncOutcome::Done(Accepted::Pending))
+    }
+}
+
+enum AsyncOutcome {
+    Done(Accepted),
+    /// Async is off; classify this frame synchronously against the
+    /// last counted frame.
+    Sync(Option<Arc<GpuFrame>>),
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        // Backstop only: `shutdown_async` joins the resolver. If the
+        // receiver goes away without it, still tell the thread to
+        // stop so it releases the sink (and with it the session).
+        if let Some(state) = &self.async_state {
+            state.stopped.store(true, Ordering::Release);
+            state.wake.notify_all();
+        }
+    }
+}
+
+/// The resolver thread: the timeout path that guarantees the last
+/// frame of a scene that went static is still delivered, since no
+/// further capture callback may ever arrive for it. It polls the
+/// oldest pending flag with a non-waiting map roughly every
+/// millisecond while anything is pending, and sleeps on the condvar
+/// otherwise. A dedicated thread, rather than the session worker,
+/// because delivery needs the source clock and the crosshair watch,
+/// which live on the capture side; moving those into the worker
+/// would touch far more of the pipeline than this flag warrants.
+fn resolver(state: &AsyncState) {
+    loop {
+        let mut inner = state.inner.lock().unwrap();
+        if state.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if inner.disabled || inner.pending.is_empty() {
+            drop(state.wake.wait(inner).unwrap());
+            continue;
+        }
+        resolve_ready(state, &mut inner);
+        if inner.disabled || inner.pending.is_empty() {
+            continue;
+        }
+        // The oldest verdict has not landed yet; check again shortly
+        // instead of blocking on it, so a hung GPU queue stalls only
+        // the ring-full submit path, never this thread's shutdown.
+        drop(
+            state
+                .wake
+                .wait_timeout(inner, Duration::from_millis(1))
+                .unwrap()
+                .0,
+        );
+    }
+}
+
+/// Deliver every pending verdict whose readback has landed, oldest
+/// first. Stops at the first that is still drawing: verdicts are
+/// decided strictly in submission order, because the decider's aside
+/// mask is only meaningful sequentially.
+fn resolve_ready(state: &AsyncState, inner: &mut AsyncInner) {
+    while !inner.disabled && resolve_one(state, inner, false) {}
+}
+
+/// Deliver all pending verdicts, blocking on each readback. Used on
+/// a size change and on shutdown, where order matters more than the
+/// stall. A readback error disables the async path (see `disable`).
+fn drain(state: &AsyncState, inner: &mut AsyncInner) {
+    while !inner.disabled && !inner.pending.is_empty() {
+        resolve_one(state, inner, true);
+    }
+}
+
+/// Resolve the oldest pending frame. Returns whether progress was
+/// made. A non-waiting map that reports still-drawing is the normal
+/// not-ready answer; any other readback error disables async dedup
+/// and drains the ring blocking, rather than propagating into the
+/// capture callback, where an error means permanent CPU fallback.
+fn resolve_one(state: &AsyncState, inner: &mut AsyncInner, blocking: bool) -> bool {
+    let Some(front) = inner.pending.front() else {
+        return false;
+    };
+    let slot = front.slot;
+    match map_flag(&state.context, &inner.slots[slot].read, blocking) {
+        Ok(Some(changed)) => {
+            let pending = inner.pending.pop_front().unwrap();
+            deliver(state, inner, pending, changed);
+            if inner.stats.resolved - inner.logged_at >= 600 {
+                inner.logged_at = inner.stats.resolved;
+                log_stats(inner, "running");
+            }
+            true
+        }
+        Ok(None) if !blocking => false,
+        Ok(None) => {
+            disable(
+                state,
+                inner,
+                "blocking flag readback reported still-drawing",
+            );
+            true
+        }
+        Err(error) => {
+            disable(state, inner, &format!("flag readback failed: {error:#}"));
+            true
+        }
+    }
+}
+
+/// Turn async dedup off for the rest of this capture and drain the
+/// ring blocking, delivering what is still readable. If even the
+/// blocking readback fails, the pending frames are abandoned and the
+/// counted frame forgotten, so the synchronous path resumes with a
+/// forced `New` — and, if the device is truly broken, fails there in
+/// the usual way instead of here.
+fn disable(state: &AsyncState, inner: &mut AsyncInner, why: &str) {
+    if inner.disabled {
+        return;
+    }
+    inner.disabled = true;
+    crate::diagnostics::event(
+        "warn",
+        "capture.async_dedup_disabled",
+        None,
+        format!(
+            "{why}; draining {} pending, then synchronous",
+            inner.pending.len()
+        ),
+    );
+    while let Some(front) = inner.pending.front() {
+        let slot = front.slot;
+        match map_flag(&state.context, &inner.slots[slot].read, true) {
+            Ok(Some(changed)) => {
+                let pending = inner.pending.pop_front().unwrap();
+                deliver(state, inner, pending, changed);
+            }
+            _ => {
+                inner.pending.clear();
+                inner.counted = None;
+                break;
+            }
+        }
+    }
+    inner.submitted = None;
+    log_stats(inner, "disabled");
+    state.wake.notify_all();
+}
+
+/// Decide one resolved frame and hand it to the sink. The readback
+/// landing proves the dispatch that wrote the frame has completed,
+/// so delivering it now carries the same guarantee the synchronous
+/// blocking map gave.
+fn deliver(state: &AsyncState, inner: &mut AsyncInner, pending: Pending, changed: Changed) {
+    assert_eq!(pending.size, pending.frame.size);
+    let changed = pending.reference.is_some().then_some(changed);
+    let verdict = inner.decider.decide(changed, &mut |mask| {
+        state.sink.counts(pending.composed, mask)
+    });
+    inner.stats.resolved += 1;
+    match verdict {
+        Verdict::New => {
+            inner.stats.new += 1;
+            inner.counted = Some(pending.frame.clone());
+        }
+        Verdict::Repeat => inner.stats.repeat += 1,
+        Verdict::Aside => inner.stats.aside += 1,
+    }
+    state
+        .sink
+        .delivered(&state.context, verdict, &pending.frame, pending.composed);
+}
+
+fn log_stats(inner: &AsyncInner, when: &str) {
+    let stats = &inner.stats;
+    if stats.submitted == 0 {
+        return;
+    }
+    crate::diagnostics::event(
+        "info",
+        "capture.async_dedup",
+        None,
+        format!(
+            "{when}: submitted {}, resolved {}, stalls {}, new {}, repeat {}, aside {}, pending {}",
+            stats.submitted,
+            stats.resolved,
+            stats.stalls,
+            stats.new,
+            stats.repeat,
+            stats.aside,
+            inner.pending.len(),
+        ),
+    );
+}
+
+/// Read one flag staging buffer. `Ok(None)` is still-drawing, only
+/// possible for a non-waiting map.
+fn map_flag(
+    context: &ID3D11DeviceContext,
+    read: &ID3D11Buffer,
+    blocking: bool,
+) -> Result<Option<Changed>> {
+    let flags = if blocking {
+        0
+    } else {
+        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+    };
+    unsafe {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        match context.Map(read, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) {
+            Ok(()) => {
+                if mapped.pData.is_null() {
+                    context.Unmap(read, 0);
+                    anyhow::bail!("Invalid comparison readback");
+                }
+                let changed = *mapped.pData.cast::<Changed>();
+                context.Unmap(read, 0);
+                Ok(Some(changed))
+            }
+            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

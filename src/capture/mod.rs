@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -10,7 +10,7 @@ use windows::Win32::{
     Graphics::{
         Direct3D11::{
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_STAGING, ID3D11Texture2D,
+            D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
         },
         Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
@@ -37,10 +37,10 @@ use windows_capture::{
 use crate::{
     adapters,
     crosshair::Watch,
-    gpu_frames::{self, Accepted, Frames, GpuFrame},
+    gpu_frames::{self, Accepted, AsyncSink, Frames, GpuFrame, Verdict},
     pacing::host_ms,
     session::{Pixels, Shared},
-    source_clock::SourceClock,
+    source_clock::{Changed, SourceClock},
 };
 pub(crate) mod zone_gpu;
 
@@ -444,19 +444,118 @@ fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
 pub(crate) struct Receiver {
     frames: Option<Frames>,
     gpu_path: bool,
+    /// `FLYHIGHSCALING_ASYNC_DEDUP=1`, read once here: queue the
+    /// duplicate comparison and resolve it off the capture callback
+    /// instead of blocking the callback on the flag readback.
+    async_dedup: bool,
     sampler: Option<zone_gpu::Sampler>,
     gpu_failed: bool,
-    crosshair: Option<Watch>,
-    crosshair_failed: bool,
-    clock: SourceClock,
+    /// Shared with the async sink: in async mode the resolver thread
+    /// runs the counts check, the crosshair search and the recording
+    /// note at delivery time, in submission order.
+    sink: Arc<DedupSink>,
     shared: Arc<Shared>,
     staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
     last_zones: Option<Instant>,
     last_frame: Option<Instant>,
     previous: Arc<[u8]>,
+}
+
+struct Crosshair {
+    watch: Option<Watch>,
+    failed: bool,
+}
+
+/// The delivery side of a captured GPU frame, shared between the
+/// capture callback (synchronous dedup) and the async resolver
+/// thread. Everything here is behind a mutex because either thread
+/// may run it, but only one of them ever does for a given capture:
+/// the mode is fixed when the frames are created.
+struct DedupSink {
+    shared: Arc<Shared>,
+    clock: Mutex<SourceClock>,
+    crosshair: Mutex<Crosshair>,
     /// Sequence of the last frame handed to the session, for the
     /// recording's c lines that are not themselves new frames.
-    last_sequence: u64,
+    last_sequence: Mutex<u64>,
+}
+
+impl DedupSink {
+    fn note(&self, what: &'static str, composed: Instant, now: Instant) {
+        if let Some(recorder) = self.shared.recorder() {
+            let ms = |time: Duration| time.as_secs_f32() * 1000.;
+            recorder.note(crate::recording::Moment::Captured {
+                what,
+                behind_ms: ms(now.saturating_duration_since(composed)),
+                copy_ms: ms(now.elapsed()),
+                sequence: *self.last_sequence.lock().unwrap(),
+            });
+        }
+    }
+
+    fn find_crosshair(&self, context: &ID3D11DeviceContext, picture: &GpuFrame, now: Instant) {
+        let mut crosshair = self.crosshair.lock().unwrap();
+        if crosshair.failed || !self.shared.protects_crosshair() {
+            crosshair.watch = None;
+            return;
+        }
+        let found = (|| {
+            if !(crosshair.watch.as_ref()).is_some_and(|watch| watch.fits(picture)) {
+                crosshair.watch = Some(Watch::new(picture)?);
+            }
+            let watch = crosshair.watch.as_mut().unwrap();
+            watch.frame(context, picture, now)
+        })();
+        match found {
+            Ok(Some(shape)) => self.shared.crosshair_found(shape),
+            Ok(None) => {}
+            Err(error) => {
+                self.shared
+                    .log("warn", "crosshair.failed", format!("{error:#}"));
+                crosshair.failed = true;
+            }
+        }
+    }
+}
+
+impl AsyncSink for DedupSink {
+    fn counts(&self, composed: Instant, changed: &Changed) -> bool {
+        // The frame's own composition time, not the resolve time: the
+        // source clock's quiet escape must measure from when the
+        // picture was composed, as the synchronous path does.
+        self.clock.lock().unwrap().frame(host_ms(composed), changed)
+    }
+
+    fn delivered(
+        &self,
+        context: &ID3D11DeviceContext,
+        verdict: Verdict,
+        frame: &Arc<GpuFrame>,
+        composed: Instant,
+    ) {
+        // The same order as the synchronous callback: the frame
+        // enters the pipeline before the crosshair search and the
+        // recording note, with its original composition time, so
+        // sequence and pts are as if it had been delivered on
+        // arrival. Only a new frame is searched for a crosshair.
+        let now = Instant::now();
+        let label = match verdict {
+            Verdict::New => {
+                let sequence = self.shared.capture(
+                    frame.size.0,
+                    frame.size.1,
+                    composed,
+                    Pixels::Gpu(frame.clone()),
+                );
+                *self.last_sequence.lock().unwrap() = sequence;
+                self.find_crosshair(context, frame, now);
+                "new"
+            }
+            Verdict::Repeat => "same",
+            Verdict::Aside => "aside",
+        };
+        self.note(label, composed, now);
+    }
 }
 
 impl GraphicsCaptureApiHandler for Receiver {
@@ -472,20 +571,27 @@ impl GraphicsCaptureApiHandler for Receiver {
         // is so a mismatch is named instead of paid for silently.
         let shared = ctx.flags;
         shared.note_capture_adapter(adapters::device_adapter(&ctx.device));
+        let sink = Arc::new(DedupSink {
+            shared: shared.clone(),
+            clock: Mutex::new(SourceClock::default()),
+            crosshair: Mutex::new(Crosshair {
+                watch: None,
+                failed: false,
+            }),
+            last_sequence: Mutex::new(0),
+        });
         Ok(Self {
             frames: None,
             gpu_path: std::env::var_os("FLYHIGHSCALING_CPU_CAPTURE").is_none(),
+            async_dedup: std::env::var("FLYHIGHSCALING_ASYNC_DEDUP").as_deref() == Ok("1"),
             sampler: None,
             gpu_failed: false,
-            crosshair: None,
-            crosshair_failed: false,
-            clock: SourceClock::default(),
+            sink,
             shared,
             staging: None,
             last_zones: None,
             last_frame: None,
             previous: Arc::from([]),
-            last_sequence: 0,
         })
     }
 
@@ -495,6 +601,9 @@ impl GraphicsCaptureApiHandler for Receiver {
         control: InternalCaptureControl,
     ) -> Result<()> {
         if self.shared.stopped() {
+            if let Some(frames) = &mut self.frames {
+                frames.shutdown_async(false);
+            }
             control.stop();
             return Ok(());
         }
@@ -511,7 +620,7 @@ impl GraphicsCaptureApiHandler for Receiver {
         if self.gpu_path {
             let size = self.shared.render_size((width, height));
             if let Some(report) = self.shared.zones.as_ref().and_then(|zones| zones.report()) {
-                self.clock.report(&report);
+                self.sink.clock.lock().unwrap().report(&report);
             }
             match self.accept_gpu(frame, (width, height), size, composed) {
                 Ok(accepted) => {
@@ -522,7 +631,9 @@ impl GraphicsCaptureApiHandler for Receiver {
                         Accepted::Aside => "aside",
                         Accepted::Busy => "busy",
                         Accepted::Waiting => "waiting",
+                        Accepted::Pending => "pending",
                     };
+                    let pending = matches!(accepted, Accepted::Pending);
                     // The frame enters the pipeline before any side work
                     // (crosshair search, zone sampling, recording): the WGC
                     // pool holds one buffer, so every microsecond in this
@@ -531,18 +642,25 @@ impl GraphicsCaptureApiHandler for Receiver {
                     match accepted {
                         Accepted::New(gpu) => {
                             new_frame = Some(gpu.clone());
-                            self.last_sequence =
+                            let sequence =
                                 self.shared
                                     .capture(size.0, size.1, composed, Pixels::Gpu(gpu));
+                            *self.sink.last_sequence.lock().unwrap() = sequence;
                         }
-                        Accepted::Repeat | Accepted::Aside => {}
+                        // A pending verdict is delivered, noted and
+                        // crosshair-searched by the resolver, in
+                        // submission order; nothing to do here but
+                        // return so the next frame can arrive.
+                        Accepted::Repeat | Accepted::Aside | Accepted::Pending => {}
                         Accepted::Busy => self.shared.capture_busy(),
                         Accepted::Waiting => self.shared.frames_wanted(),
                     }
                     if let Some(gpu) = &new_frame {
-                        self.find_crosshair(frame, gpu, now);
+                        self.sink.find_crosshair(frame.device_context(), gpu, now);
                     }
-                    self.note(label, composed, now);
+                    if !pending {
+                        self.sink.note(label, composed, now);
+                    }
                     if observing {
                         self.observe_zones(frame, now);
                     }
@@ -554,6 +672,11 @@ impl GraphicsCaptureApiHandler for Receiver {
                     self.shared
                         .log("warn", "capture.gpu_fallback", format!("{error:#}"));
                     self.gpu_path = false;
+                    if let Some(frames) = &mut self.frames {
+                        // Pending GPU frames are still valid; deliver
+                        // them in order before the CPU path takes over.
+                        frames.shutdown_async(true);
+                    }
                     self.frames = None;
                 }
             }
@@ -602,6 +725,9 @@ impl GraphicsCaptureApiHandler for Receiver {
     }
 
     fn on_closed(&mut self) -> Result<()> {
+        if let Some(frames) = &mut self.frames {
+            frames.shutdown_async(false);
+        }
         self.shared.stop();
         Ok(())
     }
@@ -616,51 +742,31 @@ impl Receiver {
         composed: Instant,
     ) -> Result<Accepted> {
         if self.frames.is_none() {
-            self.frames = Some(Frames::new(frame.device())?);
+            let mut frames = Frames::new(frame.device())?;
+            if self.async_dedup
+                && let Err(error) = frames.enable_async(self.sink.clone())
+            {
+                // Async dedup is an optimisation, never a reason to
+                // fall back to CPU capture: stay synchronous.
+                self.shared.log(
+                    "warn",
+                    "capture.async_dedup_failed",
+                    format!("{error:#}; staying synchronous"),
+                );
+                self.async_dedup = false;
+            }
+            self.frames = Some(frames);
         }
+        let sink = self.sink.clone();
         self.frames.as_mut().unwrap().accept(
             frame.device_context(),
             frame.as_raw_texture(),
             source_size,
             size,
             &self.shared.frame_pool,
-            &mut |changed| self.clock.frame(host_ms(composed), changed),
+            composed,
+            &mut |changed| sink.counts(composed, changed),
         )
-    }
-
-    fn note(&self, what: &'static str, composed: Instant, now: Instant) {
-        if let Some(recorder) = self.shared.recorder() {
-            let ms = |time: Duration| time.as_secs_f32() * 1000.;
-            recorder.note(crate::recording::Moment::Captured {
-                what,
-                behind_ms: ms(now.saturating_duration_since(composed)),
-                copy_ms: ms(now.elapsed()),
-                sequence: self.last_sequence,
-            });
-        }
-    }
-
-    fn find_crosshair(&mut self, frame: &Frame<'_>, picture: &GpuFrame, now: Instant) {
-        if self.crosshair_failed || !self.shared.protects_crosshair() {
-            self.crosshair = None;
-            return;
-        }
-        let found = (|| {
-            if !(self.crosshair.as_ref()).is_some_and(|watch| watch.fits(picture)) {
-                self.crosshair = Some(Watch::new(picture)?);
-            }
-            let watch = self.crosshair.as_mut().unwrap();
-            watch.frame(frame.device_context(), picture, now)
-        })();
-        match found {
-            Ok(Some(shape)) => self.shared.crosshair_found(shape),
-            Ok(None) => {}
-            Err(error) => {
-                self.shared
-                    .log("warn", "crosshair.failed", format!("{error:#}"));
-                self.crosshair_failed = true;
-            }
-        }
     }
 
     fn observe_zones(&mut self, frame: &Frame<'_>, now: Instant) {

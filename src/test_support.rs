@@ -79,7 +79,15 @@ impl Gpu {
         loop {
             match self
                 .frames
-                .accept(&self.context, source, source_size, size, &self.pool, counts)
+                .accept(
+                    &self.context,
+                    source,
+                    source_size,
+                    size,
+                    &self.pool,
+                    Instant::now(),
+                    counts,
+                )
                 .unwrap()
             {
                 Accepted::Busy | Accepted::Waiting => {
@@ -129,6 +137,7 @@ impl Gpu {
             Accepted::New(frame) => Some(frame),
             Accepted::Repeat | Accepted::Aside => None,
             Accepted::Busy | Accepted::Waiting => panic!("the pool ran out"),
+            Accepted::Pending => panic!("async dedup is not enabled in tests"),
         }
     }
 }
