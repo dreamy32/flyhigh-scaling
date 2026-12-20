@@ -5,8 +5,8 @@
 
 1 RT_MANIFEST "flyhighscaling.manifest.xml"
 
-ICON "@ASSETS@/flyhighscaling.ico"
-ICON "@ASSETS@/flyhighscaling-running.ico"
+1 ICON "@ASSETS@/flyhighscaling.ico"
+2 ICON "@ASSETS@/flyhighscaling-running.ico"
 
 // VS_VERSION_INFO, VOS_NT_WINDOWS32, VFT_APP. Numeric constants
 // instead of <winver.h> so windres works without the Windows SDK.
