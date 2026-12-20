@@ -184,8 +184,8 @@ fn pool_cap_follows_the_pacer_queue() {
             ..Default::default()
         };
         (
-            queue_capacity(&generation, content),
-            output_cap(&generation, content),
+            queue_capacity(&generation, content, 0),
+            output_cap(&generation, content, 0),
         )
     };
     assert_eq!(at(2, Content::Game), (6, 14));

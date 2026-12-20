@@ -41,7 +41,7 @@ pub(crate) fn per_source(generation: &Generation, size: (u32, u32)) -> u64 {
     // The pool may grow to its cap, so estimate that, not the smaller
     // preallocated working set. Content Auto estimates as a game.
     let textures = BASE_TEXTURES
-        + output_cap(generation, generation.content) as f64
+        + output_cap(generation, generation.content, 0) as f64
         + if generation.camera_warp {
             WARP_TEXTURES
         } else {

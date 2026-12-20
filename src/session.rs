@@ -577,7 +577,13 @@ impl Shared {
         let generation = self.generation();
         let mut state = self.state.lock().unwrap();
         let polling = self.polling.load(Ordering::Relaxed);
-        let options = pacer_options(runtime.pacer_defaults(), &state.pacing, content, polling);
+        let options = pacer_options(
+            runtime.pacer_defaults(),
+            &state.pacing,
+            content,
+            polling,
+            self.refresh_hz.load(Ordering::Relaxed),
+        );
         let mut pacer = crate::framegen::Pacer::new(runtime.clone(), &options)?;
         if self.trace_folder.is_some() {
             pacer.record("FlyHighScaling")?;
@@ -985,7 +991,13 @@ impl Shared {
         let Some(playback) = state.playback.as_mut() else {
             return;
         };
-        let options = pacer_options(playback.pacer_options(), &pacing, content, polling);
+        let options = pacer_options(
+            playback.pacer_options(),
+            &pacing,
+            content,
+            polling,
+            self.refresh_hz.load(Ordering::Relaxed),
+        );
         let result = playback.set_pacer_options(Instant::now(), &options);
         drop(state);
         match result {
@@ -1980,7 +1992,11 @@ impl Worker<'_> {
             let cap = if desired > 0 {
                 desired
             } else {
-                output_cap(&generation, content)
+                output_cap(
+                    &generation,
+                    content,
+                    self.shared.refresh_hz.load(Ordering::Relaxed),
+                )
             };
             self.shared.pool_cap.store(cap, Ordering::Relaxed);
             match Outputs::new(&self.runtime, size, device, cap) {
@@ -2037,9 +2053,11 @@ impl Worker<'_> {
             .lock()
             .unwrap()
             .pacing
-            .factor_ceiling()
-            .max(generation.factor_ceiling());
-        let wanted = ceiling as usize + 4 + 2 * usize::from(generation.camera_warp);
+            .ceiling(self.shared.refresh_hz.load(Ordering::Relaxed))
+            .max(generation.ceiling(self.shared.refresh_hz.load(Ordering::Relaxed)));
+        // Keep is queue+4 and queue is ceiling+2 for games: prefill
+        // the whole working set, not ceiling+4 of it.
+        let wanted = ceiling as usize + 6 + 2 * usize::from(generation.camera_warp);
         let (made, cap, error) = {
             let Side {
                 stream, outputs, ..
@@ -2510,6 +2528,7 @@ fn pacer_options(
     generation: &Generation,
     content: Content,
     polling: bool,
+    refresh_hz: u32,
 ) -> PacerOptions {
     options.low_latency = u32::from(content == Content::Game);
     options.spread = if content == Content::Game {
@@ -2525,14 +2544,14 @@ fn pacer_options(
         OutputRate::Fps => 3,
         OutputRate::Warp => 0,
     };
-    options.max_factor = generation.max_factor;
+    options.max_factor = generation.ceiling(refresh_hz);
     options.factor = generation.factor;
     if content == Content::Game {
         // The engine default delay floor is 60 ms; low_latency is meant to
         // bypass it, but pin it so the schedule can never add it back.
         options.delay_floor_ms = 0.;
     }
-    options.queue_capacity = queue_capacity(generation, content);
+    options.queue_capacity = queue_capacity(generation, content, refresh_hz);
     options.target_fps = f64::from(generation.fps);
     options.limit_to_display = u32::from(generation.limit_to_display);
     options.compute_budget = match generation.gpu_limit {
@@ -2636,6 +2655,9 @@ impl Session {
                 ..State::default()
             }),
             target: Some(target),
+            // Present keeps this current; seed it so the first
+            // pacer options already size for the real refresh.
+            refresh_hz: AtomicU32::new(target.refresh_hz()),
             plays_video,
             engine_gpu: gpu.clone(),
             started: Some(Instant::now()),
@@ -2717,7 +2739,11 @@ impl Session {
     pub(crate) fn rebuild(&self, generation: Generation) {
         let generation = generation.for_session();
         *self.shared.generation.lock().unwrap() = generation;
-        let cap = output_cap(&generation, self.shared.content());
+        let cap = output_cap(
+            &generation,
+            self.shared.content(),
+            self.shared.refresh_hz.load(Ordering::Relaxed),
+        );
         self.shared.pool_cap.store(cap, Ordering::Relaxed);
         let mut state = self.shared.state.lock().unwrap();
         state.pacing = generation;
@@ -2739,11 +2765,21 @@ impl Session {
         state.pacing = generation;
         if let Some(playback) = state.playback.as_mut() {
             let polling = self.shared.polling.load(Ordering::Relaxed);
-            let options = pacer_options(playback.pacer_options(), &generation, content, polling);
+            let options = pacer_options(
+                playback.pacer_options(),
+                &generation,
+                content,
+                polling,
+                self.shared.refresh_hz.load(Ordering::Relaxed),
+            );
             playback.set_pacer_options(Instant::now(), &options)?;
         }
         drop(state);
-        let cap = output_cap(&generation, content);
+        let cap = output_cap(
+            &generation,
+            content,
+            self.shared.refresh_hz.load(Ordering::Relaxed),
+        );
         self.shared.pool_cap.store(cap, Ordering::Relaxed);
         self.shared.log(
             "info",

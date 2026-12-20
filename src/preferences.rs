@@ -392,9 +392,22 @@ impl Generation {
     }
 
     pub(crate) fn factor_ceiling(&self) -> u32 {
-        self.max_factor
-            .max(self.factor)
-            .clamp(1, *Self::FACTORS.end())
+        self.ceiling(0)
+    }
+
+    /// The largest factor this rate can ask for. Display and FPS
+    /// promise a rate, not a factor: a 30 fps source on a 360 Hz
+    /// monitor needs x12 whatever "Up to" says (that row is not even
+    /// shown for Display), so the ceiling comes from the rate and
+    /// the slowest source worth interpolating. `refresh_hz` 0 means
+    /// unknown (estimates), falling back to the factor fields.
+    pub(crate) fn ceiling(&self, refresh_hz: u32) -> u32 {
+        let wanted = match self.rate {
+            OutputRate::Display if refresh_hz > 0 => refresh_hz.div_ceil(24),
+            OutputRate::Fps => self.fps.div_ceil(24),
+            _ => self.max_factor.max(self.factor),
+        };
+        wanted.clamp(1, *Self::FACTORS.end())
     }
     pub(crate) const FPS: [u32; 11] = [60, 90, 120, 144, 165, 180, 200, 240, 280, 360, 480];
     pub(crate) fn spread(&self, _polling: bool) -> f64 {

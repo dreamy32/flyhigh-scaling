@@ -39,30 +39,30 @@ const WAIT_MS: u32 = 1000;
 /// video x4 queue 24 under cap 32.
 const POOL_SLACK: u32 = 8;
 
-fn raw_queue(generation: &Generation, content: Content) -> u32 {
+fn raw_queue(generation: &Generation, content: Content, refresh_hz: u32) -> u32 {
     match content {
         // Auto is unresolved only in estimates; a session resolves it to
         // Game or Video first, and most sources are games.
-        Content::Game | Content::Auto => (generation.factor_ceiling() + 2).max(6),
-        Content::Video | Content::Anime => (3 * generation.factor_ceiling()).max(24),
+        Content::Game | Content::Auto => (generation.ceiling(refresh_hz) + 2).max(6),
+        Content::Video | Content::Anime => (3 * generation.ceiling(refresh_hz)).max(24),
     }
 }
 
 /// How deep the pacer may queue generated frames for this content. The
 /// output pool is sized from the same number, so the two cannot drift.
-pub(crate) fn queue_capacity(generation: &Generation, content: Content) -> u32 {
-    let raw = raw_queue(generation, content);
+pub(crate) fn queue_capacity(generation: &Generation, content: Content, refresh_hz: u32) -> u32 {
+    let raw = raw_queue(generation, content, refresh_hz);
     // Never promise more queue than the (clamped) pool can hold
     // beside the slack above.
-    raw.min(output_cap(generation, content) as u32 - POOL_SLACK)
+    raw.min(output_cap(generation, content, refresh_hz) as u32 - POOL_SLACK)
 }
 
 /// Pool bound: the pacer queue plus the frames in flight around it
 /// (see `POOL_SLACK`), clamped so x32 video cannot grow without
 /// limit. Game queues are small enough that the clamp never binds
 /// and the cap is exactly `queue + POOL_SLACK`.
-pub(crate) fn output_cap(generation: &Generation, content: Content) -> usize {
-    (raw_queue(generation, content) + POOL_SLACK).clamp(12, MAX_CAP as u32) as usize
+pub(crate) fn output_cap(generation: &Generation, content: Content, refresh_hz: u32) -> usize {
+    (raw_queue(generation, content, refresh_hz) + POOL_SLACK).clamp(12, MAX_CAP as u32) as usize
 }
 
 pub(crate) struct Outputs {
