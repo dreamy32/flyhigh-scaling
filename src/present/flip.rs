@@ -358,6 +358,7 @@ pub(super) struct VBlank {
     // instead of allocating and sorting on every present. Maintained by
     // insertion/removal as intervals arrive and age out.
     sorted: Vec<std::time::Duration>,
+    failures: u32,
 }
 
 impl VBlank {
@@ -386,6 +387,7 @@ impl VBlank {
             last: None,
             intervals: VecDeque::new(),
             sorted: Vec::with_capacity(INTERVALS),
+            failures: 0,
         }
     }
 
@@ -394,6 +396,19 @@ impl VBlank {
             .output
             .as_ref()
             .is_some_and(|output| unsafe { output.WaitForVBlank() }.is_ok());
+        // A mode change or driver reset can orphan the output with
+        // the same monitor and bounds; without re-resolving, every
+        // wait fails for the rest of the session and present runs
+        // on an unphased timer.
+        if waited {
+            self.failures = 0;
+        } else if self.output.is_some() {
+            self.failures += 1;
+            if self.failures > 60 {
+                *self = Self::new(self.monitor);
+                return false;
+            }
+        }
         let now = std::time::Instant::now();
         match self.last.replace(now).filter(|_| waited) {
             Some(last) => {

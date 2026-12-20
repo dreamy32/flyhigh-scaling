@@ -314,6 +314,12 @@ impl FlyHighScaling {
             // to stay in the map forever: wanted never changed, so
             // reconcile never restarted it. Drop it and retry with
             // backoff; a healthy session clears its failure count.
+            if session.age() > Duration::from_secs(30) {
+                // Half a minute healthy earns a clean slate; without
+                // this, four sleeps over the app's life make every
+                // later restart wait the maximum backoff.
+                restarts.remove(target);
+            }
             if session.failed() {
                 let failures = restarts.get(target).map_or(0, |(n, _)| *n) + 1;
                 let delay = Duration::from_millis((500_u64 << failures.min(4)).min(8_000));

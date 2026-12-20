@@ -324,7 +324,13 @@ impl Panel {
                     return;
                 }
                 if let Err(error) = &loaded {
+                    // Enabling anyway would retry the load under
+                    // GENERATION in every session, forever, by
+                    // backoff. Say so and stay off.
                     diagnostics::event("error", "engine.load_failed", None, format!("{error:#}"));
+                    panel.app.engine_error = Some(format!("{error:#}"));
+                    cx.notify();
+                    return;
                 }
                 panel.app.set_enabled(true);
                 cx.notify();

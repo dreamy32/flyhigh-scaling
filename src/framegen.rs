@@ -1208,7 +1208,9 @@ impl Pacer {
         Ok(Self {
             handle,
             runtime,
-            requests: vec![Request::default(); 64],
+            // Queue 40 plus a lookahead pair of 31 at x32 video
+            // overflows 64, and the overflow was silently cut.
+            requests: vec![Request::default(); 128],
             options: *options,
             report_scratch: Vec::new(),
             report_calls: AtomicU64::new(0),

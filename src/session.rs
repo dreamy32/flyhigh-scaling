@@ -422,7 +422,16 @@ impl Side {
         // cursor 0: replaying the whole 3 s hub buffer into the new
         // stream is thousands of FFI calls under GENERATION+side and
         // poisons calibration with stale motion. Start from now.
-        let motion = if fresh { Vec::new() } else { motion };
+        // Motion older than a frame or two is a pause's backlog
+        // (alt-tab, a stalled game): feeding seconds of desktop
+        // mouse into the stream poisons calibration and costs
+        // thousands of FFI calls under the locks.
+        let recent = Instant::now() - Duration::from_millis(100);
+        let motion = if fresh {
+            Vec::new()
+        } else {
+            motion.into_iter().filter(|m| m.at >= recent).collect()
+        };
         for motion in motion {
             stream.mouse(
                 host_ms(motion.at),
@@ -989,7 +998,25 @@ impl Shared {
         if self.polling.swap(polling, Ordering::Relaxed) == polling {
             return;
         }
+        self.apply_pacer_options();
+    }
+
+    /// The display's refresh changed under a live session (the game
+    /// moved monitors, or the mode switched): ceiling, queue and
+    /// pool were sized for the old refresh and stay wrong until
+    /// something reapplies them.
+    pub(crate) fn refresh_changed(&self, hz: u32) {
+        self.refresh_hz.store(hz, Ordering::Relaxed);
         let content = self.content();
+        let generation = self.state.lock().unwrap().pacing;
+        self.pool_cap
+            .store(output_cap(&generation, content, hz), Ordering::Relaxed);
+        self.apply_pacer_options();
+    }
+
+    fn apply_pacer_options(&self) {
+        let content = self.content();
+        let polling = self.polling.load(Ordering::Relaxed);
         let mut state = self.state.lock().unwrap();
         let pacing = state.pacing;
         let Some(playback) = state.playback.as_mut() else {
@@ -1079,7 +1106,12 @@ impl Shared {
     }
 
     pub(crate) fn failed(&self) -> bool {
-        self.state.lock().unwrap().error.is_some()
+        // Stopped without an error is dead too: sleep, lock or a
+        // display change can close capture while the target stays
+        // wanted, and reconcile must restart it, not admire it.
+        // The only external stop is Drop, when the session is
+        // already out of the map.
+        self.stopped() || self.state.lock().unwrap().error.is_some()
     }
 
     pub(crate) fn playback_status(&self) -> &'static str {
@@ -1982,6 +2014,14 @@ impl Worker<'_> {
         self.previous_slot = None;
         self.times.clear();
         self.held.clear();
+        // Frames from the dead stream must not be shown or warped
+        // by the next one: warp-only output() would hand out the
+        // old pushed picture, whose slot can collide with the new
+        // stream's.
+        let mut state = self.shared.state.lock().unwrap();
+        state.incoming.clear();
+        state.latest = None;
+        state.pushed = None;
     }
 
     fn make_outputs(
@@ -2084,7 +2124,16 @@ impl Worker<'_> {
             .max(generation.ceiling(self.shared.refresh_hz.load(Ordering::Relaxed)));
         // Keep is queue+4 and queue is ceiling+2 for games: prefill
         // the whole working set, not ceiling+4 of it.
-        let wanted = ceiling as usize + 6 + 2 * usize::from(generation.camera_warp);
+        // Video's queue is 40 whatever the ceiling, so size from the
+        // queue, not the ceiling, or the working set grows texture
+        // by texture on the hot path.
+        let queue = queue_capacity(
+            &generation,
+            self.shared.content(),
+            self.shared.refresh_hz.load(Ordering::Relaxed),
+        ) as usize;
+        let wanted =
+            (ceiling as usize + 6).max(queue + 6) + 2 * usize::from(generation.camera_warp);
         let (made, cap, error) = {
             let Side {
                 stream, outputs, ..
@@ -2879,6 +2928,12 @@ impl Session {
 
     pub(crate) fn generation(&self) -> Generation {
         self.shared.generation()
+    }
+
+    pub(crate) fn age(&self) -> Duration {
+        self.shared
+            .started
+            .map_or(Duration::ZERO, |at| at.elapsed())
     }
 
     pub(crate) fn status(&self) -> String {

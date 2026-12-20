@@ -412,10 +412,17 @@ pub(crate) fn run(
                     // pacer keep the old period for the whole session.
                     let new_hz = target.refresh_hz();
                     if bounds != new_bounds || new_hz != hz {
+                        let hz_changed = new_hz != hz;
                         hz = new_hz;
-                        shared.refresh_hz.store(hz, Ordering::Relaxed);
+                        if hz_changed {
+                            shared.refresh_changed(hz);
+                        }
                         let monitor = target.monitor();
-                        if monitor != vblank.monitor {
+                        // A refresh change on the same monitor also
+                        // resets the measured period: the stale
+                        // median wins the min() for ~16 vblanks and
+                        // every present lands a refresh late.
+                        if monitor != vblank.monitor || hz_changed {
                             vblank = VBlank::new(monitor);
                         }
                         shown = None;
@@ -514,6 +521,9 @@ pub(crate) fn run(
             }
         } else {
             timer.wait(period);
+        }
+        if shared.stopped() {
+            break;
         }
         let now = Instant::now();
         if !preview && visible && shared.failed() {
@@ -799,7 +809,10 @@ pub(crate) fn run(
 fn position_overlay(window: HWND, target: Target, bounds: RECT, moved: bool) -> Result<()> {
     let (after, order_changed) = unsafe {
         match target {
-            Target::Monitor(_) => (HWND_TOPMOST, false),
+            // Re-assert topmost on every check: another topmost
+            // window appearing later would otherwise cover the
+            // overlay for the rest of the session.
+            Target::Monitor(_) => (HWND_TOPMOST, true),
             Target::Window(raw) => {
                 let source = HWND(raw as _);
                 let topmost =
