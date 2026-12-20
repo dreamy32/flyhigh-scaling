@@ -31,24 +31,6 @@ pub(crate) fn format_luid(high: i32, low: u32) -> String {
     format!("luid_0x{:08x}_0x{:08x}", high as u32, low)
 }
 
-pub(crate) fn parse_luid(text: &str) -> Option<(i32, u32)> {
-    let text = text.trim().to_ascii_lowercase();
-    let (high, low) = text.strip_prefix("luid_0x")?.split_once("_0x")?;
-    let part = |part: &str| {
-        (!part.is_empty() && part.len() <= 8 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .then(|| u32::from_str_radix(part, 16).ok())
-            .flatten()
-    };
-    Some((part(high)? as i32, part(low)?))
-}
-
-fn same_luid(one: &str, other: &str) -> bool {
-    match (parse_luid(one), parse_luid(other)) {
-        (Some(one), Some(other)) => one == other,
-        _ => one.eq_ignore_ascii_case(other),
-    }
-}
-
 fn format_selector(vendor: u32, device: u32) -> String {
     format!("{vendor:04x}:{device:04x}")
 }
@@ -97,7 +79,7 @@ pub(crate) fn on_different_gpu(
     };
     gpus.iter()
         .find(|gpu| gpu.selector.eq_ignore_ascii_case(selector))
-        .is_some_and(|gpu| !same_luid(&gpu.luid, capture_luid))
+        .is_some_and(|gpu| !gpu.luid.eq_ignore_ascii_case(capture_luid))
 }
 
 pub(crate) fn list() -> Vec<Gpu> {
@@ -137,32 +119,6 @@ pub(crate) fn list() -> Vec<Gpu> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn luids_round_trip() {
-        for (high, low) in [(0, 0), (0, 0x1234_abcd), (-1, u32::MAX), (0x7fff_ffff, 1)] {
-            let text = super::format_luid(high, low);
-            assert_eq!(super::parse_luid(&text), Some((high, low)), "{text}");
-        }
-        assert_eq!(
-            super::format_luid(0, 0x1234_abcd),
-            "luid_0x00000000_0x1234abcd"
-        );
-        assert_eq!(
-            super::parse_luid("LUID_0X00000000_0X1234ABCD"),
-            Some((0, 0x1234_abcd))
-        );
-        for text in [
-            "",
-            "0x00000000_0x1234abcd",
-            "luid_0x_0x1234abcd",
-            "luid_0x00000000",
-            "luid_0x000000000_0x1",
-            "luid_0xzzzzzzzz_0x1",
-            "luid_0x+1_0x1",
-        ] {
-            assert_eq!(super::parse_luid(text), None, "{text}");
-        }
-    }
 
     #[test]
     fn a_different_engine_gpu_is_told_from_the_same_one() {

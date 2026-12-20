@@ -321,23 +321,8 @@ pub(crate) fn bundle(inputs: BundleInputs) -> Result<PathBuf> {
     made
 }
 
-enum Entry {
-    Bytes(Vec<u8>),
-}
-
-struct BundleFile {
-    name: String,
-    entry: Entry,
-    bytes: u64,
-}
-
-fn push_bytes(files: &mut Vec<BundleFile>, name: &str, bytes: Vec<u8>) {
-    let len = bytes.len() as u64;
-    files.push(BundleFile {
-        name: name.to_owned(),
-        entry: Entry::Bytes(bytes),
-        bytes: len,
-    });
+fn push_bytes(files: &mut Vec<(String, Vec<u8>)>, name: &str, bytes: Vec<u8>) {
+    files.push((name.to_owned(), bytes));
 }
 
 fn bundle_in(
@@ -351,7 +336,7 @@ fn bundle_in(
     fs::create_dir_all(&folder)
         .with_context(|| format!("could not create {}", folder.display()))?;
 
-    let mut files: Vec<BundleFile> = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     // A text file from disk, with the account's home folder taken
@@ -456,7 +441,7 @@ fn bundle_in(
 
     let mut inventory: Vec<Value> = files
         .iter()
-        .map(|file| json!({"path": file.name, "bytes": file.bytes, "included": true}))
+        .map(|(name, bytes)| json!({"path": name, "bytes": bytes.len(), "included": true}))
         .chain(
             missing
                 .iter()
@@ -510,11 +495,9 @@ fn bundle_in(
         let options = zip::write::SimpleFileOptions::default();
         archive.start_file("manifest.json", options)?;
         archive.write_all(&manifest)?;
-        for file in &files {
-            archive.start_file(file.name.clone(), options)?;
-            match &file.entry {
-                Entry::Bytes(bytes) => archive.write_all(bytes)?,
-            }
+        for (name, bytes) in &files {
+            archive.start_file(name.clone(), options)?;
+            archive.write_all(bytes)?;
         }
         archive.finish()?.flush()?;
         fs::rename(&partial, &into)

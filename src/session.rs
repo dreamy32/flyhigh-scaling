@@ -161,20 +161,11 @@ const RING: usize = 1024;
 /// The last RING samples of one latency, for p95/p99. Push is O(1)
 /// and allocation-free, so it can run under the state lock on the
 /// present path; percentiles sort a copy after the lock is dropped.
+#[derive(Clone, Default)]
 struct Ring {
     samples: [f32; RING],
     next: usize,
     filled: usize,
-}
-
-impl Default for Ring {
-    fn default() -> Self {
-        Self {
-            samples: [0.0; RING],
-            next: 0,
-            filled: 0,
-        }
-    }
 }
 
 impl Ring {
@@ -197,16 +188,6 @@ impl Ring {
         let at =
             |share: f32| f64::from(filled[((filled.len() - 1) as f32 * share).round() as usize]);
         Some((at(0.95), at(0.99)))
-    }
-}
-
-impl Clone for Ring {
-    fn clone(&self) -> Self {
-        Self {
-            samples: self.samples,
-            next: self.next,
-            filled: self.filled,
-        }
     }
 }
 
