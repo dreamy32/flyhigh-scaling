@@ -742,7 +742,7 @@ impl Panel {
         if game {
             rows.push(
                 Row::new("spread", "Spread")
-                    .hint("In games, how much of a frame's time its in-betweens take. Lower shows the game's frame sooner.\nAuto: 50% when frames go out between refreshes (tearing, past composition), else 100%.\nA game under about 50 fps takes at least 75%: lower bunches them up.")
+                    .hint("In games, how much of a frame's time its in-betweens take. Lower shows the game's frame sooner.\nAuto: 50% for games.\nA game under about 50 fps takes at least 50%: lower bunches them up.")
                     .end(pills(&spread)),
             );
         }

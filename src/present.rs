@@ -599,7 +599,11 @@ pub(crate) fn run(
                         let mode = flip.presentation_mode();
                         way.mode = mode.or(way.mode);
                         match mode {
-                            Some(1 | 2) => {
+                            // 1 is OVERLAY (past composition). 2/3 are
+                            // NONE/COMPOSITION_FAILURE, also returned
+                            // after a statistics disjoint: unknown, not
+                            // direct flip, so they move no streak.
+                            Some(1) => {
                                 past_streak += 1;
                                 composed_streak = 0;
                                 if past_streak >= 3 {
@@ -613,14 +617,11 @@ pub(crate) fn run(
                                     past_composition = false;
                                 }
                             }
-                            _ => {
-                                past_streak = 0;
-                                composed_streak = 0;
-                            }
+                            _ => {}
                         }
                         // A transient unknown mode must not drop the lead
                         // back to the direct-flip timing for a refresh.
-                        if let Some(mode) = mode {
+                        if let Some(mode @ (0 | 1)) = mode {
                             composed_known = mode == 0;
                         }
                         if wanted && let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
