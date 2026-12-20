@@ -454,7 +454,13 @@ pub(crate) fn run(
             } else {
                 next_tick + tick
             };
-            timer.sleep(next_tick.saturating_duration_since(now));
+            // The 1 ms grid is a cap, not a schedule: a frame that
+            // lands just after a tick should not wait out the rest
+            // of it. Wake on the generated signal like polling does.
+            timer.sleep_or(
+                next_tick.saturating_duration_since(now),
+                shared.generated_signal.handle(),
+            );
         } else if polling {
             let now = Instant::now();
             if now < next_tick {
