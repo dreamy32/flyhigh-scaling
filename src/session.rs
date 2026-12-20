@@ -1968,6 +1968,45 @@ impl Worker<'_> {
         self.held.clear();
     }
 
+    fn make_outputs(
+        &mut self,
+        side: &mut Side,
+        size: (u32, u32),
+        device: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+        generation: &Generation,
+        content: Content,
+    ) {
+        // A live pacing change may have sized the pool already;
+        // shared generation alone would lose a raised ceiling.
+        let desired = self.shared.pool_cap.load(Ordering::Relaxed);
+        let cap = if desired > 0 {
+            desired
+        } else {
+            output_cap(
+                generation,
+                content,
+                self.shared.refresh_hz.load(Ordering::Relaxed),
+            )
+        };
+        self.shared.pool_cap.store(cap, Ordering::Relaxed);
+        match Outputs::new(&self.runtime, size, device, cap) {
+            Ok(outputs) => {
+                side.outputs = Some(outputs);
+                self.outputs_failures = 0;
+                self.outputs_retry_at = None;
+            }
+            Err(error) => {
+                self.shared.log(
+                    "warn",
+                    "generation.outputs_unavailable",
+                    format!("{error:#}"),
+                );
+                self.note_outputs_failed();
+                self.shared.warn_through_memory();
+            }
+        }
+    }
+
     fn new_stream(
         &mut self,
         side: &mut Side,
@@ -1986,35 +2025,7 @@ impl Worker<'_> {
         }
         side.stream = Some(stream);
         if !self.outputs_failed && std::env::var_os("FLYHIGHSCALING_DOWNLOAD_FRAMES").is_none() {
-            // A live pacing change may have sized the pool already;
-            // shared generation alone would lose a raised ceiling.
-            let desired = self.shared.pool_cap.load(Ordering::Relaxed);
-            let cap = if desired > 0 {
-                desired
-            } else {
-                output_cap(
-                    &generation,
-                    content,
-                    self.shared.refresh_hz.load(Ordering::Relaxed),
-                )
-            };
-            self.shared.pool_cap.store(cap, Ordering::Relaxed);
-            match Outputs::new(&self.runtime, size, device, cap) {
-                Ok(outputs) => {
-                    side.outputs = Some(outputs);
-                    self.outputs_failures = 0;
-                    self.outputs_retry_at = None;
-                }
-                Err(error) => {
-                    self.shared.log(
-                        "warn",
-                        "generation.outputs_unavailable",
-                        format!("{error:#}"),
-                    );
-                    self.note_outputs_failed();
-                    self.shared.warn_through_memory();
-                }
-            }
+            self.make_outputs(side, size, device, &generation, content);
             // Stream::new is already warmed up, so the CPU path can
             // fill the pool here; the cold GPU path waits for
             // supply_frames to warm up (and possibly rebuild) first.
@@ -2134,6 +2145,23 @@ impl Worker<'_> {
             .shared
             .frame_pool
             .keep_only(&wanted.device, wanted.size);
+        // A transient pool failure used to latch until a manual
+        // rebuild: every mid went through synchronous download for
+        // the rest of the session. Retry once the backoff expires.
+        if self.outputs_failed
+            && side.outputs.is_none()
+            && self.outputs_retry_at.is_some_and(|at| at <= Instant::now())
+            && std::env::var_os("FLYHIGHSCALING_DOWNLOAD_FRAMES").is_none()
+            && let Some(size) = side.stream.as_ref().map(|stream| stream.size)
+        {
+            self.outputs_failed = false;
+            let generation = self.shared.generation();
+            let content = self.shared.content();
+            self.make_outputs(side, size, Some(&wanted.device), &generation, content);
+            if side.outputs.is_some() {
+                self.preallocate_outputs(side);
+            }
+        }
         let fresh = have == 0;
         let count = if fresh {
             self.new_stream(side, wanted.size, Some(&wanted.device), false)?;
