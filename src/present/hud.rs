@@ -550,7 +550,16 @@ impl Painter {
                                 }
                             }
                         }
-                        thread::sleep(every.saturating_sub(started.elapsed()));
+                        // Sleep in slices: Drop joins this thread on
+                        // the present thread, and a single 330 ms
+                        // sleep froze the overlay that long when the
+                        // counter was switched off.
+                        let mut left = every.saturating_sub(started.elapsed());
+                        while !left.is_zero() && !stop.load(Ordering::Acquire) {
+                            let slice = left.min(Duration::from_millis(10));
+                            thread::sleep(slice);
+                            left -= slice;
+                        }
                     }
                 })
                 .ok()

@@ -893,7 +893,10 @@ impl Shared {
         };
         state.incoming.push_back(Incoming {
             picture: picture.clone(),
-            release: Instant::now() + hold,
+            // From arrival, not from the end of the capture
+            // callback: the callback's own time (dedup Map included)
+            // is not extra hold the cadence asked for.
+            release: arrived + hold,
             pts: arrived + hold,
         });
         state.latest = Some(picture);
