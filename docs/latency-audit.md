@@ -19,7 +19,7 @@ Goal: minimum felt input lag. Interpolation cannot beat one source interval
 | Relative vblank sleep | `WaitForVBlank` returning late shifted every present past vblank | Sleep to an absolute deadline; median (not minimum) measured period |
 | Pacer options | Engine `delay_floor_ms` default 60 left unpinned, `queue_capacity` ≥ 24, `compute_budget` 0.9 starving the game | Game: floor 0, queue = factor + 2, budget 0.6 |
 | Defaults | Auto up to x8, render scale pinned 100 %, GPU priority Auto starting at High for ~1 s, browser games classified Video (+1 frame lookahead) | Up to x4, render scale Auto, Auto priority starts realtime and demotes, fullscreen browser = Game |
-| Lowest latency preset | Spread 50 %, content Auto, priority Auto, render 100 %, warp off — not lowest | Spread 25 %, content Game, priority Realtime, render Auto, warp + mouse path on |
+| Lowest latency preset | Spread 50 %, content Auto, priority Auto, render 100 % — not lowest | Spread 25 %, content Game, priority Realtime, render Auto. Warp untouched (experimental, opt-in only) |
 
 ## Smaller, also fixed
 

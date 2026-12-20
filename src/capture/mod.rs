@@ -377,36 +377,44 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
             "this Windows always draws the capture border",
         );
     }
-    let borders = if borderless {
-        [
+    // Most to least permissive; without border settings support the
+    // WithoutBorder attempts would only repeat the Default ones.
+    let attempts = [
+        (
             DrawBorderSettings::WithoutBorder,
+            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1)),
+        ),
+        (
+            DrawBorderSettings::WithoutBorder,
+            MinimumUpdateIntervalSettings::Default,
+        ),
+        (
             DrawBorderSettings::Default,
-        ]
-    } else {
-        [DrawBorderSettings::Default, DrawBorderSettings::Default]
-    };
+            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1)),
+        ),
+        (
+            DrawBorderSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
+        ),
+    ];
     let mut last = None;
-    for (attempt, border) in borders.into_iter().enumerate() {
-        for fast in [true, false] {
-            let interval = if fast {
-                MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1))
-            } else {
-                MinimumUpdateIntervalSettings::Default
-            };
-            match start_capture_with(target.clone(), shared.clone(), border, interval) {
-                Ok(control) => return Ok(control),
-                Err(error) => {
-                    crate::diagnostics::event(
-                        "warn",
-                        "capture.start_retry",
-                        None,
-                        format!("attempt {attempt}, fast interval {fast}: {error:#}"),
-                    );
-                    last = Some(error);
-                }
-            }
-            if attempt == 1 {
-                break;
+    for (attempt, (border, interval)) in attempts
+        .into_iter()
+        .filter(|(border, _)| borderless || *border == DrawBorderSettings::Default)
+        .enumerate()
+    {
+        match start_capture_with(target.clone(), shared.clone(), border, interval) {
+            Ok(control) => return Ok(control),
+            Err(error) => {
+                crate::diagnostics::event(
+                    "warn",
+                    "capture.start_retry",
+                    None,
+                    format!(
+                        "attempt {attempt}, border {border:?}, interval {interval:?}: {error:#}"
+                    ),
+                );
+                last = Some(error);
             }
         }
     }
@@ -564,13 +572,21 @@ impl GraphicsCaptureApiHandler for Receiver {
             return Ok(());
         }
         if *self.previous == *pixels {
+            if observing {
+                self.observe_zones(frame, now);
+            }
             return Ok(());
         }
         self.previous = pixels.clone();
         let mut rgba = pixels.to_vec();
         gpu_frames::swap_red_blue(&mut rgba);
+        // As on the GPU path, the frame enters the pipeline before the
+        // zone sampler queues its own work behind the next capture copy.
         self.shared
             .capture(width, height, composed, Pixels::Cpu(rgba.into()));
+        if observing {
+            self.observe_zones(frame, now);
+        }
         Ok(())
     }
 

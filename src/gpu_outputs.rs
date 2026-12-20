@@ -135,13 +135,16 @@ pub(crate) struct Waiter {
 
 unsafe impl Send for Waiter {}
 
+// The pair-cost collector waits on the shared waiter from its own thread
+// while Outputs keeps the other Arc. wait() only touches the fence and
+// the event handle, both usable from any thread; callers must still not
+// wait on the same waiter concurrently, as the shared auto-reset event
+// would wake only one of them.
+unsafe impl Sync for Waiter {}
+
 impl Waiter {
     pub(crate) fn wait(&self, mark: u64) -> Result<()> {
         wait(&self.fence, &self.done, mark)
-    }
-
-    pub(crate) fn done(&self, mark: u64) -> bool {
-        unsafe { self.fence.GetCompletedValue() >= mark }
     }
 }
 

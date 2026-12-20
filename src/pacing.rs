@@ -48,6 +48,7 @@ pub(crate) struct Playback {
     half_rate: HalfRate,
     pub(crate) x2_held: bool,
     slow: bool,
+    spread_auto: bool,
     pair_ms: f64,
     mid_ms: f64,
     sources: VecDeque<Kept>,
@@ -72,7 +73,7 @@ fn kept_for(queue: u32) -> usize {
 }
 
 impl Playback {
-    pub(crate) fn new(pacer: Pacer, lookahead: bool) -> Self {
+    pub(crate) fn new(pacer: Pacer, lookahead: bool, spread_auto: bool) -> Self {
         let options = pacer.options();
         Self {
             keep: kept_for(options.queue_capacity),
@@ -81,6 +82,7 @@ impl Playback {
             half_rate: HalfRate::default(),
             x2_held: false,
             slow: false,
+            spread_auto,
             pair_ms: 0.0,
             mid_ms: 0.0,
             pushed: VecDeque::new(),
@@ -104,9 +106,15 @@ impl Playback {
         self.options
     }
 
-    pub(crate) fn set_pacer_options(&mut self, now: Instant, options: &PacerOptions) -> Result<()> {
+    pub(crate) fn set_pacer_options(
+        &mut self,
+        now: Instant,
+        options: &PacerOptions,
+        spread_auto: bool,
+    ) -> Result<()> {
         self.keep = kept_for(options.queue_capacity);
         self.options = *options;
+        self.spread_auto = spread_auto;
         self.x2_held &= holds_x2(options);
         self.apply_options(now)
     }
@@ -117,7 +125,9 @@ impl Playback {
             options.limit_to_display = 0;
             options.max_factor = 2;
         }
-        if self.slow && options.low_latency == 1 {
+        // The slow-source floor is an Auto-spread heuristic; an explicit
+        // spread below it is the user's latency choice, not a mistake.
+        if self.slow && self.spread_auto && options.low_latency == 1 {
             options.spread = options.spread.max(SLOW_SPREAD);
         }
         self.pacer.set_options(host_ms(now), &options)

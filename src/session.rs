@@ -3,6 +3,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -369,6 +370,14 @@ pub(crate) struct WarpCalibration {
     pub lag_ms: f64,
 }
 
+fn content_of(generation: &Generation, plays_video: bool) -> Content {
+    match generation.content {
+        Content::Auto if plays_video => Content::Video,
+        Content::Auto => Content::Game,
+        content => content,
+    }
+}
+
 impl Shared {
     fn generation(&self) -> Generation {
         *self.generation.lock().unwrap()
@@ -384,7 +393,7 @@ impl Shared {
         if self.trace_folder.is_some() {
             pacer.record("FlyHighScaling")?;
         }
-        let mut playback = Playback::new(pacer, content != Content::Game);
+        let mut playback = Playback::new(pacer, content != Content::Game, state.pacing.spread == 0);
         playback.recorder = self.recorder.clone();
         state.game = content == Content::Game;
         state.playback = Some(playback);
@@ -393,11 +402,7 @@ impl Shared {
     }
 
     fn content(&self) -> Content {
-        match self.generation().content {
-            Content::Auto if self.plays_video => Content::Video,
-            Content::Auto => Content::Game,
-            content => content,
-        }
+        content_of(&self.generation(), self.plays_video)
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -724,7 +729,7 @@ impl Shared {
             return;
         };
         let options = pacer_options(playback.pacer_options(), &pacing, content, polling);
-        let result = playback.set_pacer_options(Instant::now(), &options);
+        let result = playback.set_pacer_options(Instant::now(), &options, pacing.spread == 0);
         drop(state);
         match result {
             Ok(()) => self.log(
@@ -1115,6 +1120,28 @@ impl Shared {
         {
             self.log("warn", "warp.no_mouse", format!("{error:#}"));
         }
+        // One collector for the worker's whole life: it blocks on each
+        // pair fence and stamps the cost when the fence actually lands,
+        // so the worker neither waits nor guesses the cost at collect
+        // time. It ends when the worker drops the sender.
+        let (pair_tx, pair_jobs) = mpsc::channel::<(Arc<Waiter>, u64, Instant, u64)>();
+        let (pair_done, pair_rx) = mpsc::channel::<(u64, Duration)>();
+        thread::spawn(move || {
+            while let Ok((waiter, mark, started, generation)) = pair_jobs.recv() {
+                match waiter.wait(mark) {
+                    Ok(()) => {
+                        if pair_done.send((generation, started.elapsed())).is_err() {
+                            break;
+                        }
+                    }
+                    // Timed out (or the fence failed): the elapsed time
+                    // is the wait, not the pair, so send no sample.
+                    Err(error) => {
+                        diagnostics::event("warn", "pair.wait_failed", None, format!("{error:#}"))
+                    }
+                }
+            }
+        });
         let mut worker = Worker {
             shared: self,
             runtime,
@@ -1123,7 +1150,9 @@ impl Shared {
             held: VecDeque::new(),
             outputs_failed: false,
             calibration_read: Instant::now(),
-            pair_pending: VecDeque::new(),
+            pair_tx,
+            pair_rx,
+            pair_generation: 0,
         };
         while !self.stopped() {
             let (frame, requests, skipped) = {
@@ -1182,7 +1211,9 @@ struct Worker<'a> {
     held: VecDeque<Pixels>,
     outputs_failed: bool,
     calibration_read: Instant,
-    pair_pending: VecDeque<(Arc<Waiter>, u64, Instant)>,
+    pair_tx: mpsc::Sender<(Arc<Waiter>, u64, Instant, u64)>,
+    pair_rx: mpsc::Receiver<(u64, Duration)>,
+    pair_generation: u64,
 }
 
 pub(crate) fn supported((width, height): (u32, u32)) -> bool {
@@ -1190,25 +1221,30 @@ pub(crate) fn supported((width, height): (u32, u32)) -> bool {
 }
 
 impl Worker<'_> {
-    /// Pair costs are collected when their fence lands instead of blocking
-    /// the worker (and the GENERATION lock, and warp) on every pair.
+    /// Pair costs arrive from the collector stamped at fence completion
+    /// instead of blocking the worker (and the GENERATION lock, and warp)
+    /// on every pair. Only the newest sample of the current stream is
+    /// recorded: after a stall several land at once, and feeding the
+    /// pacer the whole stale burst would skew it; samples from a dropped
+    /// stream must not reach the new playback at all.
     fn collect_pair_costs(&mut self) -> anyhow::Result<()> {
-        loop {
-            let ready = match self.pair_pending.front() {
-                Some((waiter, mark, _)) => waiter.done(*mark) || self.pair_pending.len() > 4,
-                None => break,
-            };
-            if !ready {
-                break;
+        let mut latest = None;
+        while let Ok((generation, cost)) = self.pair_rx.try_recv() {
+            if generation == self.pair_generation {
+                latest = Some(cost);
             }
-            let (waiter, mark, started) = self.pair_pending.pop_front().unwrap();
-            let _ = waiter.wait(mark);
-            let cost = started.elapsed();
-            let mut state = self.shared.state.lock().unwrap();
-            state.metrics.pair = cost;
-            if let Some(playback) = state.playback.as_mut() {
-                playback.pair_cost(Instant::now(), cost)?;
-            }
+        }
+        match latest {
+            Some(cost) => self.record_pair_cost(cost),
+            None => Ok(()),
+        }
+    }
+
+    fn record_pair_cost(&mut self, cost: Duration) -> anyhow::Result<()> {
+        let mut state = self.shared.state.lock().unwrap();
+        state.metrics.pair = cost;
+        if let Some(playback) = state.playback.as_mut() {
+            playback.pair_cost(Instant::now(), cost)?;
         }
         Ok(())
     }
@@ -1291,12 +1327,16 @@ impl Worker<'_> {
                 .push(slot, host_ms(arrived), !wants_pair)?;
             // Do not wait for the pair here: mids queue behind it on the GPU
             // and present is fence-gated, so blocking only drains the
-            // pipeline and stalls warp behind the GENERATION lock.
+            // pipeline and stalls warp behind the GENERATION lock. The
+            // collector stamps the cost when the fence lands.
             let pending = if wants_pair {
-                side.outputs
-                    .as_mut()
-                    .and_then(|outputs| outputs.finish_async().ok())
-                    .map(|(waiter, mark)| (waiter, mark, started))
+                Some(match side.outputs.as_mut() {
+                    Some(outputs) => match outputs.finish_async() {
+                        Ok((waiter, mark)) => Ok((waiter, mark, started)),
+                        Err(error) => Err((Some(error), started)),
+                    },
+                    None => Err((None, started)),
+                })
             } else {
                 None
             };
@@ -1313,8 +1353,25 @@ impl Worker<'_> {
             }
             pending
         };
-        if let Some(pending) = pending {
-            self.pair_pending.push_back(pending);
+        match pending {
+            Some(Ok((waiter, mark, started))) => {
+                let job = (waiter, mark, started, self.pair_generation);
+                if let Err(error) = self.pair_tx.send(job) {
+                    self.shared
+                        .log("warn", "pair.wait_failed", "pair cost collector is gone");
+                    self.record_pair_cost(error.0.2.elapsed())?;
+                }
+            }
+            // No outputs to fence on, or signalling failed: fall back to
+            // the CPU-side cost, as before the async collector.
+            Some(Err((error, started))) => {
+                if let Some(error) = error {
+                    self.shared
+                        .log("warn", "pair.wait_failed", format!("{error:#}"));
+                }
+                self.record_pair_cost(started.elapsed())?;
+            }
+            None => {}
         }
         let mut state = self.shared.state.lock().unwrap();
         if wants_pair {
@@ -1400,6 +1457,10 @@ impl Worker<'_> {
 
     fn drop_stream(&mut self, side: &mut Side) {
         *side = Side::default();
+        // Pair costs still in flight belong to the old stream; the new
+        // generation tag keeps them out of the next playback. Rebuild
+        // and new_stream both pass through here.
+        self.pair_generation = self.pair_generation.wrapping_add(1);
         self.previous_slot = None;
         self.times.clear();
         self.held.clear();
@@ -1813,18 +1874,23 @@ impl Session {
             None
         };
         let generation = generation.for_session();
+        // A browser filling the monitor is a game, not a video: the
+        // video path would add a whole frame of lookahead.
+        let plays_video = crate::capture::plays_video(target) && !target.fills_monitor();
         let shared = Arc::new(Shared {
             id,
             zones,
             generation: Mutex::new(generation),
             state: Mutex::new(State {
                 pacing: generation,
+                // Capture starts before any playback exists (and warp-only
+                // never makes one), so game-ness cannot wait for
+                // new_playback to set it.
+                game: content_of(&generation, plays_video) == Content::Game,
                 ..State::default()
             }),
             target: Some(target),
-            // A browser filling the monitor is a game, not a video: the
-            // video path would add a whole frame of lookahead.
-            plays_video: crate::capture::plays_video(target) && !target.fills_monitor(),
+            plays_video,
             started: Some(Instant::now()),
             trace_folder: std::env::var_os("FLYHIGHSCALING_PACER_TRACE").map(Into::into),
             recorder: Recorder::start().map(Arc::new),
@@ -1898,7 +1964,10 @@ impl Session {
     pub(crate) fn rebuild(&self, generation: Generation) {
         let generation = generation.for_session();
         *self.shared.generation.lock().unwrap() = generation;
-        self.shared.state.lock().unwrap().pacing = generation;
+        let mut state = self.shared.state.lock().unwrap();
+        state.pacing = generation;
+        state.game = content_of(&generation, self.shared.plays_video) == Content::Game;
+        drop(state);
         self.shared.rebuild.store(true, Ordering::Release);
         self.shared.work.notify_all();
         self.shared.log(
@@ -1916,7 +1985,7 @@ impl Session {
         if let Some(playback) = state.playback.as_mut() {
             let polling = self.shared.polling.load(Ordering::Relaxed);
             let options = pacer_options(playback.pacer_options(), &generation, content, polling);
-            playback.set_pacer_options(Instant::now(), &options)?;
+            playback.set_pacer_options(Instant::now(), &options, generation.spread == 0)?;
         }
         drop(state);
         self.shared.log(

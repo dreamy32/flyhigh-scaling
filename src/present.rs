@@ -548,7 +548,11 @@ pub(crate) fn run(
                         let mode = flip.presentation_mode();
                         way.mode = mode.or(way.mode);
                         past_composition = matches!(mode, Some(1 | 2));
-                        composed_known = mode == Some(0);
+                        // A transient unknown mode must not drop the lead
+                        // back to the direct-flip timing for a refresh.
+                        if let Some(mode) = mode {
+                            composed_known = mode == 0;
+                        }
                         if let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
                             *count += 1;
                             shared.shown_by(mode.unwrap_or_default() as usize);
@@ -917,8 +921,14 @@ unsafe extern "system" fn window_proc(
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            // HTTRANSPARENT: clicks fall through to the game.
-            WM_NCHITTEST => LRESULT(-1),
+            // HTTRANSPARENT: clicks fall through to the game. Only the
+            // overlay is click-through (WS_EX_TRANSPARENT); the preview
+            // window must stay draggable and closable.
+            WM_NCHITTEST
+                if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 =>
+            {
+                LRESULT(-1)
+            }
             _ => DefWindowProcW(window, message, wparam, lparam),
         }
     }

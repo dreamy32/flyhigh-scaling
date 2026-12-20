@@ -10,7 +10,7 @@ fn auto_around(fps: f64, hold: bool) -> (usize, f64) {
     let mut options = runtime.pacer_defaults();
     options.low_latency = 1;
     options.max_factor = 8;
-    let mut playback = Playback::new(Pacer::new(runtime, &options).unwrap(), false);
+    let mut playback = Playback::new(Pacer::new(runtime, &options).unwrap(), false, true);
     let start = Instant::now();
     let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
     let pixels = Pixels::Cpu(Arc::from([0_u8; 4]));
