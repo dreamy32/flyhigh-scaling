@@ -595,15 +595,17 @@ pub(crate) fn run(
                 // Diagnostics sort and format under locks and call into the
                 // engine for a JSON report: none of that belongs on the
                 // present thread between vblank slots.
-                let (shared, mut ways, debug) =
-                    (shared.clone(), ways, debug.load(Ordering::Relaxed));
+                let (shared, ways, debug) = (shared.clone(), ways, debug.load(Ordering::Relaxed));
                 let (window, changed) = (handle.0 as isize, status != last_status);
+                // The closure takes the counts; the loop starts a fresh
+                // window. (Resetting the shadowed copy reset nothing.)
+                let taken = ways;
                 ways = [0; 3];
                 let _ = std::thread::Builder::new()
                     .name("present-log".into())
                     .spawn(move || {
                         let (fps, timings, gaps) = shared.diagnostics();
-                        let [composed, plane, direct] = ways;
+                        let [composed, plane, direct] = taken;
                         shared.log(
                             "info",
                             if changed {
