@@ -1364,8 +1364,20 @@ pub(crate) struct EngineInstallation {
 
 impl EngineInstallation {
     pub(crate) fn find() -> Result<Self> {
+        // Debug builds only: in release the variable must not be a
+        // way to point the shipped exe at an arbitrary flyhigh.dll.
+        #[cfg(debug_assertions)]
         if let Some(root) = std::env::var_os("FLYHIGHSCALING_ENGINE") {
             return Self::inspect(Path::new(&root), "custom");
+        }
+        #[cfg(not(debug_assertions))]
+        if std::env::var_os("FLYHIGHSCALING_ENGINE").is_some() {
+            crate::diagnostics::event(
+                "warn",
+                "engine.env_ignored",
+                None,
+                "FLYHIGHSCALING_ENGINE is ignored in release builds",
+            );
         }
         let executable = std::env::current_exe()?;
         let folder = executable
