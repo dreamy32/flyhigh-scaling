@@ -424,8 +424,14 @@ impl Side {
         let Some(stream) = self.stream.as_mut() else {
             return Ok(());
         };
+        let fresh = self.mouse_read == 0;
         let (motion, read) = crate::mouse::since(self.mouse_read);
         self.mouse_read = read;
+        // A fresh Side (session start, every rebuild/resize) has
+        // cursor 0: replaying the whole 3 s hub buffer into the new
+        // stream is thousands of FFI calls under GENERATION+side and
+        // poisons calibration with stale motion. Start from now.
+        let motion = if fresh { Vec::new() } else { motion };
         for motion in motion {
             stream.mouse(
                 host_ms(motion.at),
