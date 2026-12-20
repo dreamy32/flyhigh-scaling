@@ -113,6 +113,9 @@ pub(crate) struct Panel {
     auto_votes: Option<(u32, u32)>,
     measure_failed: Option<String>,
     reset_armed: Option<settings::SettingsTab>,
+    bundling: bool,
+    bundle: Option<std::path::PathBuf>,
+    diagnostics_error: Option<String>,
     add_dialog: bool,
     app_dialog: Option<String>,
     app_dialog_menu: Option<&'static str>,
@@ -194,6 +197,9 @@ impl Panel {
             auto_votes: None,
             measure_failed: None,
             reset_armed: None,
+            bundling: false,
+            bundle: crate::recording::newest_bundle(),
+            diagnostics_error: None,
         };
         panel
     }

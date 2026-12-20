@@ -2,7 +2,8 @@
 
 [FlyHigh Scaling](../README.md) / [Settings](settings.md) / **Diagnostics** / [How it works](how-it-works.md)
 
-If a game stutters or something looks wrong, these two tools show why.
+If a game or a video stutters, lags or something looks wrong, these tools show why. They live in
+**Settings → Diagnostics** (the debug overlay stays in **Settings → Output**).
 
 ## Debug overlay
 
@@ -26,8 +27,9 @@ Under the rows are the last ~100 frame times: grey for normal frames, red for hi
 
 ## Record a session
 
-**Record diagnostics** (**Settings → Output**, off by default) records how a game session went. Turn it on, play, then
-stop the session. **Last recording → Show in folder** opens the zip (up to 10 MB), ready to attach to a bug report.
+**Record diagnostics** (**Settings → Diagnostics**, off by default) records how a session went, in a game or a
+video. Turn it on, play, then stop the session. **Last recording → Show in folder** opens the zip (up to 10 MB),
+ready to attach to a bug report.
 
 | File | Contents |
 |---|---|
@@ -38,6 +40,25 @@ stop the session. **Last recording → Show in folder** opens the zip (up to 10 
 
 No picture, sound or key presses are recorded. The last 10 recordings are kept in
 `%LOCALAPPDATA%\FlyHighScaling\recordings`. If the app crashed, the recording is packed on the next start.
+
+## Diagnostic bundle
+
+**Diagnostic bundle → Create bundle** (**Settings → Diagnostics**) makes one zip ready to attach to a
+[GitHub issue](https://github.com/getflyhigh/FlyHigh-Scaling/issues/new) (**Report an issue** opens one). It holds:
+
+| File | Contents |
+|---|---|
+| `manifest.json` | App and engine versions (expected and installed), whether recording is on, the selected GPU, this computer, and an inventory of the bundle — including anything missing, and why |
+| `settings.json` | The settings, with folder paths reduced to program names and window titles removed |
+| `logs/` | The full log, current and previous |
+| `recording/` | The newest recording, nested as it is, plus its `session.json` on its own |
+| `gpu-costs.json` | This GPU's measured generation cost, when measured |
+| `README.txt` | What is inside, in short |
+
+No picture, sound or key presses are in the bundle either, and your account name is taken out of the paths.
+A recording that is still being written is not included: stop the session first, then create the bundle.
+**Logs → Open folder** opens the log folder itself. The last 5 bundles are kept in
+`%LOCALAPPDATA%\FlyHighScaling\diagnostics`.
 
 To read a recording yourself:
 
@@ -57,4 +78,5 @@ In `%LOCALAPPDATA%\FlyHighScaling`:
 | `logs\flyhighscaling.jsonl` | Log, rotated at 1 MiB to `previous.jsonl` |
 | `gpu-costs.json` | This GPU's measured generation cost |
 | `recordings` | The last 10 diagnostics recordings |
+| `diagnostics` | The last 5 diagnostic bundles |
 | `tune` | FlyHigh's auto-tuning results |

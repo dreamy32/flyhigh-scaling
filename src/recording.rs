@@ -1,7 +1,7 @@
 use std::{
     fmt::Write as _,
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -24,6 +24,7 @@ const CHUNK: Duration = Duration::from_secs(60);
 const CHUNKS: usize = 15;
 const CHUNK_BYTES: usize = 2_500_000;
 const KEEP: usize = 10;
+const BUNDLES: usize = 5;
 const SHORTEST: f64 = 10.;
 const WAITING: usize = 16_384;
 const DRAIN: Duration = Duration::from_millis(200);
@@ -230,6 +231,388 @@ pub(crate) fn reveal(path: &Path) {
     let _ = std::process::Command::new("explorer.exe")
         .raw_arg(format!("/select,\"{}\"", path.display()))
         .spawn();
+}
+
+/// Open a folder itself in Explorer (no file selected).
+pub(crate) fn reveal_folder(path: &Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+}
+
+/// Open the logs folder, creating it first so Explorer always has
+/// somewhere to land even before the first log line.
+pub(crate) fn open_logs() -> Result<()> {
+    let folder = crate::preferences::folder()?.join("logs");
+    fs::create_dir_all(&folder)
+        .with_context(|| format!("could not create {}", folder.display()))?;
+    reveal_folder(&folder);
+    Ok(())
+}
+
+pub(crate) fn newest_bundle() -> Option<PathBuf> {
+    saved(&crate::preferences::folder().ok()?.join("diagnostics")).pop()
+}
+
+/// What the UI knows and the bundle cannot read for itself. Captured
+/// before the background spawn; everything else bundle() reads from
+/// disk. Settings are the raw preferences as JSON: sanitising them
+/// is the bundle's job, not the caller's.
+pub(crate) struct BundleInputs {
+    pub(crate) settings: Value,
+    pub(crate) engine_installed: Option<String>,
+    pub(crate) engine_error: Option<String>,
+    /// The GPU setting as stored; `None` means Automatic.
+    pub(crate) gpu_setting: Option<String>,
+    /// The GPU that setting resolves to, when it resolves.
+    pub(crate) gpu_name: Option<String>,
+    pub(crate) record: bool,
+}
+
+const BUNDLE_README: &str = "\
+FlyHighScaling diagnostic bundle
+================================
+
+Attach this zip to your GitHub issue. It holds:
+
+  manifest.json   what this bundle is, this computer, and an
+                  inventory of everything inside (and what is
+                  missing, and why)
+  settings.json   FlyHighScaling's settings, with folder paths
+                  reduced to program names and window titles removed
+  logs/           FlyHighScaling's full log
+  recording/      the newest diagnostics recording, when there is
+                  one, plus its session.json on its own
+  gpu-costs.json  this GPU's measured generation cost, when measured
+
+No picture, no sound and no key presses are in here, and your
+account name is taken out of the paths. The recording holds frame
+timings and load, never what was on the screen.
+";
+
+/// Make one diagnostic bundle zip in
+/// `%LOCALAPPDATA%\FlyHighScaling\diagnostics`, keeping the newest
+/// few. Flushes the log first so its last lines are included.
+/// Missing pieces (no recording yet, no measured GPU costs) are
+/// noted in the manifest; failing to write the bundle at all is an
+/// error for the caller to show, never a silent no-op.
+pub(crate) fn bundle(inputs: BundleInputs) -> Result<PathBuf> {
+    diagnostics::flush();
+    let made = crate::preferences::folder().and_then(|base| {
+        bundle_in(
+            &base,
+            &inputs,
+            computer::facts(),
+            &computer::local_time(),
+            &std::env::var("USERPROFILE").unwrap_or_default(),
+        )
+    });
+    match &made {
+        Ok(path) => diagnostics::event(
+            "info",
+            "bundle.created",
+            None,
+            path.file_name().unwrap_or_default().to_string_lossy(),
+        ),
+        Err(error) => {
+            diagnostics::event("warn", "bundle.failed", None, format!("{error:#}"));
+        }
+    }
+    made
+}
+
+enum Entry {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+struct BundleFile {
+    name: String,
+    entry: Entry,
+    bytes: u64,
+}
+
+fn push_bytes(files: &mut Vec<BundleFile>, name: &str, bytes: Vec<u8>) {
+    let len = bytes.len() as u64;
+    files.push(BundleFile {
+        name: name.to_owned(),
+        entry: Entry::Bytes(bytes),
+        bytes: len,
+    });
+}
+
+fn bundle_in(
+    base: &Path,
+    inputs: &BundleInputs,
+    computer: Value,
+    stamp: &str,
+    home: &str,
+) -> Result<PathBuf> {
+    let folder = base.join("diagnostics");
+    fs::create_dir_all(&folder)
+        .with_context(|| format!("could not create {}", folder.display()))?;
+
+    let mut files: Vec<BundleFile> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    // A text file from disk, with the account's home folder taken
+    // out. `None` when it is not there or cannot be read.
+    let read_text = |path: &Path| {
+        fs::read(path)
+            .ok()
+            .map(|bytes| redact(&String::from_utf8_lossy(&bytes), home).into_bytes())
+    };
+
+    push_bytes(&mut files, "README.txt", BUNDLE_README.as_bytes().to_vec());
+    let mut settings = serde_json::to_vec_pretty(&sanitized_settings(&inputs.settings))?;
+    settings.push(b'\n');
+    push_bytes(&mut files, "settings.json", settings);
+
+    let mut logs = 0;
+    for name in ["previous.jsonl", "flyhighscaling.jsonl"] {
+        match read_text(&base.join("logs").join(name)) {
+            Some(bytes) => {
+                logs += 1;
+                push_bytes(&mut files, &format!("logs/{name}"), bytes);
+            }
+            None => missing.push(format!("logs/{name}")),
+        }
+    }
+    if logs == 0 {
+        notes.push("No log file was found.".into());
+    }
+
+    // A recording still being written is never snapshotted: its
+    // files are open and half-flushed. Say so instead.
+    let mut live: Vec<String> = fs::read_dir(base.join("recordings"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.path().is_dir() && entry.path().extension().is_some_and(|end| end == OPEN)
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    live.sort();
+    for name in live {
+        missing.push(format!("recording/{name}"));
+        notes.push(format!(
+            "A recording is still being written ({name}) and is not included. \
+             Stop the session, then create the bundle again."
+        ));
+    }
+
+    match saved(&base.join("recordings")).pop() {
+        Some(path) => {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            match fs::metadata(&path) {
+                Ok(info) => files.push(BundleFile {
+                    name: format!("recording/{name}"),
+                    bytes: info.len(),
+                    entry: Entry::File(path.clone()),
+                }),
+                Err(error) => {
+                    missing.push(format!("recording/{name}"));
+                    notes.push(format!("The newest recording could not be read: {error}"));
+                }
+            }
+            match recording_session(&path, home) {
+                Ok(Some(bytes)) => push_bytes(&mut files, "recording/session.json", bytes),
+                Ok(None) => {
+                    missing.push("recording/session.json".into());
+                    notes.push("The newest recording has no session.json.".into());
+                }
+                Err(error) => {
+                    missing.push("recording/session.json".into());
+                    notes.push(format!(
+                        "The recording's session.json could not be read: {error:#}"
+                    ));
+                }
+            }
+        }
+        None => {
+            missing.push("recording/".into());
+            notes.push(
+                "No diagnostics recording yet. Turn on Record diagnostics, play the game \
+                 or video that lags, stop the session, then create the bundle again."
+                    .into(),
+            );
+        }
+    }
+
+    match read_text(&base.join("gpu-costs.json")) {
+        Some(bytes) => push_bytes(&mut files, "gpu-costs.json", bytes),
+        None => {
+            missing.push("gpu-costs.json".into());
+            notes.push("No measured GPU costs yet.".into());
+        }
+    }
+
+    let mut inventory: Vec<Value> = files
+        .iter()
+        .map(|file| json!({"path": file.name, "bytes": file.bytes, "included": true}))
+        .chain(
+            missing
+                .iter()
+                .map(|name| json!({"path": name, "included": false})),
+        )
+        .collect();
+    inventory.push(json!({"path": "manifest.json", "included": true}));
+    inventory.sort_by(|one, other| one["path"].as_str().cmp(&other["path"].as_str()));
+
+    let manifest = json!({
+        "schema": 1,
+        "created_local": stamp,
+        "created_unix_ms": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        "app": {"name": "FlyHighScaling", "version": env!("CARGO_PKG_VERSION")},
+        "engine": {
+            "expected": crate::framegen::FLYHIGH_VERSION,
+            "installed": inputs.engine_installed,
+            "error": inputs.engine_error.as_deref().map(|error| redact(error, home)),
+        },
+        "record_diagnostics": inputs.record,
+        "selected_gpu": {
+            "setting": inputs.gpu_setting.as_deref().unwrap_or("automatic"),
+            "name": inputs.gpu_name,
+        },
+        "computer": computer,
+        "files": inventory,
+        "notes": notes,
+    });
+    let mut manifest = serde_json::to_vec_pretty(&manifest)?;
+    manifest.push(b'\n');
+
+    // Two bundles in the same second get distinct names rather
+    // than one replacing the other.
+    let stem = format!("FlyHighScaling_diagnostics_{stamp}");
+    let mut into = folder.join(format!("{stem}.zip"));
+    for extra in 2.. {
+        if !into.exists() {
+            break;
+        }
+        into = folder.join(format!("{stem}_{extra}.zip"));
+    }
+    let partial = into.with_extension("part");
+    let written = (|| -> Result<()> {
+        let mut archive = zip::ZipWriter::new(BufWriter::new(
+            File::create(&partial)
+                .with_context(|| format!("could not create {}", partial.display()))?,
+        ));
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("manifest.json", options)?;
+        archive.write_all(&manifest)?;
+        for file in &files {
+            archive.start_file(file.name.clone(), options)?;
+            match &file.entry {
+                Entry::Bytes(bytes) => archive.write_all(bytes)?,
+                Entry::File(path) => {
+                    std::io::copy(&mut File::open(path)?, &mut archive)?;
+                }
+            }
+        }
+        archive.finish()?.flush()?;
+        fs::rename(&partial, &into)
+            .with_context(|| format!("could not finish {}", into.display()))?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written?;
+
+    let mut old = saved(&folder);
+    let excess = old.len().saturating_sub(BUNDLES);
+    for old in old.drain(..excess) {
+        let _ = fs::remove_file(old);
+    }
+    Ok(into)
+}
+
+/// The recording's own session.json, lifted out so it can be read
+/// without unpacking the nested zip. `None` when the recording has
+/// none (or is not a readable zip at all).
+fn recording_session(path: &Path, home: &str) -> Result<Option<Vec<u8>>> {
+    let mut archive = zip::ZipArchive::new(File::open(path)?)?;
+    let Ok(mut session) = archive.by_name("session.json") else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    session.read_to_end(&mut bytes)?;
+    Ok(Some(
+        redact(&String::from_utf8_lossy(&bytes), home).into_bytes(),
+    ))
+}
+
+/// Take the account's home folder out of text, in the plain,
+/// JSON-escaped and forward-slash spellings a path can appear in.
+fn redact(text: &str, home: &str) -> String {
+    if home.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(&home.replace('\\', "\\\\"), "~")
+        .replace(home, "~")
+        .replace(&home.replace('\\', "/"), "~")
+}
+
+/// Settings fit to send: every folder path reduced to the program
+/// name at its end, and window titles (which can name a document,
+/// a chat, a video) dropped. Everything else is kept as stored.
+fn sanitized_settings(settings: &Value) -> Value {
+    let mut settings = sanitized(settings);
+    if let Some(matching) = settings.get_mut("matching").and_then(Value::as_object_mut) {
+        for rule in matching.values_mut() {
+            if let Some(rule) = rule.as_object_mut() {
+                rule.remove("title");
+            }
+        }
+    }
+    settings
+}
+
+fn sanitized(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let key = if looks_like_path(key) {
+                        basename(key).to_owned()
+                    } else {
+                        key.clone()
+                    };
+                    (key, sanitized(value))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => {
+            let mut kept: Vec<Value> = Vec::new();
+            for item in items {
+                let item = sanitized(item);
+                // Two folders can hold the same program; once paths
+                // are program names the duplicates say nothing.
+                if !item.is_string() || !kept.contains(&item) {
+                    kept.push(item);
+                }
+            }
+            Value::Array(kept)
+        }
+        Value::String(text) if looks_like_path(text) => Value::String(basename(text).to_owned()),
+        other => other.clone(),
+    }
+}
+
+fn looks_like_path(text: &str) -> bool {
+    text.contains('\\') || (text.contains('/') && (text.contains(':') || text.starts_with('/')))
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit(['\\', '/'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
 }
 
 fn folder() -> Result<PathBuf> {

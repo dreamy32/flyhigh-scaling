@@ -234,3 +234,254 @@ fn the_computer_is_described() {
     let (own, all) = cpu.load();
     assert!((0. ..=1.).contains(&own) && (0. ..=1.).contains(&all));
 }
+
+fn bundle_inputs() -> BundleInputs {
+    BundleInputs {
+        settings: json!({
+            "applications": [
+                r"C:\Users\Someone\Games\game.exe",
+                r"D:\Elsewhere\game.exe",
+                r"C:\Users\Someone\Tools\video.exe",
+            ],
+            "matching": {
+                r"C:\Users\Someone\Games\game.exe": {
+                    "by": "title",
+                    "title": "A Secret Window Title",
+                },
+            },
+            "rates": {r"C:\Users\Someone\Games\game.exe": "auto"},
+            "gpu": "10de:2684",
+            "monitors": ["monitor:DISPLAY1"],
+            "record": true,
+        }),
+        engine_installed: Some("0.24.0".into()),
+        engine_error: Some(r"missing from C:\Users\Someone\app\flyhigh".into()),
+        gpu_setting: None,
+        gpu_name: Some("Fake GPU".into()),
+        record: true,
+    }
+}
+
+fn make_bundle(base: &Path, stamp: &str) -> PathBuf {
+    bundle_in(
+        base,
+        &bundle_inputs(),
+        json!({"ram_mb": 16384, "windows": "11 26100.1"}),
+        stamp,
+        r"C:\Users\Someone",
+    )
+    .unwrap()
+}
+
+fn bundle_entries(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+    (0..archive.len())
+        .map(|index| {
+            let mut file = archive.by_index(index).unwrap();
+            let name = file.name().to_owned();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn bundle_entry<'a>(entries: &'a [(String, Vec<u8>)], name: &str) -> &'a [u8] {
+    entries
+        .iter()
+        .find(|(entry, _)| entry == name)
+        .map(|(_, bytes)| bytes.as_slice())
+        .unwrap_or_else(|| {
+            panic!(
+                "no {name} in {:?}",
+                entries.iter().map(|(n, _)| n).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn bundle_json(entries: &[(String, Vec<u8>)], name: &str) -> Value {
+    serde_json::from_slice(bundle_entry(entries, name)).unwrap()
+}
+
+#[test]
+fn a_bundle_without_a_recording_says_what_is_missing() {
+    let base = tempfile::tempdir().unwrap();
+    let made = make_bundle(base.path(), "2026-12-20_04-59-50");
+    assert_eq!(
+        made,
+        base.path()
+            .join("diagnostics")
+            .join("FlyHighScaling_diagnostics_2026-12-20_04-59-50.zip")
+    );
+    // A second bundle in the same second does not replace the first.
+    let again = make_bundle(base.path(), "2026-12-20_04-59-50");
+    assert!(again.ends_with("FlyHighScaling_diagnostics_2026-12-20_04-59-50_2.zip"));
+    assert!(made.exists() && again.exists());
+
+    let entries = bundle_entries(&made);
+    let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["manifest.json", "README.txt", "settings.json"]);
+    let readme = String::from_utf8_lossy(bundle_entry(&entries, "README.txt"));
+    assert!(
+        readme.contains("No picture, no sound and no key presses"),
+        "{readme}"
+    );
+    assert!(
+        readme.contains("Attach this zip to your GitHub issue"),
+        "{readme}"
+    );
+
+    let manifest = bundle_json(&entries, "manifest.json");
+    assert_eq!(manifest["schema"], 1);
+    assert_eq!(manifest["created_local"], "2026-12-20_04-59-50");
+    assert!(manifest["created_unix_ms"].as_u64().unwrap() > 0);
+    assert_eq!(manifest["app"]["name"], "FlyHighScaling");
+    assert_eq!(manifest["app"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        manifest["engine"]["expected"],
+        crate::framegen::FLYHIGH_VERSION
+    );
+    assert_eq!(manifest["engine"]["installed"], "0.24.0");
+    assert_eq!(manifest["engine"]["error"], r"missing from ~\app\flyhigh");
+    assert_eq!(manifest["record_diagnostics"], true);
+    assert_eq!(manifest["selected_gpu"]["setting"], "automatic");
+    assert_eq!(manifest["selected_gpu"]["name"], "Fake GPU");
+    assert_eq!(manifest["computer"]["ram_mb"], 16384);
+    let notes = manifest["notes"].to_string();
+    assert!(notes.contains("No diagnostics recording yet"), "{notes}");
+    assert!(notes.contains("No log file was found"), "{notes}");
+    assert!(notes.contains("No measured GPU costs yet"), "{notes}");
+    let files = manifest["files"].as_array().unwrap();
+    let included = |path: &str| {
+        files
+            .iter()
+            .find(|file| file["path"] == path)
+            .unwrap_or_else(|| panic!("{path} not in inventory {files:?}"))["included"]
+            .clone()
+    };
+    assert_eq!(included("manifest.json"), true);
+    assert_eq!(included("settings.json"), true);
+    assert_eq!(included("recording/"), false);
+    assert_eq!(included("logs/flyhighscaling.jsonl"), false);
+    assert_eq!(included("gpu-costs.json"), false);
+}
+
+#[test]
+fn a_bundle_carries_the_logs_and_the_newest_recording() {
+    let base = tempfile::tempdir().unwrap();
+    let logs = base.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(
+        logs.join("flyhighscaling.jsonl"),
+        "{\"event\":\"engine.loaded\",\"message\":\"C:\\\\Users\\\\Someone\\\\app\"}\n",
+    )
+    .unwrap();
+    fs::write(logs.join("previous.jsonl"), "{\"event\":\"app.started\"}\n").unwrap();
+    fs::write(base.path().join("gpu-costs.json"), "{\"10de:2684\":{}}").unwrap();
+
+    let recordings = base.path().join("recordings");
+    fs::create_dir_all(&recordings).unwrap();
+    let recording = recordings.join("FlyHighScaling_game_2026-12-20_04-00-00.zip");
+    {
+        let mut archive = zip::ZipWriter::new(BufWriter::new(File::create(&recording).unwrap()));
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("session.json", options).unwrap();
+        archive
+            .write_all(br#"{"session": 1, "where": "C:\\Users\\Someone\\game"}"#)
+            .unwrap();
+        archive.start_file("seconds.csv", options).unwrap();
+        archive.write_all(b"s,captured\n0,60\n").unwrap();
+        archive.finish().unwrap().flush().unwrap();
+    }
+    // A recording still being written rides along as a note only.
+    fs::create_dir(recordings.join("FlyHighScaling_video_now.open")).unwrap();
+
+    let made = make_bundle(base.path(), "2026-12-20_05-00-00");
+    let entries = bundle_entries(&made);
+    let log = String::from_utf8_lossy(bundle_entry(&entries, "logs/flyhighscaling.jsonl"));
+    assert!(log.contains(r"~\\app") && !log.contains("Someone"), "{log}");
+    assert!(bundle_entry(&entries, "logs/previous.jsonl").starts_with(b"{"));
+    assert_eq!(
+        bundle_entry(
+            &entries,
+            "recording/FlyHighScaling_game_2026-12-20_04-00-00.zip"
+        ),
+        fs::read(&recording).unwrap().as_slice(),
+        "the recording is nested as it was"
+    );
+    let session = String::from_utf8_lossy(bundle_entry(&entries, "recording/session.json"));
+    assert!(
+        session.contains(r"~\\game") && !session.contains("Someone"),
+        "{session}"
+    );
+    assert!(bundle_entry(&entries, "gpu-costs.json").starts_with(b"{"));
+
+    let manifest = bundle_json(&entries, "manifest.json");
+    let notes = manifest["notes"].to_string();
+    assert!(notes.contains("still being written"), "{notes}");
+    assert!(notes.contains("FlyHighScaling_video_now.open"), "{notes}");
+    assert!(!notes.contains("No diagnostics recording"), "{notes}");
+    let files = manifest["files"].as_array().unwrap();
+    assert!(
+        files.iter().any(|file| {
+            file["path"] == "recording/FlyHighScaling_game_2026-12-20_04-00-00.zip"
+                && file["included"] == true
+                && file["bytes"].as_u64().unwrap() > 0
+        }),
+        "{files:?}"
+    );
+}
+
+#[test]
+fn bundle_settings_keep_no_paths_or_window_titles() {
+    let settings = sanitized_settings(&bundle_inputs().settings);
+    let text = settings.to_string();
+    assert!(!text.contains("Someone"), "{text}");
+    assert!(!text.contains(r"C:\"), "{text}");
+    assert!(!text.contains("Secret Window Title"), "{text}");
+    assert!(settings["matching"]["game.exe"].get("title").is_none());
+    // The same program from two folders is one entry once paths go.
+    assert_eq!(settings["applications"], json!(["game.exe", "video.exe"]));
+    assert_eq!(settings["matching"]["game.exe"]["by"], "title");
+    assert_eq!(settings["rates"]["game.exe"], "auto");
+    // Things that are not paths stay exactly as stored.
+    assert_eq!(settings["gpu"], "10de:2684");
+    assert_eq!(settings["monitors"], json!(["monitor:DISPLAY1"]));
+    assert_eq!(settings["record"], true);
+}
+
+#[test]
+fn only_the_newest_bundles_are_kept() {
+    let base = tempfile::tempdir().unwrap();
+    for index in 0..BUNDLES + 2 {
+        let made = make_bundle(base.path(), &format!("2026-12-20_05-00-{index:02}"));
+        let at = UNIX_EPOCH + Duration::from_secs(1_000 + index as u64);
+        File::options()
+            .write(true)
+            .open(made)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+    let kept = saved(&base.path().join("diagnostics"));
+    assert_eq!(kept.len(), BUNDLES);
+    let names: Vec<String> = kept
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names.first().unwrap(),
+        "FlyHighScaling_diagnostics_2026-12-20_05-00-02.zip"
+    );
+    assert_eq!(
+        names.last().unwrap(),
+        "FlyHighScaling_diagnostics_2026-12-20_05-00-06.zip"
+    );
+    // No half-written bundles are left behind.
+    assert_eq!(
+        fs::read_dir(base.path().join("diagnostics"))
+            .unwrap()
+            .count(),
+        BUNDLES
+    );
+}

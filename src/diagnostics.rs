@@ -3,14 +3,23 @@ use std::{
     io::{self, Write},
     sync::{
         OnceLock,
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Sender, SyncSender, channel, sync_channel},
     },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const LIMIT: u64 = 1024 * 1024;
-static LOG: OnceLock<SyncSender<String>> = OnceLock::new();
+
+/// One message to the log writer. `Flush` is a barrier: the writer
+/// answers only after every line queued before it is on disk, so a
+/// diagnostic bundle never misses the newest log lines.
+enum Msg {
+    Line(String),
+    Flush(Sender<()>),
+}
+
+static LOG: OnceLock<SyncSender<Msg>> = OnceLock::new();
 
 pub(crate) fn init() {
     let Ok(folder) = crate::preferences::folder().map(|folder| folder.join("logs")) else {
@@ -24,20 +33,28 @@ pub(crate) fn init() {
         return;
     };
     let mut bytes = file.metadata().map_or(0, |info| info.len());
-    let (sender, receiver) = sync_channel::<String>(128);
+    let (sender, receiver) = sync_channel::<Msg>(128);
     let worker =
         thread::Builder::new()
             .name("diagnostics".into())
             .spawn(move || -> io::Result<()> {
-                while let Ok(line) = receiver.recv() {
-                    if bytes.saturating_add(line.len() as u64) > LIMIT {
-                        drop(file);
-                        fs::copy(&path, path.with_file_name("previous.jsonl"))?;
-                        file = File::create(&path)?;
-                        bytes = 0;
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        Msg::Line(line) => {
+                            if bytes.saturating_add(line.len() as u64) > LIMIT {
+                                drop(file);
+                                fs::copy(&path, path.with_file_name("previous.jsonl"))?;
+                                file = File::create(&path)?;
+                                bytes = 0;
+                            }
+                            file.write_all(line.as_bytes())?;
+                            bytes += line.len() as u64;
+                        }
+                        Msg::Flush(done) => {
+                            let _ = file.flush();
+                            let _ = done.send(());
+                        }
                     }
-                    file.write_all(line.as_bytes())?;
-                    bytes += line.len() as u64;
                 }
                 Ok(())
             });
@@ -66,5 +83,16 @@ pub(crate) fn event(level: &str, name: &str, session: Option<u64>, detail: impl 
     })
     .to_string()
         + "\n";
-    let _ = log.try_send(line);
+    let _ = log.try_send(Msg::Line(line));
+}
+
+/// Wait until every log line queued so far is written. A no-op when
+/// logging never started or the writer is gone. Blocks while the
+/// queue drains, so call it off the UI thread (bundle creation does).
+pub(crate) fn flush() {
+    let Some(log) = LOG.get() else { return };
+    let (done, flushed) = channel();
+    if log.send(Msg::Flush(done)).is_ok() {
+        let _ = flushed.recv();
+    }
 }

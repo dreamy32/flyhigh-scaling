@@ -8,6 +8,7 @@ Every option in the app has a hint behind its **?**. This page has the same in o
 - [Generation](#generation)
 - [Camera warp](#camera-warp-experimental)
 - [Output and overlay](#output-and-overlay)
+- [Diagnostics](#diagnostics)
 - [Hotkeys](#hotkeys)
 
 ## Sources
@@ -83,7 +84,7 @@ the screen in about 7 ms.
 ## Output and overlay
 
 **Settings → Output** holds the FPS counter and the debug overlay (corner, size, colour, background),
-**G-Sync / FreeSync**, **Uncapped**, **Preview window** and **Record diagnostics**.
+**G-Sync / FreeSync**, **Uncapped** and **Preview window**.
 
 **Uncapped** sends every new frame to the screen as soon as it is ready, without waiting for a refresh. It works only
 where the output skips DWM composition (a hardware plane or direct flip). The picture tears, but the delay is lower.
@@ -91,6 +92,15 @@ The counter then shows both what reaches the screen and everything made, for exa
 
 If the whole GPU stays above 95 % for two seconds, a red **GPU 99%** appears next to the counter: generation has no
 time left, so cap the game's fps.
+
+## Diagnostics
+
+**Settings → Diagnostics** is for lag or stutter in a game or a video. **Record diagnostics** writes down how a
+session went (frame timings and load, never the picture, sound or keys); when the session stops it becomes one
+zip, under **Last recording → Show in folder**. **Diagnostic bundle → Create bundle** packs the settings, the
+logs, the last recording and this computer's parts into one zip to attach to a bug report, with folder paths
+reduced to program names and your account name taken out. **Logs → Open folder** opens the log folder, and
+**Report an issue** opens a new GitHub issue. See [Diagnostics](diagnostics.md) for what is inside.
 
 ## Hotkeys
 

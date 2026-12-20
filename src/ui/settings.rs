@@ -29,23 +29,25 @@ pub(super) enum SettingsTab {
     Engine,
     Generation,
     Output,
+    Diagnostics,
     Interface,
     Shortcut,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Engine,
         Self::Generation,
         Self::Output,
+        Self::Diagnostics,
         Self::Interface,
         Self::Shortcut,
         Self::About,
     ];
 
     fn resettable(self) -> bool {
-        !matches!(self, Self::Engine | Self::About)
+        !matches!(self, Self::Engine | Self::Diagnostics | Self::About)
     }
 
     pub(super) fn name(self) -> &'static str {
@@ -53,6 +55,7 @@ impl SettingsTab {
             Self::Engine => "Engine",
             Self::Generation => "Generation",
             Self::Output => "Output",
+            Self::Diagnostics => "Diagnostics",
             Self::Interface => "Interface",
             Self::Shortcut => "Shortcut",
             Self::About => "About",
@@ -142,9 +145,6 @@ impl Panel {
                 if self.app.prefs.uncapped != defaults.uncapped {
                     self.app.set_uncapped(defaults.uncapped);
                 }
-                if self.app.prefs.record != defaults.record {
-                    self.app.set_record(defaults.record);
-                }
                 self.app.prefs.hide_fps = defaults.hide_fps;
                 self.app.prefs.debug = defaults.debug;
                 self.app.prefs.hud = defaults.hud;
@@ -159,7 +159,7 @@ impl Panel {
                 self.app.save_preferences();
                 self.app.hotkeys.apply(self.app.prefs.hotkeys);
             }
-            SettingsTab::Engine | SettingsTab::About => {}
+            SettingsTab::Engine | SettingsTab::Diagnostics | SettingsTab::About => {}
         }
         cx.notify();
     }
@@ -177,6 +177,7 @@ impl Panel {
                 SettingsTab::Engine => self.engines(cx),
                 SettingsTab::Generation => self.generation(cx),
                 SettingsTab::Output => self.output(cx),
+                SettingsTab::Diagnostics => self.diagnostics(cx),
                 SettingsTab::Interface => self.interface(cx),
                 SettingsTab::Shortcut => self.shortcut(cx),
                 SettingsTab::About => self.about(cx),
@@ -1250,18 +1251,6 @@ impl Panel {
         let size = |size| HudStyle { size, ..hud };
         let color = |color| HudStyle { color, ..hud };
         let background = |background| HudStyle { background, ..hud };
-        let record = self.app.prefs.record;
-        let recorded = crate::recording::newest().map(|path| {
-            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            Row::new("recorded", "Last recording")
-                .meta(name.trim_start_matches("FlyHighScaling_").to_owned())
-                .end(
-                    Button::new("show-recording")
-                        .inset()
-                        .label("Show in folder")
-                        .on_click(move |_, _, _| crate::recording::reveal(&path)),
-                )
-        });
         let rows = [
                 Row::new("tearing", "G-Sync / FreeSync")
                     .hint("Frames go to the screen at once instead of waiting for the next refresh. Smooth with G-Sync or FreeSync; without them the picture tears.")
@@ -1328,15 +1317,151 @@ impl Panel {
                         ),
                         ("hud-back-solid", "Solid", background(HudBackground::Solid)),
                     ])),
-                Row::new("record", "Record diagnostics")
-                    .hint("To find out why a game lags. Writes down when each frame came from the game and went to the screen, the load, this computer's parts, the settings and FlyHighScaling's log: no picture, no sound, no keys.\nWhen the session stops, or this is turned off, it becomes one file to send.")
-                    .end(Switch::new(record))
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.app.set_record(!record);
-                        cx.notify();
-                    })),
             ];
-        stack().child(group(rows.into_iter().chain(recorded), &t))
+        stack().child(group(rows, &t))
+    }
+
+    fn diagnostics(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme(cx);
+        let record = self.app.prefs.record;
+        let recorded = crate::recording::newest().map(|path| {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            Row::new("recorded", "Last recording")
+                .meta(name.trim_start_matches("FlyHighScaling_").to_owned())
+                .end(
+                    Button::new("show-recording")
+                        .inset()
+                        .label("Show in folder")
+                        .on_click(move |_, _, _| crate::recording::reveal(&path)),
+                )
+        });
+        let bundling = self.bundling;
+        let bundle = Row::new("bundle", "Diagnostic bundle")
+            .hint("One zip with the settings, the logs, the last recording and this computer's parts, ready to attach to a bug report. No picture, no sound, no keys, and your account name is taken out.\nIf a recording is still running, stop the session first so it can be included.")
+            .when_some(self.bundle.clone(), |row, path| {
+                row.meta(
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .end(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .children(self.bundle.clone().map(|path| {
+                        Button::new("show-bundle")
+                            .inset()
+                            .label("Show in folder")
+                            .on_click(move |_, _, _| crate::recording::reveal(&path))
+                    }))
+                    .child(
+                        Button::new("create-bundle")
+                            .inset()
+                            .label(if bundling {
+                                "Creating…"
+                            } else {
+                                "Create bundle"
+                            })
+                            .disabled(bundling)
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.create_bundle(cx);
+                            })),
+                    ),
+            );
+        let rows = vec![
+            Row::new("record", "Record diagnostics")
+                .hint("For lag or stutter in a game or a video. Writes down when each frame came from the game or the video and went to the screen, the load, this computer's parts, the settings and FlyHighScaling's log: no picture, no sound, no keys.\nWhen the session stops, or this is turned off, it becomes one file to send.")
+                .end(Switch::new(record))
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    panel.app.set_record(!record);
+                    cx.notify();
+                })),
+        ];
+        stack()
+            .children(
+                self.diagnostics_error
+                    .clone()
+                    .map(|error| notice(error, &t)),
+            )
+            .child(group(rows.into_iter().chain(recorded), &t))
+            .child(group(
+                [
+                    bundle,
+                    Row::new("logs", "Logs")
+                        .hint("FlyHighScaling's own log: what it did, and what went wrong.")
+                        .end(
+                            Button::new("open-logs")
+                                .inset()
+                                .label("Open folder")
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    if let Err(error) = crate::recording::open_logs() {
+                                        panel.diagnostics_error = Some(format!(
+                                            "Could not open the logs folder: {error:#}"
+                                        ));
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    Row::new("report", "Report an issue")
+                        .hint("Opens a new GitHub issue. Attach the diagnostic bundle to it.")
+                        .end(
+                            Button::new("report-issue")
+                                .inset()
+                                .icon(Glyph::GitHub)
+                                .label("Open GitHub")
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(
+                                        "https://github.com/getflyhigh/FlyHigh-Scaling/issues/new",
+                                    )
+                                }),
+                        ),
+                ],
+                &t,
+            ))
+    }
+
+    fn create_bundle(&mut self, cx: &mut Context<Self>) {
+        if self.bundling {
+            return;
+        }
+        // Everything the bundle needs from the UI is captured here;
+        // the background work only touches the disk.
+        let inputs = crate::recording::BundleInputs {
+            settings: serde_json::to_value(&self.app.prefs).unwrap_or_default(),
+            engine_installed: self
+                .app
+                .engine
+                .as_ref()
+                .map(|engine| engine.version.clone()),
+            engine_error: self.app.engine_error.clone(),
+            gpu_setting: self.app.prefs.gpu.clone(),
+            gpu_name: self.chosen_gpu().map(|gpu| gpu.name.clone()),
+            record: self.app.prefs.record,
+        };
+        self.bundling = true;
+        self.diagnostics_error = None;
+        cx.notify();
+        cx.spawn(async move |panel, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move { crate::recording::bundle(inputs) })
+                .await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.bundling = false;
+                match made {
+                    Ok(path) => panel.bundle = Some(path),
+                    Err(error) => {
+                        panel.diagnostics_error =
+                            Some(format!("Could not create the diagnostic bundle: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn interface(&self, cx: &mut Context<Self>) -> Div {
