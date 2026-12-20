@@ -36,9 +36,6 @@ impl HalfRate {
         self.held
     }
 
-    pub(crate) fn interval_ms(&self) -> Option<f64> {
-        self.interval_ms
-    }
 }
 
 #[cfg(test)]
