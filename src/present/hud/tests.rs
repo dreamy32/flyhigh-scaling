@@ -128,12 +128,12 @@ fn hud_paints_each_line_into_an_offscreen_bitmap() -> Result<()> {
             ..HudMetrics::default()
         },
         zones: Some(ZonePanel {
-            report: Some(Report {
+            report: Some(std::sync::Arc::new(Report {
                 gpu: true,
                 sampled_hz: 239.2,
                 zones: vec![first, second],
                 captured: Instant::now(),
-            }),
+            })),
             ring_drops: 0,
             worker_drops: 0,
             missing_pts: 0,

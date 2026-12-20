@@ -198,7 +198,7 @@ fn a_repeat_costs_this_much_gpu_time() {
         let input = gpu.frames.input(&context, &source, source_size).unwrap();
         let previous = gpu.frames.previous.as_ref().unwrap().view.clone();
         unsafe {
-            context.CSSetShader(&gpu.frames.checker, None);
+            context.CSSetShader(&gpu.frames.shader, None);
             context.CSSetSamplers(0, Some(&[Some(gpu.frames.sampler.clone())]));
             context.CSSetShaderResources(0, Some(&[Some(input), Some(previous)]));
             context.CSSetUnorderedAccessViews(

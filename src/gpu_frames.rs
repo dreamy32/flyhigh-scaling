@@ -246,7 +246,7 @@ pub(crate) struct Frames {
 
 impl Frames {
     pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
-        let bytecode = compare_shader(true)?;
+        let bytecode = compare_shader()?;
         unsafe {
             let _ = device
                 .GetImmediateContext()?
@@ -450,10 +450,10 @@ impl Frames {
     }
 }
 
-fn compare_shader(write: bool) -> Result<&'static [u8]> {
-    static SHADERS: [OnceLock<Result<Vec<u8>, String>>; 2] = [OnceLock::new(), OnceLock::new()];
-    let compiled = SHADERS[usize::from(write)].get_or_init(|| {
-        let source: &[u8] = if write {
+fn compare_shader() -> Result<&'static [u8]> {
+    static SHADER: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+    let compiled = SHADER.get_or_init(|| {
+        let source: &[u8] =
             b"
             Texture2D<float4> source : register(t0);
             Texture2D<float4> previous : register(t1);
@@ -489,39 +489,7 @@ fn compare_shader(write: bool) -> Result<&'static [u8]> {
                     changed.InterlockedOr(4 * cell.y, 1u << cell.x);
                 }
             }"
-        } else {
-            b"
-            Texture2D<float4> source : register(t0);
-            Texture2D<float4> previous : register(t1);
-            SamplerState bilinear : register(s0);
-            RWByteAddressBuffer changed : register(u1);
-            groupshared uint differs;
-            [numthreads(16, 16, 1)]
-            void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex) {
-                uint width, height, source_width, source_height;
-                previous.GetDimensions(width, height);
-                source.GetDimensions(source_width, source_height);
-                if (index == 0) differs = 0;
-                GroupMemoryBarrierWithGroupSync();
-                if (id.x < width && id.y < height) {
-                float4 color;
-                if (source_width == width && source_height == height) {
-                    color = source[id.xy];
-                } else {
-                    float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
-                    color = round(source.SampleLevel(bilinear, uv, 0) * 255.0) / 255.0;
-                }
-                // In whole levels: a value rounded here and the same one read from the frame's
-                // 8 bits may differ in the float's last bit.
-                if (any(uint4(round(color * 255.0)) != uint4(round(previous[id.xy] * 255.0)))) differs = 1;
-                }
-                GroupMemoryBarrierWithGroupSync();
-                if (index == 0 && differs != 0) {
-                    uint2 cell = min((group.xy * 16 + 8) * uint2(32, 18) / uint2(width, height), uint2(31, 17));
-                    changed.InterlockedOr(4 * cell.y, 1u << cell.x);
-                }
-            }"
-        };
+        ;
         let mut blob = None;
         unsafe {
             D3DCompile(
