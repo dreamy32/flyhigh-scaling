@@ -350,7 +350,7 @@ impl Api {
     }
 
     fn json(&self, write: impl Fn(*mut c_char, usize) -> i32) -> String {
-        self.json_into(&mut Vec::new(), write)
+        Self::json_into(&mut Vec::new(), write)
     }
 
     /// Like `json`, but reuses the caller's scratch buffer: the pacer
