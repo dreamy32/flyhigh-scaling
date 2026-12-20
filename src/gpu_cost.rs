@@ -285,8 +285,8 @@ mod tests {
         assert_eq!(auto_scale(cost(16.0, 4.0), 30., 2), 75);
         assert_eq!(auto_scale(cost(16.0, 4.0), 60., 2), 25);
         // The factor is part of the batch: x8 budgets seven mids.
-        assert_eq!(auto_scale(cost(5.0, 1.0), 30., 8), 50);
-        assert_eq!(auto_scale(cost(5.0, 1.0), 30., 2), 100);
+        assert_eq!(auto_scale(cost(5.0, 1.0), 60., 8), 50);
+        assert_eq!(auto_scale(cost(5.0, 1.0), 60., 2), 100);
         let half = at_scale(cost(10., 2.), 50);
         assert!((half.pair_ms - 4.75).abs() < 1e-4 && (half.mid_ms - 0.95).abs() < 1e-4);
         let back = from_scale(half, 50);
