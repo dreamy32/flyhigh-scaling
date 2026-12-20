@@ -191,11 +191,80 @@ spellings, the account never survives.
 
 Deliberately not done: parking a session through minimize/
 occlusion instead of teardown (the right fix for alt-tab, but a
-session-state change to make with hardware to test on), a VRR
-cap at Hz-3 (needs `display_headroom` semantics from the engine),
-rational refresh rates for 59.94/119.88 tearing grids, skipping
-warp redraws of a static frame (unknown engine settle behaviour),
-slowing the 50 ms UI poll in the tray (it is the hotkey latency).
+session-state change to make with hardware to test on; plan
+below), a VRR cap at Hz-3 (needs `display_headroom` semantics
+from the engine), skipping warp redraws of a static frame
+(unknown engine settle behaviour), slowing the 50 ms UI poll in
+the tray (it is the hotkey latency).
+
+## Fifth pass (2026-12-20, final)
+
+Five lines: rational refresh, FFI error handling, handle leaks
+and toggle races, UI accessibility, fuzz of uncovered logic
+(84.2M checks: restart backoff, preset/live classification,
+mouse history — preset logic held, including warp never being
+enabled by a preset).
+
+Fixed: exact refresh period from `QueryDisplayConfig` rationals
+(59.94/119.88/239.76; the integer `dmDisplayFrequency` floors to
+59/119/239 and the tearing grid then misses a refresh every
+~1.1 s); `fh_last_error` null check (was UB on the error path);
+`fh_stream_next_input` negative codes other than -1 are errors,
+not huge slots; JSON report buffer capped at 16 MiB (was
+512 MiB of allocation on a persistent error, repeated every
+150 ms); `fh_pacer_options_init` checked like every other
+options init; DLL/symbol load errors carry the DLL and symbol
+name; pacer options are only committed locally after the engine
+accepts them; NaN pacer deadlines read as absent. Session
+teardown is now tracked: a dying session blocks a restart on
+the same target until its supervisor finishes (fast toggle used
+to overlap two captures, two overlays and two engine streams),
+and the timer-resolution guard lives in the supervisor. Manual
+actions clear the restart backoff (a hand fix no longer waits
+out 8 s), the age reset requires frames, permanent failures
+back off to a minute, outputs backoff escalates on
+preallocate/queue failures too (was pinned at 2 s forever under
+VRAM pressure), the first mouse batch after start is no longer
+dropped when the hub was empty, GPU priority applies under the
+arbitration lock and releases via a Drop guard. Keyboard
+navigation exists (Tab/Shift+Tab/Esc, visible focus ring,
+disabled controls skipped), hotkey recording cancels on window
+deactivation instead of killing global hotkeys until return,
+the `?` hint target is 25 px, the global GPU limit has a
+control in Advanced (it was JSON-only and presets stomped it),
+tray opens from the keyboard where the shell sends the
+notification.
+
+Not done, with reasons: screen-reader semantics (vendored GPUI
+has no AccessKit/UIA — a project, not a patch); localization
+(~400 strings, no target language, layout and Lexend are not
+ready — a catalogue now would rot); a dead engine Runtime is
+still cached forever, so device-lost loops restarts until the
+app restarts (invalidating it safely needs care around live
+streams — do it with hardware); cost-sample/tick FFI errors
+still kill the session instead of degrading (needs the error
+taxonomy from bug report item 5 to do honestly); warp/import
+latches have no timed retry yet.
+
+### Parking plan (minimize/occlusion)
+
+Today minimize drops the target from `wanted`
+(`application_targets` skips iconic windows, `bounds()` returns
+None), reconcile tears the session down, and restore pays a
+full rebuild plus engine warm-up. Parking instead: keep the
+session in the map with a `parked` flag when the target is
+iconic/occluded but the process lives; stop capture and hide
+the overlay, keep stream/pacer/pool; on restore, resume
+capture, drop stale `latest`/incoming, re-resolve bounds and
+refresh, recalibrate warp mouse state. Open questions only
+hardware answers: does WGC deliver frames for an iconic window
+or go silent (and does the session survive its `on_closed`),
+does the overlay need explicit hide or does bounds=None
+already park it, how stale the first frames after restore are,
+and whether exclusive-fullscreen alt-tab (device loss) takes
+the same path or the restart path. Implement behind the
+existing reconcile with the dying-session tracking above, test
+alt-tab/minimize/occlusion on a real desktop before defaulting.
 
 ## Latency budget after the fixes (code estimates, 60 fps game)
 
