@@ -672,7 +672,7 @@ impl Panel {
         rows.push(model_row);
         rows.push(
             Row::new("render-scale", "Render scale")
-                .hint("The size new frames are made at, stretched back to the screen.\nLower costs the GPU less and shortens the delay on a slow one; the picture is softer.\nAuto: what this GPU affords, measured once.")
+                .hint("The size new frames are made at, stretched back to the screen.\nLower costs the GPU less and shortens the delay on a slow one; the picture is softer.\nAuto: what this GPU affords, followed while you play.")
                 .meta(if g.render_scale == 0 {
                     format!("{}%", crate::gpu_cost::auto_scale_now())
                 } else {
@@ -742,7 +742,7 @@ impl Panel {
         if game {
             rows.push(
                 Row::new("spread", "Spread")
-                    .hint("In games, how much of a frame's time its in-betweens take. Lower shows the game's frame sooner.\nAuto: 50% for games.\nA game under about 50 fps takes at least 50%: lower bunches them up.")
+                    .hint("In games, how much of a frame's time its in-betweens take. Lower shows the game's frame sooner.\nAuto: 50% for games.")
                     .end(pills(&spread)),
             );
         }

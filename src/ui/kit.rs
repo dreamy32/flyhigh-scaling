@@ -497,6 +497,9 @@ impl RenderOnce for Row {
                                 title.child(
                                     div()
                                         .id("hint")
+                                        // Reading the hint must not toggle
+                                        // the row's setting.
+                                        .on_click(|_, _, cx| cx.stop_propagation())
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()

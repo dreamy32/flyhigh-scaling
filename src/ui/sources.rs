@@ -423,6 +423,9 @@ impl Panel {
                                 .child(Icon::new(Glyph::Check).color(t.accent).size(14.))
                         })
                         .on_click(cx.listener(move |panel, _, _, cx| {
+                            // The monitor row under the menu toggles
+                            // the monitor itself on click.
+                            cx.stop_propagation();
                             panel.app_menu = None;
                             panel.app_dialog_menu = None;
                             if !same {
@@ -832,7 +835,7 @@ impl Panel {
             limit => format!("{limit}%"),
         };
         Row::new("app-gpu-limit", "GPU limit")
-            .hint("The most of the GPU's time frame generation takes, 10 to 90%; the game and the rest of the computer keep the remainder. Fewer frames are generated, and below 36% each takes less work, rather than more time taken.\nAuto: FlyHigh's own, 90%.")
+            .hint("The most of the GPU's time frame generation takes, 10 to 90%; the game and the rest of the computer keep the remainder. Fewer frames are generated, and below 36% each takes less work, rather than more time taken.\nAuto: 60% in games, 75% in video, so the game keeps its GPU time.")
             .end(
                 Stepper::new("app-gpu-limit-step", label)
                     .down(step(down))
