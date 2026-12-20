@@ -703,6 +703,40 @@ pub(crate) enum Held {
     Output { slot: u32, write: u64 },
 }
 
+/// Per-slot bookkeeping on the push/generate/warp path. Engine slot
+/// ids are small dense indices in practice, so the common case is a
+/// Vec indexed by slot instead of a hash lookup per frame; a slot
+/// beyond the dense range still works through the sparse fallback,
+/// so nothing here assumes the engine's numbering.
+#[derive(Default)]
+struct SlotMap<T> {
+    dense: Vec<Option<T>>,
+    sparse: std::collections::HashMap<u32, T>,
+}
+
+const DENSE_SLOTS: u32 = 256;
+
+impl<T: Copy> SlotMap<T> {
+    fn get(&self, slot: u32) -> Option<T> {
+        if slot < DENSE_SLOTS {
+            self.dense.get(slot as usize).copied().flatten()
+        } else {
+            self.sparse.get(&slot).copied()
+        }
+    }
+
+    fn insert(&mut self, slot: u32, value: T) {
+        if slot < DENSE_SLOTS {
+            if self.dense.len() <= slot as usize {
+                self.dense.resize(slot as usize + 1, None);
+            }
+            self.dense[slot as usize] = Some(value);
+        } else {
+            self.sparse.insert(slot, value);
+        }
+    }
+}
+
 pub(crate) struct Stream {
     handle: Resource,
     runtime: Arc<Runtime>,
@@ -710,9 +744,9 @@ pub(crate) struct Stream {
     outputs: Vec<u32>,
     own_outputs: usize,
     next_output: usize,
-    writes: std::collections::HashMap<u32, u64>,
+    writes: SlotMap<u64>,
     written: u64,
-    pushed: std::collections::HashMap<u32, f64>,
+    pushed: SlotMap<f64>,
     warping: bool,
     model: Network,
     outgrows: Option<String>,
@@ -865,9 +899,9 @@ impl Stream {
                     1
                 },
                 next_output: 0,
-                writes: std::collections::HashMap::new(),
+                writes: SlotMap::default(),
                 written: 0,
-                pushed: std::collections::HashMap::new(),
+                pushed: SlotMap::default(),
                 warping: false,
                 model,
                 outgrows,
@@ -1051,8 +1085,8 @@ impl Stream {
 
     pub(crate) fn held_output(&self, out: u32) -> Option<Held> {
         self.writes
-            .get(&out)
-            .map(|&write| Held::Output { slot: out, write })
+            .get(out)
+            .map(|write| Held::Output { slot: out, write })
     }
 
     pub(crate) fn mouse(&mut self, t_ms: f64, dx: f64, dy: f64) -> Result<()> {
@@ -1080,13 +1114,13 @@ impl Stream {
         }
         let (output, slot) = match frame {
             Held::Input { slot, pts_ms } => {
-                if self.pushed.get(&slot) != Some(&pts_ms) {
+                if self.pushed.get(slot) != Some(pts_ms) {
                     return Ok(false);
                 }
                 (0, slot)
             }
             Held::Output { slot, write } => {
-                if self.writes.get(&slot) != Some(&write) {
+                if self.writes.get(slot) != Some(write) {
                     return Ok(false);
                 }
                 (1, slot)

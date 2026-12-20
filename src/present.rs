@@ -312,6 +312,10 @@ pub(crate) fn run(
     debug: &AtomicBool,
     capture_finished: impl Fn() -> bool,
 ) -> Result<()> {
+    // MMCSS first, then the priority this thread always had: the
+    // registration reserves CPU share, the explicit priority keeps
+    // the present wake-up ahead of ordinary work.
+    let _mmcss = crate::mmcss::games();
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
@@ -338,6 +342,7 @@ pub(crate) fn run(
     let mut visible = preview;
     let mut message = MSG::default();
     let mut check_layout = Instant::now();
+    let mut check_bounds = Instant::now();
     let mut next_priority = Instant::now();
     let mut next_hud = Instant::now();
     let mut hud: Option<OutputWindow> = None;
@@ -394,23 +399,37 @@ pub(crate) fn run(
             if capture_finished() {
                 break;
             }
-            let Some(new_bounds) = target.bounds() else {
-                break;
-            };
-            if !preview {
-                position_overlay(handle, target, new_bounds, bounds != new_bounds)?;
-                if bounds != new_bounds {
-                    hz = target.refresh_hz();
-                    shared.refresh_hz.store(hz, Ordering::Relaxed);
-                    let monitor = target.monitor();
-                    if monitor != vblank.monitor {
-                        vblank = VBlank::new(monitor);
-                    }
-                    shown = None;
-                }
-                bounds = new_bounds;
-            }
             check_layout = Instant::now() + Duration::from_millis(16);
+            if Instant::now() >= check_bounds {
+                let Some(new_bounds) = target.bounds() else {
+                    break;
+                };
+                if !preview {
+                    position_overlay(handle, target, new_bounds, bounds != new_bounds)?;
+                    if bounds != new_bounds {
+                        hz = target.refresh_hz();
+                        shared.refresh_hz.store(hz, Ordering::Relaxed);
+                        let monitor = target.monitor();
+                        if monitor != vblank.monitor {
+                            vblank = VBlank::new(monitor);
+                        }
+                        shown = None;
+                    }
+                    bounds = new_bounds;
+                }
+                // A window overlay must follow its window and hold
+                // its place in the z-order, so it is checked every
+                // 16 ms. A monitor's bounds only move on a display
+                // change, and a preview follows nothing: both are
+                // checked a few times a second instead. Capture
+                // ending is still noticed on the 16 ms tick above.
+                let every = if preview || matches!(target, Target::Monitor(_)) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(16)
+                };
+                check_bounds = Instant::now() + every;
+            }
         }
 
         let period = Duration::from_secs_f64(1.0 / f64::from(hz.max(30)));

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::Result;
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{FILETIME, HANDLE, HWND, RECT},
     Graphics::{
         Direct3D11::{
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
@@ -16,8 +16,9 @@ use windows::Win32::{
         Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
     },
     System::Threading::{
-        GetCurrentThread, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetThreadPriority,
+        THREAD_PRIORITY_HIGHEST,
     },
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic, IsWindow},
 };
@@ -228,11 +229,19 @@ impl AppRule {
     }
 
     pub(crate) fn matches(&self, process_path: &str, title: &str) -> bool {
-        exe_name(process_path) == self.exe
+        self.matches_parts(&exe_name(process_path), &title.trim().to_lowercase())
+    }
+
+    /// `matches` with the per-window parts already computed, so
+    /// checking every rule against a window allocates neither the
+    /// exe name nor the lowered title per rule. `title` is the
+    /// trimmed, lowered window title.
+    fn matches_parts(&self, exe: &str, title: &str) -> bool {
+        exe == self.exe
             && self
                 .title
                 .as_ref()
-                .is_none_or(|wanted| title.trim().to_lowercase() == *wanted)
+                .is_none_or(|wanted| title == wanted.as_str())
     }
 }
 
@@ -253,6 +262,9 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
     let mut screens = HashSet::new();
     let mut applications = HashMap::new();
     let mut paths = HashMap::new();
+    // Titles are only fetched when a rule actually matches on one;
+    // the common exe-only rules never pay for the string.
+    let titled = rules.iter().any(|rule| rule.title.is_some());
     for window in windows {
         let Some(monitor) = window.monitor() else {
             continue;
@@ -269,14 +281,20 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
         }
         let Some(path) = paths
             .entry(process_id)
-            .or_insert_with(|| application_path(process_id))
+            .or_insert_with(|| application_path_cached(process_id))
+            .clone()
         else {
             continue;
         };
-        let title = window.title().unwrap_or_default();
+        let exe = exe_name(&path);
+        let title = if titled {
+            window.title().unwrap_or_default().trim().to_lowercase()
+        } else {
+            String::new()
+        };
         let Some(rule) = rules
             .iter()
-            .filter(|rule| rule.matches(path, &title))
+            .filter(|rule| rule.matches_parts(&exe, &title))
             .max_by_key(|rule| rule.title.is_some())
         else {
             continue;
@@ -287,6 +305,12 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
             applications.insert(target, rule.key.clone());
         }
     }
+    // Keep the path cache to processes that still have a window on
+    // an unclaimed screen; anything else is re-queried if it returns.
+    PATH_CACHE
+        .lock()
+        .unwrap()
+        .retain(|process_id, _| paths.contains_key(process_id));
     applications
 }
 const PLAYERS: &[&str] = &[
@@ -345,20 +369,115 @@ fn is_player(path: &str) -> bool {
 }
 
 pub(crate) fn application_path(process_id: u32) -> Option<String> {
-    let mut path = vec![0_u16; 32_768];
-    let mut length = path.len() as u32;
-    unsafe {
-        let handle =
-            Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?);
+    let handle = unsafe {
+        Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?)
+    };
+    query_path(*handle)
+}
+
+fn query_path(handle: HANDLE) -> Option<String> {
+    // Paths are almost always far shorter than this; the old code
+    // zeroed a 64 KiB heap buffer for every window on every
+    // reconcile. Only a genuinely long path pays for the heap retry,
+    // sized by what the first call says it needs.
+    let mut stack = [0_u16; 1024];
+    let mut length = stack.len() as u32;
+    let queried = unsafe {
         QueryFullProcessImageNameW(
-            *handle,
+            handle,
             PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
+            PWSTR(stack.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    if queried.is_ok() {
+        return Some(String::from_utf16_lossy(&stack[..length as usize]).to_lowercase());
+    }
+    if length as usize <= stack.len() {
+        return None;
+    }
+    let mut heap = vec![0_u16; length as usize];
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(heap.as_mut_ptr()),
             &mut length,
         )
         .ok()?;
     }
-    Some(String::from_utf16_lossy(&path[..length as usize]).to_lowercase())
+    Some(String::from_utf16_lossy(&heap[..length as usize]).to_lowercase())
+}
+
+struct CachedPath {
+    /// Process creation time when the path was queried, so a reused
+    /// pid is recognised as a different process at revalidation.
+    created: u64,
+    path: Option<Arc<str>>,
+    checked: Instant,
+}
+
+/// Paths by pid for `application_targets`, which reconcile runs on
+/// every UI tick while playback is on. Without this, each tick paid
+/// an OpenProcess and a path query for every window. An entry is
+/// trusted for a few seconds, then revalidated against the
+/// process's creation time: a pid reused in the meantime is caught
+/// there, and the worst case is matching the old program for the
+/// rest of that window. A failed query is retried sooner, so a
+/// program that becomes readable is picked up quickly.
+static PATH_CACHE: std::sync::LazyLock<Mutex<HashMap<u32, CachedPath>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn application_path_cached(process_id: u32) -> Option<Arc<str>> {
+    {
+        let cache = PATH_CACHE.lock().unwrap();
+        if let Some(entry) = cache.get(&process_id) {
+            let trust = if entry.path.is_some() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(500)
+            };
+            if entry.checked.elapsed() < trust {
+                return entry.path.clone();
+            }
+        }
+    }
+    let handle = unsafe {
+        Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?)
+    };
+    let mut created = FILETIME::default();
+    let mut rest = [FILETIME::default(); 3];
+    let created = unsafe {
+        GetProcessTimes(
+            *handle,
+            &mut created,
+            &mut rest[0],
+            &mut rest[1],
+            &mut rest[2],
+        )
+    }
+    .map(|()| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    .unwrap_or(0);
+    let mut cache = PATH_CACHE.lock().unwrap();
+    if created != 0
+        && let Some(entry) = cache.get_mut(&process_id)
+        && entry.created == created
+    {
+        entry.checked = Instant::now();
+        return entry.path.clone();
+    }
+    let path: Option<Arc<str>> = query_path(*handle).map(Arc::from);
+    if created != 0 {
+        cache.insert(
+            process_id,
+            CachedPath {
+                created,
+                path: path.clone(),
+                checked: Instant::now(),
+            },
+        );
+    }
+    path
 }
 
 fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(

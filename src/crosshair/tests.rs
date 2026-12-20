@@ -144,7 +144,7 @@ fn the_crosshair_is_found_in_textures() {
     let frame = (1280_usize, 720_usize);
     let picture = GpuFrame::new(&device, (frame.0 as u32, frame.1 as u32)).unwrap();
     let mut watch = Watch::new(&picture).unwrap();
-    let side = watch.finder.side;
+    let side = watch.side;
     let (left, top) = corner(picture.size, side);
     let mut found = Vec::new();
     let start = Instant::now();

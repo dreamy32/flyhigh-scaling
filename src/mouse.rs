@@ -111,6 +111,7 @@ pub(crate) fn record(motion: Motion) {
 }
 
 fn receive(ready: &std::sync::mpsc::Sender<Result<(), String>>) -> Result<()> {
+    let _mmcss = crate::mmcss::games();
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let instance = GetModuleHandleW(None)?;

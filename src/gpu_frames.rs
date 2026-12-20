@@ -903,6 +903,9 @@ impl Drop for Frames {
 /// which live on the capture side; moving those into the worker
 /// would touch far more of the pipeline than this flag warrants.
 fn resolver(state: &AsyncState) {
+    // Delivery latency here is frame latency: a verdict resolved
+    // late is a frame shown late.
+    let _mmcss = crate::mmcss::games();
     loop {
         let mut inner = state.inner.lock().unwrap();
         if state.stopped.load(Ordering::Acquire) {

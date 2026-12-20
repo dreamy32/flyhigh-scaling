@@ -28,6 +28,8 @@ mod hotkeys;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
+mod mmcss;
+#[cfg(windows)]
 mod mouse;
 #[cfg(windows)]
 mod pacing;

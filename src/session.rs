@@ -1430,6 +1430,9 @@ impl Shared {
         let (pair_tx, pair_jobs) = mpsc::channel::<(Arc<Waiter>, u64, Instant, u64)>();
         let (pair_done, pair_rx) = mpsc::channel::<(u64, Duration)>();
         thread::spawn(move || {
+            // The cost it stamps feeds pacing; waking late after the
+            // fence lands would inflate every pair sample.
+            let _mmcss = crate::mmcss::games();
             while let Ok((waiter, mark, started, generation)) = pair_jobs.recv() {
                 match waiter.wait(mark) {
                     Ok(()) => {
@@ -2485,6 +2488,7 @@ impl Session {
             };
             let worker = supervisor.clone();
             let generator = thread::spawn(move || {
+                let _mmcss = crate::mmcss::games();
                 unsafe {
                     use windows::Win32::System::Threading::{
                         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,

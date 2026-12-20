@@ -1,6 +1,9 @@
 use crate::gpu_frames::GpuFrame;
 use anyhow::{Context, Result, ensure};
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    time::{Duration, Instant},
+};
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::DXGI_ERROR_WAS_STILL_DRAWING};
 
 const SIDE: f32 = 128.;
@@ -258,8 +261,27 @@ fn keep_near_the_middle(covers: &mut [bool], side: usize, reach: f32) {
     }
 }
 
+/// Where the sampled squares are searched. The search itself —
+/// edge accumulation over the whole square on every sample, and the
+/// flood fill in `look` every eighth — used to run on the capture
+/// callback after the frame entered the pipeline, delaying the
+/// next frame's delivery for work whose answer is only needed
+/// within a few frames. It now runs on its own thread, fed squares
+/// in order; a shape comes back through the channel and is picked
+/// up on a later frame. If the thread cannot be spawned the search
+/// stays inline, exactly as before.
+enum Search {
+    Side {
+        squares: SyncSender<Vec<[u8; 4]>>,
+        shapes: Receiver<Shape>,
+    },
+    Here(Finder),
+}
+
 pub(crate) struct Watch {
-    finder: Finder,
+    frame: (u32, u32),
+    side: usize,
+    search: Search,
     staging: ID3D11Texture2D,
     copying: bool,
     copied: Option<Instant>,
@@ -288,8 +310,36 @@ impl Watch {
                 .device()
                 .CreateTexture2D(&desc, None, Some(&mut texture))?;
         }
+        let search = {
+            // A few squares of slack: the search normally finishes
+            // long before the next copy lands, and a full queue
+            // drops a sample instead of stalling the capture.
+            let (squares, incoming) = sync_channel::<Vec<[u8; 4]>>(4);
+            let (found, shapes) = sync_channel::<Shape>(4);
+            let size = frame.size;
+            let spawned = std::thread::Builder::new()
+                .name("crosshair".into())
+                .spawn(move || {
+                    let mut finder = Finder::new(size);
+                    while let Ok(square) = incoming.recv() {
+                        if let Some(shape) = finder.sample(&square)
+                            && found.send(shape).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            match spawned {
+                // Detached on purpose: the thread ends when this
+                // watch is dropped and the square channel closes.
+                Ok(_thread) => Search::Side { squares, shapes },
+                Err(_) => Search::Here(Finder::new(frame.size)),
+            }
+        };
         Ok(Self {
-            finder: Finder::new(frame.size),
+            frame: frame.size,
+            side: side as usize,
+            search,
             staging: texture.context("No crosshair readback")?,
             copying: false,
             copied: None,
@@ -298,7 +348,7 @@ impl Watch {
     }
 
     pub(crate) fn fits(&self, frame: &GpuFrame) -> bool {
-        self.finder.frame == frame.size
+        self.frame == frame.size
     }
 
     pub(crate) fn frame(
@@ -307,19 +357,39 @@ impl Watch {
         frame: &GpuFrame,
         now: Instant,
     ) -> Result<Option<Shape>> {
-        let mut shape = None;
+        // A shape found from an earlier square; if several are
+        // waiting only the newest matters, the rest are superseded.
+        let mut shape = match &self.search {
+            Search::Side { shapes, .. } => shapes.try_iter().last(),
+            Search::Here(_) => None,
+        };
         if self.copying {
             if !self.read(context)? {
-                return Ok(None);
+                return Ok(shape);
             }
             self.copying = false;
-            shape = self.finder.sample(&self.square);
+            match &mut self.search {
+                Search::Here(finder) => shape = finder.sample(&self.square).or(shape),
+                Search::Side { squares, .. } => {
+                    match squares.try_send(std::mem::take(&mut self.square)) {
+                        Ok(()) => {}
+                        // The search is behind: drop this sample
+                        // rather than stall the capture callback.
+                        // The finder simply sees one square fewer,
+                        // and the buffer comes back for reuse.
+                        Err(TrySendError::Full(square)) => self.square = square,
+                        Err(TrySendError::Disconnected(_)) => {
+                            anyhow::bail!("The crosshair search thread is gone")
+                        }
+                    }
+                }
+            }
         }
         if self
             .copied
             .is_none_or(|copied| now.saturating_duration_since(copied) >= COPY_EVERY)
         {
-            let side = self.finder.side as u32;
+            let side = self.side as u32;
             let (left, top) = corner(frame.size, side as usize);
             let region = D3D11_BOX {
                 left: left as u32,
@@ -348,7 +418,7 @@ impl Watch {
     }
 
     fn read(&mut self, context: &ID3D11DeviceContext) -> Result<bool> {
-        let side = self.finder.side;
+        let side = self.side;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             match context.Map(
@@ -364,6 +434,9 @@ impl Watch {
             let valid = !mapped.pData.is_null() && mapped.RowPitch as usize >= side * 4;
             if valid {
                 self.square.clear();
+                if self.square.capacity() < side * side {
+                    self.square.reserve(side * side);
+                }
                 for row in 0..side {
                     let row = mapped
                         .pData
