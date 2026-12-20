@@ -406,8 +406,13 @@ pub(crate) fn run(
                 };
                 if !preview {
                     position_overlay(handle, target, new_bounds, bounds != new_bounds)?;
-                    if bounds != new_bounds {
-                        hz = target.refresh_hz();
+                    // Refresh rate changes without a bounds change
+                    // (60 -> 360 Hz on the same monitor): re-read it
+                    // on every bounds check, or polling ticks and the
+                    // pacer keep the old period for the whole session.
+                    let new_hz = target.refresh_hz();
+                    if bounds != new_bounds || new_hz != hz {
+                        hz = new_hz;
                         shared.refresh_hz.store(hz, Ordering::Relaxed);
                         let monitor = target.monitor();
                         if monitor != vblank.monitor {
