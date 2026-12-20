@@ -454,6 +454,9 @@ pub(crate) struct Receiver {
     last_zones: Option<Instant>,
     last_frame: Option<Instant>,
     previous: Arc<[u8]>,
+    /// Sequence of the last frame handed to the session, for the
+    /// recording's c lines that are not themselves new frames.
+    last_sequence: u64,
 }
 
 impl GraphicsCaptureApiHandler for Receiver {
@@ -482,6 +485,7 @@ impl GraphicsCaptureApiHandler for Receiver {
             last_zones: None,
             last_frame: None,
             previous: Arc::from([]),
+            last_sequence: 0,
         })
     }
 
@@ -527,8 +531,9 @@ impl GraphicsCaptureApiHandler for Receiver {
                     match accepted {
                         Accepted::New(gpu) => {
                             new_frame = Some(gpu.clone());
-                            self.shared
-                                .capture(size.0, size.1, composed, Pixels::Gpu(gpu));
+                            self.last_sequence =
+                                self.shared
+                                    .capture(size.0, size.1, composed, Pixels::Gpu(gpu));
                         }
                         Accepted::Repeat | Accepted::Aside => {}
                         Accepted::Busy => self.shared.capture_busy(),
@@ -630,6 +635,7 @@ impl Receiver {
                 what,
                 behind_ms: ms(now.saturating_duration_since(composed)),
                 copy_ms: ms(now.elapsed()),
+                sequence: self.last_sequence,
             });
         }
     }

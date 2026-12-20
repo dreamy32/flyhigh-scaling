@@ -533,9 +533,15 @@ pub(crate) fn run(
                     visible = true;
                 }
                 if !for_overlay {
-                    shared.presented(generated, fresh, frame.arrived, draw_started);
+                    shared.presented(
+                        generated,
+                        fresh,
+                        frame.arrived,
+                        draw_started,
+                        frame.sequence,
+                    );
                 }
-                if let Presenter::Flip(flip) = &presenter {
+                if let Presenter::Flip(flip) = &mut presenter {
                     // Frame statistics are DXGI calls plus locks on the
                     // present thread; sample display lag when something
                     // reads the numbers, and periodically otherwise.
@@ -622,15 +628,17 @@ pub(crate) fn run(
                             let above = windows_above(HWND(window as _), bounds).join(", ");
                             shared.log("info", "present.composed", above);
                         }
-                        if let Some(line) =
-                            shared.pacer_report().as_deref().and_then(pacer_summary)
-                        {
+                        // One report string for both log lines; the
+                        // cache makes the second ask free, but there
+                        // is no reason to ask twice.
+                        let report = shared.pacer_report();
+                        if let Some(line) = report.as_deref().and_then(pacer_summary) {
                             shared.log("info", "pacer.sample", line);
                             shared.log("info", "latency.sample", shared.latency());
                         }
                         if debug || shared.recorder().is_some() {
-                            if let Some(report) = shared.pacer_report() {
-                                shared.log("info", "pacer.report", report);
+                            if let Some(report) = &report {
+                                shared.log("info", "pacer.report", &**report);
                             }
                             if let Some(observer) = &shared.zones
                                 && let Some(report) = observer.report()

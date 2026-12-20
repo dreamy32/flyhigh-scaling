@@ -1672,3 +1672,15 @@ fn a_session_is_recorded() {
     std::fs::remove_file(&saved).unwrap();
     println!("{}", kept.display());
 }
+
+#[test]
+fn the_latency_ring_keeps_the_last_samples_and_reads_its_tail() {
+    let mut ring = Ring::default();
+    assert_eq!(ring.clone().tail(), None);
+    for value in 0..(RING + 100) {
+        ring.push(value as f32);
+    }
+    // Only the last RING values (100..=1123) survive the wrap.
+    let (p95, p99) = ring.tail().unwrap();
+    assert_eq!((p95, p99), (1072.0, 1113.0));
+}

@@ -145,7 +145,7 @@ impl Readout {
 const WIDTH: i32 = 264;
 const FULL_WIDTH: i32 = 300;
 const LABEL: i32 = 42;
-const ROWS: i32 = 11;
+const ROWS: i32 = 12;
 const GRAPH: i32 = 30;
 const BAR: i32 = 2;
 const BAR_STEP: i32 = 3;
@@ -355,7 +355,11 @@ fn compose(
         worker_drops: o.missed.load(Ordering::Relaxed),
         missing_pts: o.missing_pts.load(Ordering::Relaxed),
     });
-    let stats = shared.hud_metrics();
+    let stats = if full {
+        shared.hud_metrics()
+    } else {
+        shared.hud_metrics_light()
+    };
     let layout = layout(
         output,
         bounds,
@@ -472,7 +476,7 @@ pub(super) fn sample_backdrop(
     shown: Option<&Picture>,
     full: bool,
 ) {
-    let height = height(&shared.hud_metrics(), None, full);
+    let height = height(&shared.hud_metrics_light(), None, full);
     let area = layout(output, bounds, width(full), height).area;
     sample_under(shared, backdrop, shown, area, bounds);
 }
@@ -1009,6 +1013,15 @@ impl Canvas {
         ));
         spans.push(muted(" ms"));
         row("delay", spans);
+
+        let tail = |tail: Option<(f64, f64)>| {
+            tail.map_or_else(|| "—".into(), |(p95, p99)| format!("{p95:.0}/{p99:.0}"))
+        };
+        let mut spans = pair("age", tail(m.age_tail_ms)).to_vec();
+        spans.push(muted(SPACE));
+        spans.extend(pair("screen", tail(m.display_tail_ms)));
+        spans.push(muted(" p95/p99 ms"));
+        row("tail", spans);
 
         let mut spans = pair("avg", tenths(report("late_avg_ms"))).to_vec();
         spans.push(muted(SPACE));

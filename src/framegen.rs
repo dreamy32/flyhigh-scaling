@@ -7,7 +7,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 
 type Handle = *mut c_void;
@@ -346,20 +350,34 @@ impl Api {
     }
 
     fn json(&self, write: impl Fn(*mut c_char, usize) -> i32) -> String {
-        let mut size = 64 * 1024;
-        let (mut buffer, written) = loop {
-            let mut buffer = vec![0_u8; size];
-            let written = write(buffer.as_mut_ptr().cast(), buffer.len());
+        self.json_into(&mut Vec::new(), write)
+    }
+
+    /// Like `json`, but reuses the caller's scratch buffer: the pacer
+    /// report is read several times a second and a fresh zeroed 64 KiB
+    /// allocation each time is pure overhead. The buffer only ever
+    /// grows, and only when the engine asks for more room.
+    fn json_into(
+        &self,
+        scratch: &mut Vec<u8>,
+        write: impl Fn(*mut c_char, usize) -> i32,
+    ) -> String {
+        let mut size = scratch.len().max(64 * 1024);
+        let written = loop {
+            if scratch.len() < size {
+                scratch.resize(size, 0);
+            }
+            let written = write(scratch.as_mut_ptr().cast(), size);
             if written > 0 || size >= 512 * 1024 * 1024 {
-                break (buffer, written);
+                break written;
             }
             size *= 4;
         };
         if written <= 0 {
             return String::new();
         }
-        buffer.truncate((written as usize).min(buffer.len()));
-        String::from_utf8_lossy(&buffer)
+        let length = (written as usize).min(size);
+        String::from_utf8_lossy(&scratch[..length])
             .trim_end_matches('\0')
             .to_string()
     }
@@ -1128,6 +1146,13 @@ pub(crate) struct Pacer {
     runtime: Arc<Runtime>,
     requests: Vec<Request>,
     options: PacerOptions,
+    report_scratch: Vec<u8>,
+    /// How long the real `fh_pacer_report_json` call takes, so the
+    /// cost of reading the report is measured, not guessed. Atomics
+    /// because diagnostics reads them while the report path writes.
+    report_calls: AtomicU64,
+    report_sum_us: AtomicU64,
+    report_max_us: AtomicU64,
 }
 
 unsafe impl Send for Pacer {}
@@ -1146,6 +1171,10 @@ impl Pacer {
             runtime,
             requests: vec![Request::default(); 64],
             options: *options,
+            report_scratch: Vec::new(),
+            report_calls: AtomicU64::new(0),
+            report_sum_us: AtomicU64::new(0),
+            report_max_us: AtomicU64::new(0),
         })
     }
 
@@ -1282,9 +1311,32 @@ impl Pacer {
         .map(drop)
     }
 
-    pub(crate) fn report(&self) -> String {
+    pub(crate) fn report(&mut self) -> String {
+        let started = Instant::now();
         let api = self.api();
-        api.json(|buffer, cap| unsafe { (api.pacer_report)(self.handle.as_ptr(), buffer, cap) })
+        let report = api.json_into(&mut self.report_scratch, |buffer, cap| unsafe {
+            (api.pacer_report)(self.handle.as_ptr(), buffer, cap)
+        });
+        let us = started.elapsed().as_micros() as u64;
+        self.report_calls.fetch_add(1, Ordering::Relaxed);
+        self.report_sum_us.fetch_add(us, Ordering::Relaxed);
+        self.report_max_us.fetch_max(us, Ordering::Relaxed);
+        report
+    }
+
+    /// (calls, mean ms, max ms) of the report FFI call above.
+    pub(crate) fn report_timing(&self) -> (u64, f64, f64) {
+        let calls = self.report_calls.load(Ordering::Relaxed);
+        let mean = if calls > 0 {
+            self.report_sum_us.load(Ordering::Relaxed) as f64 / calls as f64 / 1000.0
+        } else {
+            0.0
+        };
+        (
+            calls,
+            mean,
+            self.report_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        )
     }
 
     pub(crate) fn record(&mut self, host: &str) -> Result<()> {

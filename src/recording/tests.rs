@@ -9,6 +9,7 @@ fn shown(generated: bool, fallback: bool) -> Moment {
         late_ms: 0.,
         age_ms: 21.4,
         draw_ms: 0.31,
+        sequence: 9,
     }
 }
 
@@ -17,6 +18,7 @@ fn new_frame() -> Moment {
         what: "new",
         behind_ms: 1.2,
         copy_ms: 0.24,
+        sequence: 9,
     }
 }
 
@@ -59,8 +61,8 @@ fn a_second_counts_its_moments_and_the_longest_waits() {
     }
     assert_eq!(
         lines,
-        "10.0,c,new,1.2,0.24\n11.0,s,7,0,3.50,1,2.25\n13.0,m,7,0.25,1.50,6.0\n14.0,x,7,0.75\n\
-         15.0,p,g,4,0.0,21.4,0.31,4.8,1\n27.0,c,new,1.2,0.24\n40.0,p,f,4,0.0,21.4,0.31,4.8,1\n"
+        "10.0,c,new,1.2,0.24,9\n11.0,s,7,0,3.50,1,2.25\n13.0,m,7,0.25,1.50,6.0\n14.0,x,7,0.75\n\
+         15.0,p,g,4,0.0,21.4,0.31,4.8,1,9\n27.0,c,new,1.2,0.24,9\n40.0,p,f,4,0.0,21.4,0.31,4.8,1,9\n"
     );
     assert_eq!((second.new, second.made, second.skipped), (2, 1, 1));
     assert_eq!(
@@ -108,12 +110,14 @@ fn record_a_game(factor: u32) {
             late_ms: noise(2.),
             age_ms: 20. + noise(6.),
             draw_ms: 0.2 + noise(0.2),
+            sequence: u64::from(tick / factor),
         }];
         if tick % factor == 0 {
             moments.push(Moment::Captured {
                 what: "new",
                 behind_ms: noise(3.),
                 copy_ms: noise(0.5),
+                sequence: u64::from(tick / factor),
             });
             moments.push(Moment::Source {
                 id: tick / factor,

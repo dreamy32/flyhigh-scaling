@@ -44,6 +44,9 @@ pub(crate) enum Moment {
         what: &'static str,
         behind_ms: f32,
         copy_ms: f32,
+        /// Picture sequence of the frame (for a repeat/busy/waiting
+        /// note, of the last accepted frame).
+        sequence: u64,
     },
     Source {
         id: u32,
@@ -70,19 +73,25 @@ pub(crate) enum Moment {
         late_ms: f32,
         age_ms: f32,
         draw_ms: f32,
+        /// Picture sequence shown. For a generated frame this is the
+        /// newest source sequence when it was made, not the pair it
+        /// interpolates; the pair is the s/m ids.
+        sequence: u64,
     },
 }
 
 const FRAMES_HEADER: &str = "\
 # ms since the start, then:
-# c,what,ms after Windows composed it,copy ms      a captured frame
+# c,what,ms after Windows composed it,copy ms,seq  a captured frame
 # s,id,kind,motion,dropped before it,pair ms       a frame given to the engine
 # m,before source id,t,ms to make,ms to spare      an in-between made
 # x,before source id,t                             an in-between asked for and not made
-# p,r|g|f|w,factor,late ms,age ms,draw ms,ms from an earlier present to the screen,way
+# p,r|g|f|w,factor,late ms,age ms,draw ms,ms from an earlier present to the screen,way,seq
 #   shown: r real, g generated, f a real one in place of a late in-between, w one shown before
 #   and turned by the camera warp;
-#   way: 0 through DWM, 1 past it on a hardware plane, 2 past it directly
+#   way: 0 through DWM, 1 past it on a hardware plane, 2 past it directly;
+#   seq: the picture sequence, matching c lines; for a generated frame, the newest
+#   source sequence when it was made
 ";
 
 const SECONDS_HEADER: &str = "s,captured,new,busy,sources,made,skipped,shown,generated,fallbacks,\
@@ -106,7 +115,14 @@ impl Recorder {
     pub(crate) fn start() -> Option<Self> {
         ON.load(Ordering::Relaxed).then(|| Self {
             started: Instant::now(),
-            waiting: Mutex::default(),
+            // Preallocated: note() runs on capture/present/worker
+            // threads and must not grow the Vec under its lock. The
+            // writer swaps in its own preallocated Vec, so neither
+            // side ever reallocates.
+            waiting: Mutex::new(Waiting {
+                moments: Vec::with_capacity(WAITING),
+                ..Waiting::default()
+            }),
         })
     }
 
@@ -115,10 +131,16 @@ impl Recorder {
     }
 
     pub(crate) fn note(&self, moment: Moment) {
-        let now = Instant::now();
+        self.note_at(moment, Instant::now());
+    }
+
+    /// Note with the moment's own timestamp, for callers that had to
+    /// drop another lock before taking the recorder's: the line
+    /// still sorts where the moment happened.
+    pub(crate) fn note_at(&self, moment: Moment, at: Instant) {
         let mut waiting = self.waiting.lock().unwrap();
         if waiting.moments.len() < WAITING {
-            waiting.moments.push((now, moment));
+            waiting.moments.push((at, moment));
         } else {
             waiting.lost += 1;
         }
@@ -313,6 +335,7 @@ impl Second {
                 what,
                 behind_ms,
                 copy_ms,
+                sequence,
             } => {
                 self.captured += 1;
                 self.busy += u32::from(what == "busy");
@@ -321,7 +344,7 @@ impl Second {
                     self.longest_new = self.longest_new.max(since(last.new, at));
                     last.new = Some(at);
                 }
-                writeln!(line, "c,{what},{behind_ms:.1},{copy_ms:.2}")
+                writeln!(line, "c,{what},{behind_ms:.1},{copy_ms:.2},{sequence}")
             }
             Moment::Source {
                 id,
@@ -358,6 +381,7 @@ impl Second {
                 late_ms,
                 age_ms,
                 draw_ms,
+                sequence,
             } => {
                 self.shown += 1;
                 self.generated += u32::from(generated);
@@ -373,7 +397,7 @@ impl Second {
                 };
                 writeln!(
                     line,
-                    "p,{kind},{factor},{late_ms:.1},{age_ms:.1},{draw_ms:.2},{:.1},{}",
+                    "p,{kind},{factor},{late_ms:.1},{age_ms:.1},{draw_ms:.2},{:.1},{},{sequence}",
                     last.lag_ms,
                     way_number(last.way)
                 )
@@ -410,7 +434,7 @@ impl Writer {
         ));
         fs::create_dir_all(&open)?;
         let facts = json!({
-            "version": 1,
+            "version": 2,
             "app": env!("CARGO_PKG_VERSION"),
             "engine": crate::framegen::FLYHIGH_VERSION,
             "session": shared.id(),
@@ -444,7 +468,7 @@ impl Writer {
         let mut last = Last::default();
         let mut second = Second::default();
         let mut next = 1.;
-        let mut moments = Vec::new();
+        let mut moments = Vec::with_capacity(WAITING);
         let mut line = String::new();
         loop {
             let ending = shared.stopped() || CLOSING.load(Ordering::Acquire);

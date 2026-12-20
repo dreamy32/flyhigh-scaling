@@ -36,12 +36,17 @@ pub(super) struct Flip {
     opened: Option<HashMap<u64, ID3D11Texture2D>>,
     recent: VecDeque<Picture>,
     presents: VecDeque<(u32, std::time::Instant)>,
+    /// The last PresentCount a display lag was emitted for: frame
+    /// statistics keep reporting the same count until the next frame
+    /// reaches the screen, and re-emitting it would weight the
+    /// smoothed lag and the ring toward whichever frame lingered.
+    last_reported: Option<u32>,
     overlay: Option<(std::sync::Arc<super::overlay::Image>, u64)>,
     painter: Option<super::overlay::Painter>,
     overlay_failed: bool,
 }
 
-const PRESENTS: usize = 16;
+const PRESENTS: usize = 64;
 
 impl Flip {
     pub(super) fn new(tearing: bool) -> Result<Self> {
@@ -58,7 +63,8 @@ impl Flip {
                 tearing,
                 opened: Some(HashMap::new()),
                 recent: VecDeque::new(),
-                presents: VecDeque::new(),
+                presents: VecDeque::with_capacity(PRESENTS),
+                last_reported: None,
                 overlay: None,
                 painter: None,
                 overlay_failed: false,
@@ -75,16 +81,23 @@ impl Flip {
         self.tearing
     }
 
-    pub(super) fn display_lag(&self) -> Option<std::time::Duration> {
+    pub(super) fn display_lag(&mut self) -> Option<std::time::Duration> {
         let (swapchain, _) = self.swapchain.as_ref()?;
         let mut stats = DXGI_FRAME_STATISTICS::default();
         unsafe { swapchain.GetFrameStatistics(&mut stats) }.ok()?;
+        // Emit once per displayed frame. `!=`, not `>`, so the u32
+        // count wrapping (or a recreated swapchain restarting it)
+        // still counts as advancing.
+        if self.last_reported == Some(stats.PresentCount) {
+            return None;
+        }
         let presented = self
             .presents
             .iter()
             .find(|(count, _)| *count == stats.PresentCount)?
             .1;
         let shown = instant_from_qpc(stats.SyncQPCTime)?;
+        self.last_reported = Some(stats.PresentCount);
         Some(shown.saturating_duration_since(presented))
     }
 
@@ -122,6 +135,8 @@ impl Flip {
         if let Some((_, context)) = self.device.take() {
             self.swapchain = None;
             self.media = None;
+            self.presents.clear();
+            self.last_reported = None;
             unsafe {
                 context.ClearState();
                 context.Flush();
@@ -192,6 +207,8 @@ impl Flip {
                         let _ = dxgi.SetMaximumFrameLatency(1);
                     }
                     self.media = swapchain.cast().ok();
+                    self.presents.clear();
+                    self.last_reported = None;
                     self.swapchain = Some((swapchain, size));
                 }
             }

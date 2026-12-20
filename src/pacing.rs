@@ -428,8 +428,12 @@ impl Playback {
         &names[(self.last.factor as usize).min(names.len() - 1)]
     }
 
-    pub(crate) fn report(&self) -> String {
+    pub(crate) fn report(&mut self) -> String {
         self.pacer.report()
+    }
+
+    pub(crate) fn report_timing(&self) -> (u64, f64, f64) {
+        self.pacer.report_timing()
     }
 
     pub(crate) fn pacer_trace(&self) -> String {

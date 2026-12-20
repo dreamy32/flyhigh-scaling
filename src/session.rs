@@ -156,6 +156,60 @@ impl Smoothed {
     }
 }
 
+const RING: usize = 1024;
+
+/// The last RING samples of one latency, for p95/p99. Push is O(1)
+/// and allocation-free, so it can run under the state lock on the
+/// present path; percentiles sort a copy after the lock is dropped.
+struct Ring {
+    samples: [f32; RING],
+    next: usize,
+    filled: usize,
+}
+
+impl Default for Ring {
+    fn default() -> Self {
+        Self {
+            samples: [0.0; RING],
+            next: 0,
+            filled: 0,
+        }
+    }
+}
+
+impl Ring {
+    fn push(&mut self, ms: f32) {
+        self.samples[self.next] = ms;
+        self.next = (self.next + 1) % RING;
+        self.filled = (self.filled + 1).min(RING);
+    }
+
+    /// (p95, p99) in ms, or None before the first sample. Takes the
+    /// ring by value (a 4 KiB copy made under the lock) so the sort
+    /// happens with no lock held.
+    fn tail(self) -> Option<(f64, f64)> {
+        let mut sorted = self.samples;
+        let filled = &mut sorted[..self.filled];
+        if filled.is_empty() {
+            return None;
+        }
+        filled.sort_by(f32::total_cmp);
+        let at =
+            |share: f32| f64::from(filled[((filled.len() - 1) as f32 * share).round() as usize]);
+        Some((at(0.95), at(0.99)))
+    }
+}
+
+impl Clone for Ring {
+    fn clone(&self) -> Self {
+        Self {
+            samples: self.samples,
+            next: self.next,
+            filled: self.filled,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Metrics {
     source: Rate,
@@ -174,6 +228,8 @@ struct Metrics {
     draw: Duration,
     age: Smoothed,
     display: Smoothed,
+    age_ring: Ring,
+    display_ring: Ring,
     latency: [VecDeque<f32>; 2],
     screen: [u64; 3],
     polled: u64,
@@ -206,6 +262,9 @@ pub(crate) struct HudMetrics {
     pub intervals: Vec<f32>,
     pub age_ms: f64,
     pub display_ms: f64,
+    /// (p95, p99) of the age and display-lag rings, when sampled.
+    pub age_tail_ms: Option<(f64, f64)>,
+    pub display_tail_ms: Option<(f64, f64)>,
     pub gaps_ms: Option<(f64, f64)>,
     pub extent: Option<(u32, u32)>,
     pub late: u64,
@@ -295,7 +354,17 @@ pub(crate) struct Shared {
     pool_peak: AtomicUsize,
     pool_cap_hits: AtomicU64,
     pool_downloads: AtomicU64,
+    /// The last pacer report and when it was read. The report FFI
+    /// call runs under the state lock (the pacer lives there), and
+    /// HUD, UI, recording and the present log all ask for it; the
+    /// cache coalesces them to one real call per TTL. Its own mutex
+    /// is the single-flight: whoever refreshes holds it, everyone
+    /// else waits and then reads the fresh copy. Lock order is
+    /// cache before state, never the reverse.
+    pacer_cache: Mutex<Option<(Instant, Arc<str>)>>,
 }
+
+const PACER_REPORT_TTL: Duration = Duration::from_millis(150);
 
 pub(crate) struct Signal(isize);
 
@@ -482,6 +551,8 @@ impl Shared {
     }
 
     fn new_playback(&self, runtime: &Arc<Runtime>) -> anyhow::Result<()> {
+        // A new pacer must not be described by the old one's report.
+        *self.pacer_cache.lock().unwrap() = None;
         let content = self.content();
         let generation = self.generation();
         let mut state = self.state.lock().unwrap();
@@ -554,7 +625,10 @@ impl Shared {
     }
 
     pub(crate) fn displayed(&self, lag: Duration) {
-        self.state.lock().unwrap().metrics.display.record(lag);
+        let mut state = self.state.lock().unwrap();
+        state.metrics.display.record(lag);
+        state.metrics.display_ring.push(lag.as_secs_f32() * 1000.);
+        drop(state);
         if let Some(recorder) = &self.recorder {
             recorder.displayed(lag);
         }
@@ -735,7 +809,8 @@ impl Shared {
         self.work.notify_all();
     }
 
-    pub(crate) fn capture(&self, width: u32, height: u32, arrived: Instant, pixels: Pixels) {
+    /// Returns the sequence assigned to the frame, for the recording.
+    pub(crate) fn capture(&self, width: u32, height: u32, arrived: Instant, pixels: Pixels) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.metrics.distinct.record(Instant::now());
         let sequence = state.latest.as_ref().map_or(1, |frame| frame.sequence + 1);
@@ -775,6 +850,7 @@ impl Shared {
         // Wake a polling present now, not only after the next generated
         // answer: the new source frame may already be showable.
         self.generated_signal.set();
+        sequence
     }
 
     pub(crate) fn output(&self, now: Instant, preview: bool) -> Option<(Picture, bool)> {
@@ -882,16 +958,16 @@ impl Shared {
         fresh: bool,
         captured: Instant,
         started: Instant,
+        sequence: u64,
     ) {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         state.metrics.rendered.record(now);
         state.metrics.draw = now.saturating_duration_since(started);
         if fresh {
-            state
-                .metrics
-                .age
-                .record(now.saturating_duration_since(captured));
+            let age = now.saturating_duration_since(captured);
+            state.metrics.age.record(age);
+            state.metrics.age_ring.push(age.as_secs_f32() * 1000.);
             if let Some(anchor) = state.anchor.take() {
                 let samples = &mut state.metrics.latency[usize::from(generated)];
                 if samples.len() >= LATENCY_SAMPLES {
@@ -926,6 +1002,7 @@ impl Shared {
                 late_ms: tick.late_ms as f32,
                 age_ms: now.saturating_duration_since(captured).as_secs_f32() * 1000.,
                 draw_ms: draw.as_secs_f32() * 1000.,
+                sequence,
             });
         }
     }
@@ -938,62 +1015,97 @@ impl Shared {
         self.state.lock().unwrap().status()
     }
 
-    pub(crate) fn pacer_report(&self) -> Option<String> {
-        self.state
+    pub(crate) fn pacer_report(&self) -> Option<Arc<str>> {
+        let mut cache = self.pacer_cache.lock().unwrap();
+        if let Some((at, report)) = &*cache
+            && at.elapsed() < PACER_REPORT_TTL
+        {
+            return Some(report.clone());
+        }
+        let report: Arc<str> = self
+            .state
             .lock()
             .unwrap()
             .playback
-            .as_ref()
-            .map(Playback::report)
+            .as_mut()?
+            .report()
+            .into();
+        *cache = Some((Instant::now(), report.clone()));
+        Some(report)
     }
 
     pub(crate) fn hud_metrics(&self) -> HudMetrics {
-        let state = self.state.lock().unwrap();
-        let m = &state.metrics;
-        let now = Instant::now();
-        let ms = |d: Duration| d.as_secs_f64() * 1000.;
-        let intervals = m
-            .rendered
-            .0
-            .iter()
-            .zip(m.rendered.0.iter().skip(1))
-            .map(|(previous, next)| ms(next.duration_since(*previous)) as f32)
-            .rev()
-            .take(HUD_INTERVALS)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        HudMetrics {
-            status: state.status(),
-            input: m.source.per_second(now),
-            unique: m.distinct.per_second(now),
-            generated: m.synthesized.per_second(now),
-            drawn: m.rendered.per_second(now),
-            copy_ms: ms(m.copy),
-            network: m.network,
-            model: m.model,
-            generation: state.pacing,
-            content: self.content(),
-            intervals,
-            age_ms: m.age.ms(),
-            display_ms: m.display.ms(),
-            gaps_ms: m.rendered.gaps(now).map(|(p, m)| (ms(p), ms(m))),
-            extent: m.render_size,
-            late: m.late,
-            busy: m.busy,
-            warp: self.generation().camera_warp.then(|| WarpHud {
-                calibration: m.calibration,
-                warped: m.warped.per_second(now),
-                camera_ms: m.camera.ms() + m.display.ms(),
-                missed: m.warp_missed,
-            }),
-            recorded: self.recorder.as_ref().map(|recorder| recorder.elapsed()),
-        }
+        self.hud_metrics_tails(true)
+    }
+
+    /// Without the ring percentiles: for callers that only need the
+    /// shape of the HUD (its height) on the present thread, where
+    /// sorting two rings per call does not belong.
+    pub(crate) fn hud_metrics_light(&self) -> HudMetrics {
+        self.hud_metrics_tails(false)
+    }
+
+    fn hud_metrics_tails(&self, tails: bool) -> HudMetrics {
+        // The rings are copied under the lock; their percentiles sort
+        // after it is dropped, never on the present path's lock.
+        let (mut hud, age_ring, display_ring) = {
+            let state = self.state.lock().unwrap();
+            let m = &state.metrics;
+            let now = Instant::now();
+            let ms = |d: Duration| d.as_secs_f64() * 1000.;
+            let intervals = m
+                .rendered
+                .0
+                .iter()
+                .zip(m.rendered.0.iter().skip(1))
+                .map(|(previous, next)| ms(next.duration_since(*previous)) as f32)
+                .rev()
+                .take(HUD_INTERVALS)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let hud = HudMetrics {
+                status: state.status(),
+                input: m.source.per_second(now),
+                unique: m.distinct.per_second(now),
+                generated: m.synthesized.per_second(now),
+                drawn: m.rendered.per_second(now),
+                copy_ms: ms(m.copy),
+                network: m.network,
+                model: m.model,
+                generation: state.pacing,
+                content: self.content(),
+                intervals,
+                age_ms: m.age.ms(),
+                display_ms: m.display.ms(),
+                gaps_ms: m.rendered.gaps(now).map(|(p, m)| (ms(p), ms(m))),
+                extent: m.render_size,
+                late: m.late,
+                busy: m.busy,
+                warp: self.generation().camera_warp.then(|| WarpHud {
+                    calibration: m.calibration,
+                    warped: m.warped.per_second(now),
+                    camera_ms: m.camera.ms() + m.display.ms(),
+                    missed: m.warp_missed,
+                }),
+                age_tail_ms: None,
+                display_tail_ms: None,
+                recorded: self.recorder.as_ref().map(|recorder| recorder.elapsed()),
+            };
+            (
+                hud,
+                tails.then(|| m.age_ring.clone()),
+                tails.then(|| m.display_ring.clone()),
+            )
+        };
+        hud.age_tail_ms = age_ring.and_then(Ring::tail);
+        hud.display_tail_ms = display_ring.and_then(Ring::tail);
+        hud
     }
 
     pub(crate) fn latency(&self) -> String {
-        let (latency, display, screen, polled) = {
+        let (latency, display, screen, polled, age_ring, display_ring) = {
             let state = self.state.lock().unwrap();
             let metrics = &state.metrics;
             (
@@ -1001,8 +1113,15 @@ impl Shared {
                 metrics.display.ms(),
                 metrics.screen,
                 metrics.polled,
+                metrics.age_ring.clone(),
+                metrics.display_ring.clone(),
             )
         };
+        let tail = |name: &str, ring: Ring| match ring.tail() {
+            Some((p95, p99)) => format!(" · {name} p95 {p95:.1} p99 {p99:.1} ms"),
+            None => String::new(),
+        };
+        let tails = tail("age", age_ring) + &tail("display", display_ring);
         let kind = |name: &str, samples: &VecDeque<f32>| {
             if samples.is_empty() {
                 return format!("{name} none");
@@ -1022,11 +1141,12 @@ impl Shared {
         let [composed, plane, direct] = screen;
         format!(
             "To Present after arrival: {} · {} | Present to screen {:.1} ms \
-             (composed {composed} · plane {plane} · direct {direct}) · polled {}",
+             (composed {composed} · plane {plane} · direct {direct}) · polled {}{}",
             kind("source", &latency[0]),
             kind("in-between", &latency[1]),
             display,
-            polled
+            polled,
+            tails
         )
     }
 
@@ -1055,6 +1175,16 @@ impl Shared {
                 None => " | Warp: no mouse input yet".into(),
             };
         }
+        let report = match state
+            .playback
+            .as_ref()
+            .map(|playback| playback.report_timing())
+        {
+            Some((calls, mean, max)) if calls > 0 => {
+                format!(" · Report {mean:.2}/{max:.2} ms ({calls})")
+            }
+            _ => String::new(),
+        };
         let pool = match self.pool_cap.load(Ordering::Relaxed) {
             0 => String::new(),
             cap => {
@@ -1083,7 +1213,7 @@ impl Shared {
                 metrics.synthesized.per_second(now)
             ),
             format!(
-                "Copy {:.1} ms @ {:.0} FPS · FG {} / {:.1} ms · Draw {:.1} · Age {:.1} ms{} · Display {:.1} ms | Late {} · Busy {}{}{}",
+                "Copy {:.1} ms @ {:.0} FPS · FG {} / {:.1} ms · Draw {:.1} · Age {:.1} ms{} · Display {:.1} ms | Late {} · Busy {}{}{}{}",
                 ms(metrics.copy),
                 metrics.copied.per_second(now),
                 metrics
@@ -1108,7 +1238,8 @@ impl Shared {
                     0 => String::new(),
                     missing => format!(" · Missing {missing}"),
                 },
-                pool
+                pool,
+                report
             ),
             cadence,
         )
@@ -1438,7 +1569,16 @@ impl Worker<'_> {
             }
             let slot = self.input_slot(&mut side, &frame.pixels)?;
             if self.shared.generation().warp_only() {
-                return self.push_for_warp(&mut side, slot, frame);
+                let report = self.push_for_warp(&mut side, slot, frame)?;
+                // The stream report string is read under the locks;
+                // parsing its JSON is not.
+                drop(side);
+                drop(_gpu);
+                if let Some(report) = report {
+                    let calibration = report.as_deref().and_then(calibration);
+                    self.shared.state.lock().unwrap().metrics.calibration = calibration;
+                }
+                return Ok(());
             }
             let stream = side.stream.as_mut().unwrap();
             let class = match self.previous_slot {
@@ -1502,15 +1642,20 @@ impl Worker<'_> {
             } else {
                 None
             };
-            if self.shared.generation().camera_warp
-                && self.calibration_read.elapsed() >= Duration::from_millis(250)
-            {
+            // Read the report string here (the stream lives behind
+            // GENERATION+side), parse it after both locks are dropped.
+            // The outer Option is "due", the inner "stream exists", so
+            // a missing stream still clears the calibration as before.
+            let calibration_report = (self.shared.generation().camera_warp
+                && self.calibration_read.elapsed() >= Duration::from_millis(250))
+            .then(|| {
                 self.calibration_read = Instant::now();
-                let calibration = side
-                    .stream
-                    .as_ref()
-                    .and_then(|stream| calibration(&stream.report()));
-                drop(side);
+                side.stream.as_ref().map(|stream| stream.report())
+            });
+            drop(side);
+            drop(_gpu);
+            if let Some(report) = calibration_report {
+                let calibration = report.as_deref().and_then(calibration);
                 self.shared.state.lock().unwrap().metrics.calibration = calibration;
             }
             pending
@@ -1539,22 +1684,37 @@ impl Worker<'_> {
         if wants_pair {
             state.metrics.pairs.record(Instant::now());
         }
-        if let Some(recorder) = &self.shared.recorder {
-            recorder.note(Moment::Source {
-                id,
-                kind: class.map_or(0, |class| class.kind),
-                motion: class.map(|class| class.motion),
-                skipped,
-                pair_ms: None,
-            });
-        }
-        if let Some(playback) = state.playback.as_mut() {
-            playback.pushed(id);
-            if wants_pair {
-                playback.pair_ready(Instant::now())?;
+        // The recorder has its own lock; taking it under the state
+        // lock stalls present behind a recording push. Note after
+        // the drop, but stamp the moment from here so the source
+        // still sorts before any skipped in-between pair_ready
+        // dismisses below.
+        let noted_at = Instant::now();
+        let pushed = match state.playback.as_mut() {
+            Some(playback) => {
+                playback.pushed(id);
+                if wants_pair {
+                    playback.pair_ready(Instant::now())
+                } else {
+                    Ok(())
+                }
             }
-        }
+            None => Ok(()),
+        };
         drop(state);
+        if let Some(recorder) = &self.shared.recorder {
+            recorder.note_at(
+                Moment::Source {
+                    id,
+                    kind: class.map_or(0, |class| class.kind),
+                    motion: class.map(|class| class.motion),
+                    skipped,
+                    pair_ms: None,
+                },
+                noted_at,
+            );
+        }
+        pushed?;
         // The pair (or the pushed source frame) may make output due;
         // do not leave a polling present asleep until the next answer.
         self.shared.generated_signal.set();
@@ -1593,7 +1753,15 @@ impl Worker<'_> {
         Ok(())
     }
 
-    fn push_for_warp(&mut self, side: &mut Side, slot: u32, frame: Picture) -> anyhow::Result<()> {
+    /// Returns the calibration report to parse once the caller has
+    /// dropped GENERATION+side: outer Option is "due", inner is
+    /// "stream exists".
+    fn push_for_warp(
+        &mut self,
+        side: &mut Side,
+        slot: u32,
+        frame: Picture,
+    ) -> anyhow::Result<Option<Option<String>>> {
         if let Some(target) = self.shared.target {
             side.feed_mouse(target)?;
         }
@@ -1603,22 +1771,16 @@ impl Worker<'_> {
             .unwrap()
             .push(slot, host_ms(frame.arrived), true)?;
         let cost = started.elapsed();
-        let calibration =
-            (self.calibration_read.elapsed() >= Duration::from_millis(250)).then(|| {
-                self.calibration_read = Instant::now();
-                side.stream
-                    .as_ref()
-                    .and_then(|stream| calibration(&stream.report()))
-            });
+        let report = (self.calibration_read.elapsed() >= Duration::from_millis(250)).then(|| {
+            self.calibration_read = Instant::now();
+            side.stream.as_ref().map(|stream| stream.report())
+        });
         let mut state = self.shared.state.lock().unwrap();
         state.metrics.pairs.record(Instant::now());
         state.metrics.pair = cost;
-        if let Some(calibration) = calibration {
-            state.metrics.calibration = calibration;
-        }
         state.pushed = Some(frame);
         self.previous_slot = Some(slot);
-        Ok(())
+        Ok(report)
     }
 
     fn drop_stream(&mut self, side: &mut Side) {
