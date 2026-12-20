@@ -1,7 +1,7 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use gpui::{
-    App, Application, Bounds, Context, FontWeight, MouseButton, SharedString, Task,
+    App, Application, Bounds, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, Task,
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, deferred, div,
     prelude::*, px, size,
 };
@@ -108,6 +108,7 @@ pub(crate) struct Panel {
     recording: Option<crate::hotkeys::Action>,
     record_note: Option<&'static str>,
     recorder: gpui::FocusHandle,
+    root: gpui::FocusHandle,
     measuring: bool,
     live_cost: Option<(crate::gpu_cost::Cost, f32)>,
     auto_votes: Option<(u32, u32)>,
@@ -130,6 +131,15 @@ impl Panel {
         cx.observe_window_appearance(window, |panel, window, cx| {
             panel.apply_theme(window, cx);
             cx.notify();
+        })
+        .detach();
+        // Recording a hotkey pauses the global hotkeys until it ends;
+        // Alt+Tab away mid-recording must end it, not leave them paused
+        // until the window happens to come back.
+        cx.observe_window_activation(window, |panel, window, cx| {
+            if !window.is_window_active() && panel.recording.is_some() {
+                panel.stop_recording(cx);
+            }
         })
         .detach();
         Self::poll(cx);
@@ -192,6 +202,7 @@ impl Panel {
             recording: None,
             record_note: None,
             recorder: cx.focus_handle(),
+            root: cx.focus_handle(),
             measuring: false,
             live_cost: None,
             auto_votes: None,
@@ -369,6 +380,55 @@ impl Panel {
         Theme::sync(self.app.prefs.appearance, window, cx);
     }
 
+    /// Keyboard navigation for the whole panel: Tab walks the tab stops
+    /// (every clickable kit control), Shift+Tab walks back, and Esc
+    /// closes an open menu first, then a dialog. While a hotkey is
+    /// being recorded the recorder's own handler stops propagation, so
+    /// these keys never reach here.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
+            "tab"
+                if !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && !modifiers.function =>
+            {
+                cx.stop_propagation();
+                window.prevent_default();
+                let _ = kit::set_keyboard_focus(true);
+                if modifiers.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+            }
+            "escape" if !modifiers.modified() => {
+                if self.gpu_menu
+                    || self.preset_menu
+                    || self.model_menu
+                    || self.app_menu.is_some()
+                    || self.app_dialog_menu.is_some()
+                {
+                    self.gpu_menu = false;
+                    self.preset_menu = false;
+                    self.model_menu = false;
+                    self.app_menu = None;
+                    self.app_dialog_menu = None;
+                } else if self.add_dialog {
+                    self.close_add_dialog();
+                } else if self.app_dialog.is_some() {
+                    self.close_app_dialog();
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     fn caption_buttons(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let button = |id: &'static str, glyph: Glyph, area: WindowControlArea| {
@@ -524,6 +584,14 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // With nothing focused, GPUI dispatches keys to the tree root
+        // alone and the panel's Tab/Esc handler would never see them.
+        // Keep the root focused as the resting state (it is not a tab
+        // stop itself); this also recovers after the focused control
+        // disappears, as when a menu closes under the keyboard.
+        if window.focused(cx).is_none() {
+            window.focus(&self.root);
+        }
         let t = theme(cx);
         let dialog = self.add_dialog || self.app_dialog.is_some();
         let bar = t.bar(dialog);
@@ -586,6 +654,13 @@ impl Render for Panel {
             .relative()
             .flex()
             .flex_col()
+            .track_focus(&self.root)
+            .on_key_down(cx.listener(Self::key_down))
+            .capture_any_mouse_down(|_, window, _| {
+                if kit::set_keyboard_focus(false) {
+                    window.refresh();
+                }
+            })
             .font_family(theme::BODY)
             .text_size(px(14.))
             .text_color(color(t.text))

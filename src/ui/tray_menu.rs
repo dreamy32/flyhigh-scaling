@@ -1,6 +1,6 @@
 use gpui::{
-    App, Bounds, Context, FontWeight, Window, WindowBounds, WindowKind, WindowOptions, div,
-    prelude::*, px, size,
+    App, Bounds, Context, FontWeight, KeyDownEvent, Window, WindowBounds, WindowKind,
+    WindowOptions, div, prelude::*, px, size,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dwm::{
 
 use super::{
     Panel,
-    kit::{Glyph, MENU_ITEM_HEIGHT, MenuItem, menu_divider},
+    kit::{self, Glyph, MENU_ITEM_HEIGHT, MenuItem, menu_divider},
     theme::{self, color, theme},
 };
 
@@ -18,6 +18,7 @@ const GAP: f32 = 2.;
 
 pub(super) struct TrayMenu {
     panel: gpui::WeakEntity<Panel>,
+    root: gpui::FocusHandle,
 }
 
 pub(super) fn create(panel: &gpui::Entity<Panel>, cx: &mut App) {
@@ -65,8 +66,13 @@ pub(super) fn create(panel: &gpui::Entity<Panel>, cx: &mut App) {
                 false
             });
             cx.new(|cx| {
-                cx.observe_window_activation(window, |_, window, cx| {
+                let root = cx.focus_handle();
+                let focus = root.clone();
+                cx.observe_window_activation(window, move |_, window, cx| {
                     if window.is_window_active() {
+                        // Rest on the root so Tab reaches the first item
+                        // and Esc closes, however the menu was opened.
+                        window.focus(&focus);
                         cx.notify();
                     } else {
                         crate::tray::hide_menu();
@@ -75,6 +81,7 @@ pub(super) fn create(panel: &gpui::Entity<Panel>, cx: &mut App) {
                 .detach();
                 TrayMenu {
                     panel: panel.downgrade(),
+                    root,
                 }
             })
         },
@@ -108,6 +115,39 @@ impl Render for TrayMenu {
         };
         div()
             .size_full()
+            .track_focus(&self.root)
+            .on_key_down(cx.listener(
+                |_: &mut Self, event: &KeyDownEvent, window: &mut Window, cx| {
+                    let modifiers = event.keystroke.modifiers;
+                    match event.keystroke.key.as_str() {
+                        "tab"
+                            if !modifiers.control
+                                && !modifiers.alt
+                                && !modifiers.platform
+                                && !modifiers.function =>
+                        {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            let _ = kit::set_keyboard_focus(true);
+                            if modifiers.shift {
+                                window.focus_prev();
+                            } else {
+                                window.focus_next();
+                            }
+                        }
+                        "escape" if !modifiers.modified() => {
+                            cx.stop_propagation();
+                            crate::tray::hide_menu();
+                        }
+                        _ => {}
+                    }
+                },
+            ))
+            .capture_any_mouse_down(|_, window, _| {
+                if kit::set_keyboard_focus(false) {
+                    window.refresh();
+                }
+            })
             .p(px(6.))
             .flex()
             .flex_col()

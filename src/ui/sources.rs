@@ -9,9 +9,9 @@ use super::{
     AppMenu, Panel,
     icons::app_icon,
     kit::{
-        Button, CONTROL_HEIGHT, Glyph, Icon, MENU_ITEM_HEIGHT, MENU_ITEM_INSET, ROW_HEIGHT, Row,
-        Segmented, Stepper, choice_item, empty_state, group, menu, menu_label, muted, notice, page,
-        pop, slot,
+        Button, CONTROL_HEIGHT, GPU_LIMIT_HINT, Glyph, Icon, MENU_ITEM_HEIGHT, MENU_ITEM_INSET,
+        ROW_HEIGHT, Row, Segmented, Stepper, choice_item, empty_state, gpu_limit_label,
+        gpu_limit_steps, group, menu, menu_label, muted, notice, page, pop, slot, tabbable,
     },
     theme::{Theme, color, theme},
 };
@@ -107,7 +107,7 @@ impl Panel {
         self.close_add_dialog();
     }
 
-    fn close_add_dialog(&mut self) {
+    pub(super) fn close_add_dialog(&mut self) {
         self.add_dialog = false;
         self.add_picked.clear();
     }
@@ -128,7 +128,7 @@ impl Panel {
                 let already = added(&source.application);
                 let picked = self.add_picked.contains(&source.target);
                 let target = source.target;
-                div()
+                let row = div()
                     .id(("add-window", index))
                     .h(px(ROW_HEIGHT))
                     .px(px(DIALOG_ROW_INSET))
@@ -177,8 +177,14 @@ impl Panel {
                                 }
                                 cx.notify();
                             }))
-                    })
-                    .into_any_element()
+                    });
+                // An already-added app cannot be picked, so it is not
+                // a tab stop either.
+                if already {
+                    row.into_any_element()
+                } else {
+                    tabbable(row, &t).into_any_element()
+                }
             })
             .collect();
         let list = if rows.is_empty() {
@@ -404,7 +410,7 @@ impl Panel {
             for (option, wanted) in modes.into_iter().enumerate() {
                 let same = wanted.map(|w| discriminant(&w)) == rate.map(|r| discriminant(&r));
                 let path = path.to_owned();
-                items = items.child(
+                items = items.child(tabbable(
                     div()
                         .id(("rate-item", index * 8 + option))
                         .h(px(MENU_ITEM_HEIGHT))
@@ -433,7 +439,8 @@ impl Panel {
                             }
                             cx.notify();
                         })),
-                );
+                    &t,
+                ));
             }
             deferred(pop(items)).with_priority(2)
         });
@@ -507,7 +514,7 @@ impl Panel {
             }))
     }
 
-    fn close_app_dialog(&mut self) {
+    pub(super) fn close_app_dialog(&mut self) {
         self.app_dialog = None;
         self.app_dialog_menu = None;
         self.app_menu = None;
@@ -840,19 +847,11 @@ impl Panel {
                 })
             })
         };
-        let (down, up) = match limit {
-            0 => (Some(90), None),
-            90 => (Some(85), Some(0)),
-            limit => ((limit > 10).then(|| limit - 5), Some(limit + 5)),
-        };
-        let label = match limit {
-            0 => "Auto".to_owned(),
-            limit => format!("{limit}%"),
-        };
+        let (down, up) = gpu_limit_steps(limit);
         Row::new("app-gpu-limit", "GPU limit")
-            .hint("The most of the GPU's time frame generation takes, 10 to 90%; the game and the rest of the computer keep the remainder. Fewer frames are generated, and below 36% each takes less work, rather than more time taken.\nAuto: 60% in games, 75% in video, so the game keeps its GPU time.")
+            .hint(GPU_LIMIT_HINT)
             .end(
-                Stepper::new("app-gpu-limit-step", label)
+                Stepper::new("app-gpu-limit-step", gpu_limit_label(limit))
                     .down(step(down))
                     .up(step(up)),
             )

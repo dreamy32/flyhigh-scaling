@@ -20,8 +20,8 @@ use windows::{
                 GetForegroundWindow, GetWindowRect, HICON, HWND_TOPMOST, IsIconic, IsWindowVisible,
                 PostMessageW, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_MINIMIZE,
                 SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
-                ShowWindow, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-                WS_EX_TOOLWINDOW, WS_POPUP,
+                ShowWindow, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP,
+                WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -38,6 +38,9 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 const CALLBACK: u32 = WM_APP + 1;
+// The shell's keyboard activation of the icon (Enter/Space on the
+// focused icon); the windows crate has no constant for it.
+const NIN_KEYSELECT: u32 = 1025;
 const MENU_GAP: f32 = 12.;
 
 pub(crate) struct Tray {
@@ -229,7 +232,11 @@ unsafe extern "system" fn procedure(
         CALLBACK => {
             match lparam.0 as u32 {
                 WM_LBUTTONUP => show(),
-                WM_RBUTTONUP => open_menu(),
+                // Right click, and the keyboard's two ways in: Enter or
+                // Space on the focused icon, and Shift+F10 / the menu
+                // key. Both open the same menu, which is keyboard
+                // navigable once open.
+                WM_RBUTTONUP | WM_CONTEXTMENU | NIN_KEYSELECT => open_menu(),
                 _ => {}
             }
             LRESULT(0)

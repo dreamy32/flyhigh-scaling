@@ -10,6 +10,40 @@ use super::{
 
 pub(crate) type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
+thread_local! {
+    /// Whether the last navigation was by keyboard. GPUI has no
+    /// focus-visible distinction and a mouse click focuses the control
+    /// too, so without this the ring would stay on every clicked
+    /// control for mouse users.
+    static KEYBOARD_FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets the flag, returning whether it changed.
+pub(crate) fn set_keyboard_focus(keyboard: bool) -> bool {
+    KEYBOARD_FOCUS.with(|flag| flag.replace(keyboard) != keyboard)
+}
+
+/// A keyboard tab stop with a visible focus ring. The ring is an accent
+/// shadow spread outside the bounds, so showing it never moves the
+/// layout; the accent is the strongest ink in both themes, well past
+/// any hover fill. GPUI turns Enter/Space on the focused element into
+/// its click, so a tabbable control needs no key handler of its own.
+pub(crate) fn tabbable(element: Stateful<Div>, t: &Theme) -> Stateful<Div> {
+    let element = element.tab_index(0);
+    if !KEYBOARD_FOCUS.with(std::cell::Cell::get) {
+        return element;
+    }
+    let ring = color(t.accent);
+    element.focus(move |style| {
+        style.shadow(vec![gpui::BoxShadow {
+            color: ring,
+            offset: gpui::point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(2.),
+        }])
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Glyph {
     Apps,
@@ -124,13 +158,23 @@ impl RenderOnce for Lit {
             window,
             cx,
         );
-        self.frame
+        // Only a clickable Lit is a tab stop: the caption buttons are
+        // Lits without a click, and a disabled Button drops its click
+        // before it gets here, so neither enters the tab order.
+        let clickable = self.on_click.is_some();
+        let frame = self
+            .frame
             .id(self.id)
             .on_hover(motion::report(&hover))
-            .child(self.content.opacity(strength))
-            .when_some(self.on_click, |frame, handler| {
-                frame.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            .child(self.content.opacity(strength));
+        let frame = if clickable {
+            tabbable(frame, &theme(cx))
+        } else {
+            frame
+        };
+        frame.when_some(self.on_click, |frame, handler| {
+            frame.on_click(move |event, window, cx| handler(event, window, cx))
+        })
     }
 }
 
@@ -456,7 +500,7 @@ impl RenderOnce for Row {
             a: strength,
             ..color(t.hover)
         };
-        div()
+        let row = div()
             .id(self.id.clone())
             .on_hover(motion::report(&hover))
             .w_full()
@@ -494,7 +538,11 @@ impl RenderOnce for Row {
                                     .child(self.title),
                             )
                             .when_some(self.hint, |title, hint| {
-                                title.child(
+                                // The padding makes the 13px glyph a 25px
+                                // target. It is a tab stop too, though
+                                // GPUI shows tooltips on hover only, so
+                                // the hint itself stays mouse-only.
+                                title.child(tabbable(
                                     div()
                                         .id("hint")
                                         // Reading the hint must not toggle
@@ -503,12 +551,15 @@ impl RenderOnce for Row {
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
+                                        .p(px(6.))
+                                        .rounded_full()
                                         .child(Icon::new(Glyph::Help).color(t.text).size(13.))
                                         .tooltip(move |_, cx| {
                                             let hint = hint.clone();
                                             cx.new(|_| Hint(hint)).into()
                                         }),
-                                )
+                                    &t,
+                                ))
                             })
                             .when_some(self.badge, |title, badge| {
                                 title.child(
@@ -557,7 +608,12 @@ impl RenderOnce for Row {
             })
             .when_some(self.on_click, |row, handler| {
                 row.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        if clickable {
+            tabbable(row, &t).into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 }
 
@@ -920,6 +976,26 @@ pub(crate) fn steady_digits(value: &str) -> Div {
     line
 }
 
+pub(crate) const GPU_LIMIT_HINT: &str = "The most of the GPU's time frame generation takes, 10 to 90%; the game and the rest of the computer keep the remainder. Fewer frames are generated, and below 36% each takes less work, rather than more time taken.\nAuto: 60% in games, 75% in video, so the game keeps its GPU time.";
+
+/// The GPU limit stepper's stops, shared by the global row and the
+/// per-application one. Auto (0) sits above 90: stepping up from 90
+/// returns to Auto, and down from Auto lands on 90.
+pub(crate) fn gpu_limit_steps(limit: u32) -> (Option<u32>, Option<u32>) {
+    match limit {
+        0 => (Some(90), None),
+        90 => (Some(85), Some(0)),
+        limit => ((limit > 10).then(|| limit - 5), Some(limit + 5)),
+    }
+}
+
+pub(crate) fn gpu_limit_label(limit: u32) -> String {
+    match limit {
+        0 => "Auto".to_owned(),
+        limit => format!("{limit}%"),
+    }
+}
+
 impl RenderOnce for Stepper {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = theme(cx);
@@ -994,22 +1070,25 @@ impl RenderOnce for MenuItem {
         let t = theme(cx);
         let ink = t.text;
         let handler = self.on_click;
-        div()
-            .id(self.id)
-            .h(px(MENU_ITEM_HEIGHT))
-            .px(px(MENU_ITEM_INSET))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .rounded(px(10.))
-            .cursor_pointer()
-            .text_size(px(14.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(color(ink))
-            .hover(move |style| style.bg(color(t.menu_hover)))
-            .child(Icon::new(self.glyph).color(ink).size(14.))
-            .child(div().flex_1().min_w_0().truncate().child(self.label))
-            .on_click(move |event, window, cx| handler(event, window, cx))
+        tabbable(
+            div()
+                .id(self.id)
+                .h(px(MENU_ITEM_HEIGHT))
+                .px(px(MENU_ITEM_INSET))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(10.))
+                .cursor_pointer()
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(ink))
+                .hover(move |style| style.bg(color(t.menu_hover)))
+                .child(Icon::new(self.glyph).color(ink).size(14.))
+                .child(div().flex_1().min_w_0().truncate().child(self.label))
+                .on_click(move |event, window, cx| handler(event, window, cx)),
+            &t,
+        )
     }
 }
 
@@ -1037,7 +1116,7 @@ pub(crate) fn choice_item(
 ) -> impl IntoElement {
     let enabled = handler.is_some();
     let t = *t;
-    div()
+    let item = div()
         .id(id.into())
         .h(px(MENU_ITEM_HEIGHT))
         .px(px(MENU_ITEM_INSET))
@@ -1066,7 +1145,13 @@ pub(crate) fn choice_item(
             item.cursor_pointer()
                 .hover(move |style| style.bg(color(t.menu_hover)))
                 .on_click(move |event, window, cx| handler(event, window, cx))
-        })
+        });
+    // A disabled choice (no handler) is not a tab stop.
+    if enabled {
+        tabbable(item, &t).into_any_element()
+    } else {
+        item.into_any_element()
+    }
 }
 
 pub(crate) fn menu_divider(t: &Theme) -> Div {
@@ -1195,6 +1280,8 @@ pub(crate) fn disclosure(
             .pl(px(1. + CARD_PADDING + ROW_INSET))
             .flex()
             .items_center()
+            // No fill of its own; the radius only shapes the focus ring.
+            .rounded(px(10.))
             .cursor_pointer(),
         div()
             .flex()

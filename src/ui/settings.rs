@@ -8,9 +8,10 @@ use gpui::{
 use super::{
     Panel,
     kit::{
-        Button, CONTROL_HEIGHT, Chevron, Glyph, Lit, Row, Segmented, Stepper, Switch, choice_item,
-        disclosure, group, keys, menu, menu_divider, menu_label, meter, meters, muted, notice,
-        page, pop, stack, steady_digits, under_meters, within_window,
+        Button, CONTROL_HEIGHT, Chevron, GPU_LIMIT_HINT, Glyph, Lit, Row, Segmented, Stepper,
+        Switch, choice_item, disclosure, gpu_limit_label, gpu_limit_steps, group, keys, menu,
+        menu_divider, menu_label, meter, meters, muted, notice, page, pop, stack, steady_digits,
+        under_meters, within_window,
     },
     theme::{color, theme},
 };
@@ -424,6 +425,7 @@ impl Panel {
         let g = self.app.prefs.generation;
         let preset_row = self.preset_row(&g, cx);
         let model_row = self.model_row(g.model, cx);
+        let gpu_limit_row = Self::global_gpu_limit_row(g.gpu_limit, cx);
         let set = |change: fn(&mut Generation)| {
             cx.listener(move |panel: &mut Panel, _: &ClickEvent, _, cx| {
                 let mut generation = panel.app.prefs.generation;
@@ -739,6 +741,7 @@ impl Panel {
                 .hint("Realtime: generation goes ahead of everything on the GPU, so frames stay on time when a game fills it, but with the GPU busy with ours Windows shows them a refresh later.\nHigh: ahead of ordinary programs.\nAuto: Realtime while another program keeps the GPU busy, High otherwise.")
                 .end(pills(&gpu_priority)),
         );
+        rows.push(gpu_limit_row);
         rows.push(
             Row::new("limit", "Cap at refresh rate")
                 .badge("Recommended")
@@ -813,6 +816,29 @@ impl Panel {
             .child(group(basic, &t))
             .child(disclosure)
             .child(group(rows, &t))
+    }
+
+    /// The global GPU limit, stepped exactly like the per-application
+    /// one. A preset still resets it to Auto with the rest of Advanced,
+    /// and changing it by hand reads as Custom, as with any other
+    /// generation setting.
+    fn global_gpu_limit_row(limit: u32, cx: &mut Context<Self>) -> Row {
+        let step = |next: Option<u32>| {
+            next.map(|next| {
+                cx.listener(move |panel: &mut Panel, _: &ClickEvent, _, cx| {
+                    let mut generation = panel.app.prefs.generation;
+                    generation.gpu_limit = next;
+                    panel.app.set_generation(generation);
+                    cx.notify();
+                })
+            })
+        };
+        let (down, up) = gpu_limit_steps(limit);
+        Row::new("gpu-limit", "GPU limit").hint(GPU_LIMIT_HINT).end(
+            Stepper::new("gpu-limit-step", gpu_limit_label(limit))
+                .down(step(down))
+                .up(step(up)),
+        )
     }
 
     fn memory(&self, t: &super::theme::Theme) -> Option<(Div, bool)> {
