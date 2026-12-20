@@ -2455,10 +2455,16 @@ impl Worker<'_> {
         } = batch;
         let mut last = started;
         let mut first_error = None;
+        // Marks land in order on one queue: after a wait fails,
+        // waiting on each later mid only multiplies the stall.
+        let mut fence_dead = false;
         for (request, made) in wanted.iter().zip(made) {
             let (generated, cost) = match made {
                 Made::Queued(Queued::Sent { frame, held, mark }) => {
-                    match waiter.as_ref().map(|waiter| waiter.wait(mark)) {
+                    match (!fence_dead)
+                        .then(|| waiter.as_ref().map(|waiter| waiter.wait(mark)))
+                        .flatten()
+                    {
                         Some(Ok(())) => {
                             let now = Instant::now();
                             let cost = now.saturating_duration_since(last);
@@ -2466,6 +2472,7 @@ impl Worker<'_> {
                             (Some((Pixels::Gpu(frame), held)), cost)
                         }
                         Some(Err(error)) => {
+                            fence_dead = true;
                             self.shared
                                 .log("warn", "generation.wait_failed", format!("{error:#}"));
                             (None, Duration::ZERO)
