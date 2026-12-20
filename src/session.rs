@@ -2574,11 +2574,12 @@ fn pacer_options(
     };
     options.max_factor = generation.ceiling(refresh_hz);
     options.factor = generation.factor;
-    if content == Content::Game {
-        // The engine default delay floor is 60 ms; low_latency is meant to
-        // bypass it, but pin it so the schedule can never add it back.
-        options.delay_floor_ms = 0.;
-    }
+    // The engine default delay floor is 60 ms. Games pin it to 0
+    // (low_latency is meant to bypass it, but the schedule must
+    // never add it back); video pins one 30 fps interval, enough
+    // buffer for an even pace without lip-sync drift on top of the
+    // lookahead frame it already holds.
+    options.delay_floor_ms = if content == Content::Game { 0. } else { 34. };
     options.queue_capacity = queue_capacity(generation, content, refresh_hz);
     options.target_fps = f64::from(generation.fps);
     options.limit_to_display = u32::from(generation.limit_to_display);
@@ -2586,13 +2587,13 @@ fn pacer_options(
         // 90% of the GPU for generation starves the game, lengthens the
         // source interval and feeds back into more delay.
         0 if content == Content::Game => 0.6,
-        0 => FLYHIGH_COMPUTE_BUDGET,
+        // Video shares the GPU with the decoder and compositor;
+        // 0.9 starves them and the source starts dropping frames.
+        0 => 0.75,
         percent => f64::from(percent) / 100.,
     };
     options
 }
-
-const FLYHIGH_COMPUTE_BUDGET: f64 = 0.9;
 
 /// Raises the Windows timer resolution to 1 ms for the session's life:
 /// without it condvar wait_timeout and sleeps round up to the default
