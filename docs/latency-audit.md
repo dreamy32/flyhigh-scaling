@@ -97,8 +97,14 @@ may still write, bundle redaction gaps.
    toward an extra New), resolver thread polling `DO_NOT_WAIT` so the
    last frame of a static scene still delivers, frames reach the engine
    only after their flag Map succeeds so no engine fence is needed.
-   Needs A/B measurement on Windows (callback p95, submit→resolve,
-   New/Repeat/Aside rates, torn frames, iGPU) before it can default on.
+   Needs A/B measurement on Windows before it can default on:
+   same game/scene, 3 runs each way, record diagnostics on.
+   Compare capture callback time (log `async_dedup` stats line:
+   submitted/resolved/stalls and New/Repeat/Aside mix), HUD age
+   p95/p99, source rate, and visually torn or repeated frames;
+   repeat on an iGPU and at 30 fps video (static scenes are where
+   the resolver path matters). Default it on only if callback
+   time drops with no rise in stalls, Aside share or age tails.
    Speculative delivery before the decision would need `fh_vk_wait`
    (bug report).
 2. **Adapter agreement**: capture LUID is read and compared against an
@@ -123,6 +129,41 @@ may still write, bundle redaction gaps.
    recording rows. Still missing to *prove* input lag: input timestamps
    in the recording (privacy decision), generated-frame provenance
    (prev/current sequence), per-present display rows joined by id.
+
+## Third pass (2026-12-20, fresh eyes + quality)
+
+Six parallel lines (hot-path allocations/timers, locks/recovery,
+extreme modes, two independent diff reviews, property tests) plus
+a quality pass over the whole diff. Property/fuzz standalone
+harnesses: 6,023,022 checks, 0 failures (cadence, pacing/spread,
+dedup Decider, preferences/presets, zones/crosshair).
+
+Found and fixed: dead sessions latching forever (reconcile never
+restarted them; now backoff restart), RTV cache breaking
+ResizeBuffers, refresh-rate change without bounds change keeping
+the old period, mouse-history replay into fresh streams, Display/
+FPS rates capped by an unrelated max_factor, auto render scale
+budgeting one mid instead of the batch and flooring at 50%,
+output pool retry only on rebuild, warp fence wait up to 1 s with
+a permanent latch, GPU priority last-writer-wins across sessions,
+pair cost double-counting the mids ahead of it, uncapped present
+quantized to its 1 ms grid, NONE presentation mode read as direct
+flip, cadence releases going backwards, presets switching
+warp-only off through the rate, video inheriting the 60 ms delay
+floor and 0.9 compute budget unpinned.
+
+Quality: the diff is not garbage, but it was inflated. Removed
+without behaviour change: the dead slow-spread floor and its
+plumbing, speculative `parse_luid`, a one-variant `Entry` enum,
+manual `Ring` derives, duplicated abandon paths. What remains
+large is deliberate: async dedup behind its flag (~700 lines —
+delete it if it does not default on after the A/B above; keeping
+speculative code is the failure mode), the diagnostic bundle
+(issue #2) with path redaction, and instrumentation (p95/p99
+tails, frame ids) that exists to prove the latency numbers on
+hardware and can shrink after validation. Comments are denser
+than the base codebase (6 comment lines in 26k); they mostly
+explain why, and the concurrency invariants need them.
 
 ## Latency budget after the fixes (code estimates, 60 fps game)
 
