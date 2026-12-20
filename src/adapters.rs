@@ -27,6 +27,30 @@ pub(crate) struct AdapterInfo {
     pub luid: String,
 }
 
+/// The colour space and bits per colour of a monitor, when DXGI
+/// will say. 12 is HDR10 PQ; capture and output are 8-bit SDR, so
+/// an HDR display means Windows tone-maps before capture and the
+/// overlay cannot match the game's brightness.
+pub(crate) fn colour(monitor: isize) -> Option<(i32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{IDXGIFactory1, IDXGIOutput6};
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for adapter in 0.. {
+        let adapter = unsafe { factory.EnumAdapters1(adapter) }.ok()?;
+        for index in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else {
+                break;
+            };
+            let desc = unsafe { output.GetDesc() }.ok()?;
+            if desc.Monitor.0 as isize == monitor {
+                let output: IDXGIOutput6 = output.cast().ok()?;
+                let desc = unsafe { output.GetDesc1() }.ok()?;
+                return Some((desc.ColorSpace.0, desc.BitsPerColor));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn format_luid(high: i32, low: u32) -> String {
     format!("luid_0x{:08x}_0x{:08x}", high as u32, low)
 }

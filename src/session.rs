@@ -50,6 +50,7 @@ pub(crate) fn preload(engine: &EngineInstallation) -> anyhow::Result<()> {
 const DIFFERENT_GPU_WARNING: &str =
     "capture and generation are on different GPUs; frames may go through system memory";
 /// Sharing actually failed and frames go through system memory now.
+const HDR_WARNING: &str = "this display is in HDR; the picture will be SDR";
 const THROUGH_MEMORY_WARNING: &str = "could not share frames with the GPU; using system memory \
                                       (slower) — check Settings > Engine GPU";
 
@@ -2774,6 +2775,19 @@ impl Session {
             recorder: Recorder::start().map(Arc::new),
             ..Shared::default()
         });
+        if let Some((space, bits)) = target.monitor().and_then(adapters::colour) {
+            shared.log(
+                "info",
+                "display.colour",
+                format!("colour space {space}, {bits} bits per colour"),
+            );
+            if space == 12 {
+                let mut warning = shared.warning.lock().unwrap();
+                if warning.is_none() {
+                    *warning = Some(HDR_WARNING.into());
+                }
+            }
+        }
         shared.log(
             "info",
             "session.started",
