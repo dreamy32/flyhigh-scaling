@@ -26,7 +26,15 @@ pub(crate) enum Class {
 pub(crate) fn set(class: Class) -> Result<(), String> {
     type SetClass = unsafe extern "system" fn(HANDLE, i32) -> i32;
     unsafe {
-        let gdi = LoadLibraryW(w!("gdi32.dll")).map_err(|error| error.to_string())?;
+        // Load once: every switch used to leak a module handle.
+        static GDI: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        let gdi = windows::Win32::Foundation::HMODULE(
+            *GDI.get_or_init(|| LoadLibraryW(w!("gdi32.dll")).map_or(0, |module| module.0 as isize))
+                as _,
+        );
+        if gdi.is_invalid() {
+            return Err("gdi32.dll is missing".into());
+        }
         let function = GetProcAddress(gdi, s!("D3DKMTSetProcessSchedulingPriorityClass"))
             .ok_or("D3DKMTSetProcessSchedulingPriorityClass is missing")?;
         let function: SetClass = std::mem::transmute(function);
@@ -79,7 +87,10 @@ impl Auto {
 }
 
 pub(crate) static AUTO: Mutex<Auto> = Mutex::new(Auto {
-    realtime: false,
+    // Start realtime: the first seconds of a session are when the GPU is
+    // saturated and generation would queue behind the game. Auto demotes
+    // after sustained idle (see Auto::update).
+    realtime: true,
     since: None,
 });
 

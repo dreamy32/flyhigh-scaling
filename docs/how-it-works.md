@@ -18,9 +18,11 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
 - **Between ticks.** When the output skips DWM and tearing is allowed, frames go out as soon as they are ready rather
   than only on ticks.
 - **Delay.** Game mode adds about one source frame plus the generation time. Video and Anime keep one frame of
-  lookahead for an even pace.
+  lookahead for an even pace. Capture asks Windows for a 1 ms minimum update interval: left alone, Windows 11
+  24H2 delivers captured frames only every ~16.6 ms, whatever the game and monitor do.
 
-Frames never leave the GPU, and a frame is queued 1 ms before the vblank it goes out on.
+Frames never leave the GPU. A frame is queued 1 ms before the vblank it goes out on, or a quarter of a refresh
+early when DWM composes the output, so it makes that refresh's composition instead of the next one.
 
 ## FlyHigh engine
 

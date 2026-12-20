@@ -364,42 +364,67 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
     target: T,
     shared: Arc<Shared>,
 ) -> Result<CaptureControl<Receiver, anyhow::Error>> {
-    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+    // Windows 11 24H2 defaults a WGC session to a ~16.6 ms minimum update
+    // interval: capture is capped near 60 fps whatever the game and monitor
+    // do. Ask for 1 ms (the Chromium/OBS fix), falling back where the
+    // property does not exist yet.
+    let borderless = GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false);
+    if !borderless {
         crate::diagnostics::event(
             "info",
             "capture.border",
             None,
             "this Windows always draws the capture border",
         );
-    } else {
-        match start_capture_with(
-            target.clone(),
-            shared.clone(),
+    }
+    let borders = if borderless {
+        [
             DrawBorderSettings::WithoutBorder,
-        ) {
-            Ok(control) => return Ok(control),
-            Err(error) => crate::diagnostics::event(
-                "warn",
-                "capture.border",
-                None,
-                format!("capturing with the border, hiding it failed: {error:#}"),
-            ),
+            DrawBorderSettings::Default,
+        ]
+    } else {
+        [DrawBorderSettings::Default, DrawBorderSettings::Default]
+    };
+    let mut last = None;
+    for (attempt, border) in borders.into_iter().enumerate() {
+        for fast in [true, false] {
+            let interval = if fast {
+                MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1))
+            } else {
+                MinimumUpdateIntervalSettings::Default
+            };
+            match start_capture_with(target.clone(), shared.clone(), border, interval) {
+                Ok(control) => return Ok(control),
+                Err(error) => {
+                    crate::diagnostics::event(
+                        "warn",
+                        "capture.start_retry",
+                        None,
+                        format!("attempt {attempt}, fast interval {fast}: {error:#}"),
+                    );
+                    last = Some(error);
+                }
+            }
+            if attempt == 1 {
+                break;
+            }
         }
     }
-    start_capture_with(target, shared, DrawBorderSettings::Default)
+    Err(last.expect("capture was attempted"))
 }
 
 fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     target: T,
     shared: Arc<Shared>,
     border: DrawBorderSettings,
+    interval: MinimumUpdateIntervalSettings,
 ) -> Result<CaptureControl<Receiver, anyhow::Error>> {
     let settings = Settings::new(
         target,
         CursorCaptureSettings::WithoutCursor,
         border,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Default,
+        interval,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         shared,
@@ -417,6 +442,7 @@ pub(crate) struct Receiver {
     clock: SourceClock,
     shared: Arc<Shared>,
     staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
+    last_zones: Option<Instant>,
     last_frame: Option<Instant>,
     previous: Arc<[u8]>,
 }
@@ -439,6 +465,7 @@ impl GraphicsCaptureApiHandler for Receiver {
             clock: SourceClock::default(),
             shared: ctx.flags,
             staging: None,
+            last_zones: None,
             last_frame: None,
             previous: Arc::from([]),
         })
@@ -462,17 +489,6 @@ impl GraphicsCaptureApiHandler for Receiver {
             .zones
             .as_ref()
             .is_some_and(|o| o.enabled.load(std::sync::atomic::Ordering::Relaxed));
-        if observing && !self.gpu_failed {
-            if let Err(e) = self.observe_gpu(frame, now) {
-                self.shared
-                    .log("warn", "zones.gpu_fallback", format!("{e:#}"));
-                self.gpu_failed = true;
-                self.sampler = None;
-            }
-        } else if !observing {
-            self.sampler = None;
-            self.gpu_failed = false;
-        }
         let (width, height) = (frame.width(), frame.height());
         if self.gpu_path {
             let size = self.shared.render_size((width, height));
@@ -482,26 +498,34 @@ impl GraphicsCaptureApiHandler for Receiver {
             match self.accept_gpu(frame, (width, height), size, composed) {
                 Ok(accepted) => {
                     self.shared.readback_completed(now);
-                    self.note(
-                        match &accepted {
-                            Accepted::New(_) => "new",
-                            Accepted::Repeat => "same",
-                            Accepted::Aside => "aside",
-                            Accepted::Busy => "busy",
-                            Accepted::Waiting => "waiting",
-                        },
-                        composed,
-                        now,
-                    );
+                    let label = match &accepted {
+                        Accepted::New(_) => "new",
+                        Accepted::Repeat => "same",
+                        Accepted::Aside => "aside",
+                        Accepted::Busy => "busy",
+                        Accepted::Waiting => "waiting",
+                    };
+                    // The frame enters the pipeline before any side work
+                    // (crosshair search, zone sampling, recording): the WGC
+                    // pool holds one buffer, so every microsecond in this
+                    // callback delays the next frame's delivery.
+                    let mut new_frame = None;
                     match accepted {
                         Accepted::New(gpu) => {
-                            self.find_crosshair(frame, &gpu, now);
+                            new_frame = Some(gpu.clone());
                             self.shared
                                 .capture(size.0, size.1, composed, Pixels::Gpu(gpu));
                         }
                         Accepted::Repeat | Accepted::Aside => {}
                         Accepted::Busy => self.shared.capture_busy(),
                         Accepted::Waiting => self.shared.frames_wanted(),
+                    }
+                    if let Some(gpu) = &new_frame {
+                        self.find_crosshair(frame, gpu, now);
+                    }
+                    self.note(label, composed, now);
+                    if observing {
+                        self.observe_zones(frame, now);
                     }
                     if !(fall_back && self.gpu_failed) {
                         return Ok(());
@@ -608,6 +632,27 @@ impl Receiver {
                     .log("warn", "crosshair.failed", format!("{error:#}"));
                 self.crosshair_failed = true;
             }
+        }
+    }
+
+    fn observe_zones(&mut self, frame: &Frame<'_>, now: Instant) {
+        if self.gpu_failed {
+            return;
+        }
+        // Zone detection does not need every frame; sampling at display
+        // rate only queues GPU work ahead of the next capture copy.
+        if self
+            .last_zones
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(16))
+        {
+            return;
+        }
+        self.last_zones = Some(now);
+        if let Err(e) = self.observe_gpu(frame, now) {
+            self.shared
+                .log("warn", "zones.gpu_fallback", format!("{e:#}"));
+            self.gpu_failed = true;
+            self.sampler = None;
         }
     }
 

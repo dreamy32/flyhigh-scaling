@@ -87,7 +87,7 @@ fn only_pacer_settings_change_live() {
             ..auto
         },
         Generation {
-            max_factor: 4,
+            max_factor: 8,
             limit_to_display: false,
             ..auto
         },
@@ -241,12 +241,12 @@ fn an_executable_is_added_once() {
 }
 
 #[test]
-fn spread_is_auto_by_default_and_follows_polling() {
+fn spread_is_auto_by_default_and_half_the_interval() {
     let mut generation = Generation::default();
     assert_eq!(generation.spread, 0);
     assert_eq!(
         (generation.spread(true), generation.spread(false)),
-        (0.5, 1.0)
+        (0.5, 0.5)
     );
     generation.spread = 75;
     assert_eq!(
@@ -287,13 +287,19 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
         assert_eq!(Preset::of(&generation), None);
         preset.apply(&mut generation);
         assert_eq!(Preset::of(&generation), Some(preset), "{preset:?}");
+        // Camera warp survives presets; only Lowest latency pins content.
+        assert!(generation.camera_warp);
         assert_eq!(
-            (generation.content, generation.camera_warp),
-            (Content::Auto, false)
+            generation.content,
+            if preset == Preset::LowestLatency {
+                Content::Game
+            } else {
+                Content::Auto
+            }
         );
         assert_eq!((generation.warp_fov, generation.fps), (120, 90));
         let changes: [(&str, fn(&mut Generation)); 16] = [
-            ("content", |g| g.content = Content::Game),
+            ("content", |g| g.content = Content::Video),
             ("model", |g| g.model = Model::First),
             ("render scale", |g| g.render_scale = 50),
             ("rate", |g| g.rate = OutputRate::Display),
@@ -303,7 +309,7 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
             ("repair", |g| g.repair = Repair::Strong),
             ("gpu priority", |g| g.gpu_priority = GpuPriority::High),
             ("cap", |g| g.limit_to_display = false),
-            ("spread", |g| g.spread = 25),
+            ("spread", |g| g.spread = 75),
             ("even pacing", |g| g.even_pacing = !g.even_pacing),
             ("static frames", |g| g.static_frames = 16),
             ("static", |g| g.keep_static = false),
@@ -328,7 +334,7 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
     };
     assert_eq!(
         set(Preset::LowestLatency),
-        (Quality::Fast, OutputRate::Multiplier, 50, false)
+        (Quality::Fast, OutputRate::Multiplier, 25, false)
     );
     assert_eq!(
         set(Preset::Balanced),
@@ -419,4 +425,3 @@ fn an_applications_own_settings_replace_settings_one_by_one() -> Result<()> {
     );
     Ok(())
 }
-

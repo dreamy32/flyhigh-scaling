@@ -31,6 +31,7 @@ pub(crate) struct Outputs {
     engine_fence: Fence,
     fence: ID3D11Fence,
     done: Owned<HANDLE>,
+    waiter: Option<Arc<Waiter>>,
     value: u64,
 }
 
@@ -63,6 +64,7 @@ impl Outputs {
                 engine_fence,
                 fence,
                 done,
+                waiter: None,
                 value: 0,
             })
         }
@@ -88,6 +90,19 @@ impl Outputs {
     pub(crate) fn finish(&mut self) -> Result<()> {
         let mark = self.mark()?;
         self.wait(mark)
+    }
+
+    /// Signal and hand back a waiter instead of blocking: the caller can
+    /// keep the GPU queue fed and collect the cost when the fence lands.
+    pub(crate) fn finish_async(&mut self) -> Result<(Arc<Waiter>, u64)> {
+        let mark = self.mark()?;
+        if self.waiter.is_none() {
+            self.waiter = Some(Arc::new(Waiter {
+                fence: self.fence.clone(),
+                done: unsafe { Owned::new(CreateEventW(None, false, false, PCWSTR::null())?) },
+            }));
+        }
+        Ok((self.waiter.clone().unwrap(), mark))
     }
 
     pub(crate) fn mark(&mut self) -> Result<u64> {
@@ -123,6 +138,10 @@ unsafe impl Send for Waiter {}
 impl Waiter {
     pub(crate) fn wait(&self, mark: u64) -> Result<()> {
         wait(&self.fence, &self.done, mark)
+    }
+
+    pub(crate) fn done(&self, mark: u64) -> bool {
+        unsafe { self.fence.GetCompletedValue() >= mark }
     }
 }
 

@@ -360,6 +360,8 @@ pub(crate) fn run(
     };
     let mut painter: Option<hud::Painter> = None;
     let mut past_composition = false;
+    let mut composed_known = false;
+    let mut stats_every = 0_u32;
     let poll_setting = std::env::var("FLYHIGHSCALING_POLL");
     let polls = poll_setting.as_deref() != Ok("0");
     let always_polls = tearing && poll_setting.as_deref() == Ok("always");
@@ -457,9 +459,24 @@ pub(crate) fn run(
             let period = vblank
                 .period()
                 .map_or(period, |measured| measured.min(period));
-            let lead = (PRESENT_LEAD + shared.warp_lead())
+            // Direct flip wants the frame just before vblank. A composed
+            // frame presented 1 ms before vblank misses DWM's sampling for
+            // that refresh and shows a whole period later, so composed
+            // output presents a quarter period early instead.
+            let base_lead = if composed_known {
+                (period / 4).max(PRESENT_LEAD)
+            } else {
+                PRESENT_LEAD
+            };
+            let lead = (base_lead + shared.warp_lead())
                 .min(period.saturating_sub(Duration::from_micros(500)));
-            timer.sleep(period.saturating_sub(lead));
+            // Sleep to an absolute deadline: a relative period sleep after
+            // WaitForVBlank returns late shifts every present past vblank.
+            let deadline = vblank.last().map(|at| at + period.saturating_sub(lead));
+            match deadline {
+                Some(at) => timer.sleep(at.saturating_duration_since(Instant::now())),
+                None => timer.sleep(period.saturating_sub(lead)),
+            }
         } else {
             timer.wait(period);
         }
@@ -515,15 +532,27 @@ pub(crate) fn run(
                     shared.presented(generated, fresh, frame.arrived, draw_started);
                 }
                 if let Presenter::Flip(flip) = &presenter {
-                    if let Some(lag) = flip.display_lag() {
-                        shared.displayed(lag);
-                    }
-                    let mode = flip.presentation_mode();
-                    way.mode = mode.or(way.mode);
-                    past_composition = matches!(mode, Some(1 | 2));
-                    if let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
-                        *count += 1;
-                        shared.shown_by(mode.unwrap_or_default() as usize);
+                    // Frame statistics are two DXGI calls plus locks on the
+                    // present thread; sample them when something reads the
+                    // numbers, and periodically otherwise to notice the
+                    // composition mode changing.
+                    stats_every += 1;
+                    let wanted = debug.load(Ordering::Relaxed)
+                        || COUNTER.load(Ordering::Relaxed)
+                        || shared.recorder().is_some()
+                        || stats_every % 30 == 0;
+                    if wanted {
+                        if let Some(lag) = flip.display_lag() {
+                            shared.displayed(lag);
+                        }
+                        let mode = flip.presentation_mode();
+                        way.mode = mode.or(way.mode);
+                        past_composition = matches!(mode, Some(1 | 2));
+                        composed_known = mode == Some(0);
+                        if let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
+                            *count += 1;
+                            shared.shown_by(mode.unwrap_or_default() as usize);
+                        }
                     }
                 }
             }
@@ -532,71 +561,65 @@ pub(crate) fn run(
         }
 
         if now >= next_log {
-            let logging = Instant::now();
             let status = shared.playback_status();
             if status != last_status || now >= next_sample {
-                let (fps, timings, gaps) = shared.diagnostics();
-                let [composed, plane, direct] = ways;
-                shared.log(
-                    "info",
-                    if status != last_status {
-                        "playback.changed"
-                    } else {
-                        "playback.sample"
-                    },
-                    format!(
-                        "{status}; {hz} Hz; {fps}; {timings}; {gaps}; \
-                         screen: composed {composed} · plane {plane} · direct {direct}"
-                    ),
-                );
-                if composed > plane + direct {
-                    let (window, id) = (handle.0 as isize, shared.id());
-                    let _ = std::thread::Builder::new()
-                        .name("windows-above".into())
-                        .spawn(move || {
-                            let above = windows_above(HWND(window as _), bounds).join(", ");
-                            crate::diagnostics::event("info", "present.composed", Some(id), above);
-                        });
-                }
+                // Diagnostics sort and format under locks and call into the
+                // engine for a JSON report: none of that belongs on the
+                // present thread between vblank slots.
+                let (shared, ways, debug) = (shared.clone(), ways, debug.load(Ordering::Relaxed));
+                let (window, changed) = (handle.0 as isize, status != last_status);
                 ways = [0; 3];
-                if let Some(line) = shared.pacer_report().as_deref().and_then(pacer_summary) {
-                    shared.log("info", "pacer.sample", line);
-                    let shared = shared.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("latency-log".into())
-                        .spawn(move || shared.log("info", "latency.sample", shared.latency()));
-                }
-                if debug.load(Ordering::Relaxed) || shared.recorder().is_some() {
-                    if let Some(report) = shared.pacer_report() {
-                        shared.log("info", "pacer.report", report);
-                    }
-                    if let Some(observer) = &shared.zones
-                        && let Some(report) = observer.report()
-                    {
-                        let zones = report
-                            .zones
-                            .iter()
-                            .map(|z| format!("{:?} @ {:.1}", z.rect, z.changes_hz))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        shared.log("info", "zones.sample", format!(
-                            "grid={COLS}x{ROWS} samples_hz={:.1} gpu={} ring_full={} observer_missed={} missing_pts={} pts_behind={} zones=[{zones}]",
-                            report.sampled_hz, report.gpu, observer.gpu_drops.load(Ordering::Relaxed), observer.missed.load(Ordering::Relaxed), observer.missing_pts.load(Ordering::Relaxed), observer.behind.load(Ordering::Relaxed)
-                        ));
-                    }
-                }
+                let _ = std::thread::Builder::new()
+                    .name("present-log".into())
+                    .spawn(move || {
+                        let (fps, timings, gaps) = shared.diagnostics();
+                        let [composed, plane, direct] = ways;
+                        shared.log(
+                            "info",
+                            if changed {
+                                "playback.changed"
+                            } else {
+                                "playback.sample"
+                            },
+                            format!(
+                                "{status}; {hz} Hz; {fps}; {timings}; {gaps}; \
+                                 screen: composed {composed} · plane {plane} · direct {direct}"
+                            ),
+                        );
+                        if composed > plane + direct {
+                            let above = windows_above(HWND(window as _), bounds).join(", ");
+                            shared.log("info", "present.composed", above);
+                        }
+                        if let Some(line) =
+                            shared.pacer_report().as_deref().and_then(pacer_summary)
+                        {
+                            shared.log("info", "pacer.sample", line);
+                            shared.log("info", "latency.sample", shared.latency());
+                        }
+                        if debug || shared.recorder().is_some() {
+                            if let Some(report) = shared.pacer_report() {
+                                shared.log("info", "pacer.report", report);
+                            }
+                            if let Some(observer) = &shared.zones
+                                && let Some(report) = observer.report()
+                            {
+                                let zones = report
+                                    .zones
+                                    .iter()
+                                    .map(|z| format!("{:?} @ {:.1}", z.rect, z.changes_hz))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                shared.log("info", "zones.sample", format!(
+                                    "grid={COLS}x{ROWS} samples_hz={:.1} gpu={} ring_full={} observer_missed={} missing_pts={} pts_behind={} zones=[{zones}]",
+                                    report.sampled_hz, report.gpu, observer.gpu_drops.load(Ordering::Relaxed), observer.missed.load(Ordering::Relaxed), observer.missing_pts.load(Ordering::Relaxed), observer.behind.load(Ordering::Relaxed)
+                                ));
+                            }
+                        }
+                    });
                 last_status = status;
                 next_sample = now + Duration::from_secs(10);
             }
             next_log = now + Duration::from_millis(750);
-            let spent = logging.elapsed();
-            if spent > Duration::from_millis(1) {
-                shared.log(
-                    "warn",
-                    "present.slow_log",
-                    format!("{:.1} ms", spent.as_secs_f64() * 1000.0),
-                );
-            }
         }
         let full = debug.load(Ordering::Relaxed);
         let in_frame = matches!(presenter, Presenter::Flip(_));
@@ -770,14 +793,18 @@ fn open_window(
                 },
             )
         } else {
+            // No WS_EX_LAYERED: layered windows are composed by DWM and
+            // disqualify independent flip / hardware planes on many
+            // driver+Windows combinations, which costs a whole refresh.
+            // Click-through comes from WS_EX_TRANSPARENT + WM_NCHITTEST.
             #[cfg(test)]
-            let layered = if std::env::var("FLYHIGHSCALING_TEST_LAYERED").as_deref() == Ok("0") {
-                WINDOW_EX_STYLE(0)
-            } else {
+            let layered = if std::env::var("FLYHIGHSCALING_TEST_LAYERED").as_deref() == Ok("1") {
                 WS_EX_LAYERED
+            } else {
+                WINDOW_EX_STYLE(0)
             };
             #[cfg(not(test))]
-            let layered = WS_EX_LAYERED;
+            let layered = WINDOW_EX_STYLE(0);
             (
                 WS_POPUP,
                 surface
@@ -890,6 +917,8 @@ unsafe extern "system" fn window_proc(
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // HTTRANSPARENT: clicks fall through to the game.
+            WM_NCHITTEST => LRESULT(-1),
             _ => DefWindowProcW(window, message, wparam, lparam),
         }
     }

@@ -7,7 +7,7 @@ use windows::{
         Direct3D11::*,
         Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
     },
-    core::{PCSTR, s},
+    core::{Interface, PCSTR, s},
 };
 
 pub(super) struct Image {
@@ -89,6 +89,7 @@ pub(super) struct Painter {
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
     texture: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, (u32, u32))>,
+    targets: Vec<(usize, ID3D11RenderTargetView)>,
     uploaded: Option<u64>,
 }
 
@@ -149,6 +150,7 @@ impl Painter {
                 sampler: sampler.context("overlay sampler")?,
                 rasterizer: rasterizer.context("overlay rasterizer")?,
                 texture: None,
+                targets: Vec::new(),
                 uploaded: None,
             })
         }
@@ -213,10 +215,23 @@ impl Painter {
                 );
                 self.uploaded = Some(version);
             }
-            let mut target_view = None;
-            self.device
-                .CreateRenderTargetView(target, None, Some(&mut target_view))?;
-            let target_view = target_view.context("overlay target")?;
+            // Two backbuffers alternate; recreating the RTV every present
+            // is driver work inside the 1 ms lead.
+            let key = target.as_raw() as usize;
+            let target_view = match self.targets.iter().find(|(known, _)| *known == key) {
+                Some((_, view)) => view.clone(),
+                None => {
+                    let mut view = None;
+                    self.device
+                        .CreateRenderTargetView(target, None, Some(&mut view))?;
+                    let view = view.context("overlay target")?;
+                    if self.targets.len() >= 4 {
+                        self.targets.clear();
+                    }
+                    self.targets.push((key, view.clone()));
+                    view
+                }
+            };
             context.IASetInputLayout(None);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             context.VSSetShader(&self.vertex, None);

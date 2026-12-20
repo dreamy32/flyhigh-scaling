@@ -203,14 +203,17 @@ impl Panel {
         cx.spawn(async move |entity, cx| {
             let mut tick = 0_u32;
             loop {
-                clock.timer(Duration::from_millis(150)).await;
+                // 50 ms: hotkeys and focus-follow used to wait up to 150 ms.
+                // The expensive periodic work keeps its old cadence via the
+                // tick multiples below.
+                clock.timer(Duration::from_millis(50)).await;
                 tick = tick.wrapping_add(1);
                 let alive = entity.update(cx, |panel, cx| {
-                    if tick.is_multiple_of(13) && panel.page == Page::Sources {
+                    if tick.is_multiple_of(39) && panel.page == Page::Sources {
                         panel.app.refresh();
                         cx.notify();
                     }
-                    if tick.is_multiple_of(7) {
+                    if tick.is_multiple_of(21) {
                         panel.ease_live_cost();
                         if panel.page == Page::Settings
                             && panel.settings_tab == settings::SettingsTab::Generation
@@ -218,7 +221,7 @@ impl Panel {
                             cx.notify();
                         }
                     }
-                    if tick.is_multiple_of(13) {
+                    if tick.is_multiple_of(39) {
                         panel.learn_costs();
                         panel.measure_costs(cx);
                         panel.update_auto_scale();
@@ -227,15 +230,19 @@ impl Panel {
                     if crate::recording::news() {
                         cx.notify();
                     }
-                    for action in panel.app.hotkeys.pressed() {
+                    let actions = panel.app.hotkeys.pressed();
+                    let acted = !actions.is_empty();
+                    for action in actions {
                         panel.hotkey(action, cx);
                     }
-                    crate::tray::set_running(panel.running());
+                    if tick.is_multiple_of(3) {
+                        crate::tray::set_running(panel.running());
+                    }
                     let enabled = panel.app.active();
                     if enabled || panel.was_enabled {
                         panel.app.reconcile();
                     }
-                    if enabled || panel.was_enabled {
+                    if acted || (tick.is_multiple_of(3) && (enabled || panel.was_enabled)) {
                         cx.notify();
                     }
                     panel.was_enabled = enabled;

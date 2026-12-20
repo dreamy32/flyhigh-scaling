@@ -180,6 +180,12 @@ impl Flip {
                     let _ = self
                         .factory
                         .MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+                    // DXGI queues up to 3 frames by default; one is enough
+                    // and keeps Present from hiding a frame of latency.
+                    if let Ok(dxgi) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice1>()
+                    {
+                        let _ = dxgi.SetMaximumFrameLatency(1);
+                    }
                     self.swapchain = Some((swapchain, size));
                 }
             }
@@ -365,9 +371,18 @@ impl VBlank {
         waited
     }
 
+    pub(super) fn last(&self) -> Option<std::time::Instant> {
+        self.last
+    }
+
     pub(super) fn period(&self) -> Option<std::time::Duration> {
-        (self.intervals.len() >= INTERVALS / 2)
-            .then(|| self.intervals.iter().min().copied())
-            .flatten()
+        if self.intervals.len() < INTERVALS / 2 {
+            return None;
+        }
+        // Median, not minimum: the minimum is biased low by wake jitter and
+        // makes every present slot earlier than it needs to be.
+        let mut sorted: Vec<_> = self.intervals.iter().copied().collect();
+        sorted.sort_unstable();
+        Some(sorted[sorted.len() / 2])
     }
 }

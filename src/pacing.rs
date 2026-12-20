@@ -18,7 +18,7 @@ const HELD_FRAME: u32 = 2;
 const KEEP_AGE: Duration = Duration::from_millis(400);
 
 const SLOW_MS: std::ops::Range<f64> = 18.5..20.5;
-const SLOW_SPREAD: f64 = 0.75;
+const SLOW_SPREAD: f64 = 0.5;
 
 type Place = (u32, f32);
 

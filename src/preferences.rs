@@ -264,6 +264,9 @@ impl Preset {
             max_factor: generation.max_factor,
             factor: generation.factor,
             fps: generation.fps,
+            // Camera warp is a per-game feel choice (and needs the game's FOV),
+            // not part of a quality preset: never silently switch it off.
+            camera_warp: generation.camera_warp,
             warp_fov: generation.warp_fov,
             mouse_path: generation.mouse_path,
             ..defaults
@@ -273,7 +276,12 @@ impl Preset {
                 generation.quality = Quality::Fast;
                 generation.rate = OutputRate::Multiplier;
                 generation.factor = 2;
-                generation.spread = 50;
+                generation.spread = 25;
+                generation.content = Content::Game;
+                generation.gpu_priority = GpuPriority::Realtime;
+                generation.render_scale = 0;
+                // Camera warp stays as the user set it: it is experimental
+                // and must never be switched on by a preset or a default.
             }
             Self::Default => generation.max_factor = defaults.max_factor,
             Self::Balanced | Self::MaximumQuality => {
@@ -282,6 +290,9 @@ impl Preset {
                 } else {
                     Quality::Maximum
                 };
+                if self == Self::MaximumQuality {
+                    generation.render_scale = 100;
+                }
                 generation.max_factor = 8;
                 generation.spread = 100;
                 generation.even_pacing = true;
@@ -330,7 +341,7 @@ impl Default for Generation {
     fn default() -> Self {
         Self {
             rate: OutputRate::Auto,
-            max_factor: 8,
+            max_factor: 4,
             factor: 2,
             fps: 144,
             content: Content::Auto,
@@ -344,7 +355,7 @@ impl Default for Generation {
             even_pacing: false,
             gpu_priority: GpuPriority::Auto,
             protect_crosshair: true,
-            render_scale: 100,
+            render_scale: 0,
             spread: 0,
             gpu_limit: 0,
             model: Model::Auto,
@@ -377,10 +388,13 @@ impl Generation {
             .clamp(1, *Self::FACTORS.end())
     }
     pub(crate) const FPS: [u32; 11] = [60, 90, 120, 144, 165, 180, 200, 240, 280, 360, 480];
-    pub(crate) fn spread(&self, polling: bool) -> f64 {
+    pub(crate) fn spread(&self, _polling: bool) -> f64 {
+        // Auto used to mean 1.0 unless the tearing/polling path was active,
+        // which held the real frame back for most of a source interval.
+        // Half the interval is the latency/smoothness point the engine's own
+        // measurements favour; Video still forces 1.0 in pacer options.
         match self.spread {
-            0 if polling => 0.5,
-            0 => 1.,
+            0 => 0.5,
             percent => f64::from(percent.clamp(25, 100)) / 100.,
         }
     }

@@ -235,9 +235,9 @@ impl FramePool {
 pub(crate) struct Frames {
     device: ID3D11Device,
     input: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, (u32, u32))>,
+    input_view: Option<(usize, ID3D11ShaderResourceView)>,
     previous: Option<Arc<GpuFrame>>,
     shader: ID3D11ComputeShader,
-    checker: ID3D11ComputeShader,
     sampler: ID3D11SamplerState,
     flag: ID3D11Buffer,
     flag_view: ID3D11UnorderedAccessView,
@@ -247,7 +247,6 @@ pub(crate) struct Frames {
 impl Frames {
     pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
         let bytecode = compare_shader(true)?;
-        let check = compare_shader(false)?;
         unsafe {
             let _ = device
                 .GetImmediateContext()?
@@ -255,8 +254,6 @@ impl Frames {
                 .SetMultithreadProtected(true);
             let mut shader = None;
             device.CreateComputeShader(bytecode, None, Some(&mut shader))?;
-            let mut checker = None;
-            device.CreateComputeShader(check, None, Some(&mut checker))?;
             let flag_desc = D3D11_BUFFER_DESC {
                 ByteWidth: 4 * ROWS as u32,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -305,9 +302,9 @@ impl Frames {
             Ok(Self {
                 device: device.clone(),
                 input: None,
+                input_view: None,
                 previous: None,
                 shader: shader.context("No comparison shader")?,
-                checker: checker.context("No comparison shader")?,
                 sampler: sampler.context("No capture sampler")?,
                 flag,
                 flag_view: flag_view.context("No comparison view")?,
@@ -331,10 +328,20 @@ impl Frames {
                 desc.Format
             );
             if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
+                // The WGC pool reuses one texture; recreating its SRV every
+                // frame is pure driver work in the capture callback.
+                let key = source.as_raw() as usize;
+                if let Some((known, view)) = &self.input_view
+                    && *known == key
+                {
+                    return Ok(view.clone());
+                }
                 let mut view = None;
                 self.device
                     .CreateShaderResourceView(source, None, Some(&mut view))?;
-                return view.context("No capture view");
+                let view = view.context("No capture view")?;
+                self.input_view = Some((key, view.clone()));
+                return Ok(view);
             }
             if self.input.as_ref().is_none_or(|input| input.2 != size) {
                 crate::diagnostics::event(
@@ -380,41 +387,6 @@ impl Frames {
         }
     }
 
-    fn changed(
-        &mut self,
-        context: &ID3D11DeviceContext,
-        source: &ID3D11Texture2D,
-        source_size: (u32, u32),
-        size: (u32, u32),
-    ) -> Result<Changed> {
-        let Some(previous) = self.previous.as_ref().map(|previous| previous.view.clone()) else {
-            return Ok([u32::MAX; ROWS]);
-        };
-        let input = self.input(context, source, source_size)?;
-        unsafe {
-            context.ClearUnorderedAccessViewUint(&self.flag_view, &[0; 4]);
-            context.CSSetShader(&self.checker, None);
-            context.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            context.CSSetShaderResources(0, Some(&[Some(input), Some(previous)]));
-            context.CSSetUnorderedAccessViews(
-                1,
-                1,
-                Some([Some(self.flag_view.clone())].as_ptr()),
-                None,
-            );
-            context.Dispatch(size.0.div_ceil(16), size.1.div_ceil(16), 1);
-            context.CSSetShaderResources(0, Some(&[None, None]));
-            context.CSSetUnorderedAccessViews(1, 1, Some([None].as_ptr()), None);
-            context.CSSetShader(None, None);
-            context.CopyResource(&self.flag_read, &self.flag);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&self.flag_read, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let changed = *mapped.pData.cast::<Changed>();
-            context.Unmap(&self.flag_read, 0);
-            Ok(changed)
-        }
-    }
-
     pub(crate) fn accept(
         &mut self,
         context: &ID3D11DeviceContext,
@@ -434,14 +406,11 @@ impl Frames {
         let frame = match pool.take(&self.device, size) {
             Ok(frame) => frame,
             Err(Accepted::Busy) => {
-                let changed = self.changed(context, source, source_size, size)?;
-                return Ok(if changed == [0; ROWS] {
-                    Accepted::Repeat
-                } else if !counts(&changed) {
-                    Accepted::Aside
-                } else {
-                    Accepted::Busy
-                });
+                // Do not pay a full-frame dispatch plus a blocking readback
+                // to classify a frame that is about to be dropped; under
+                // load that stall delays the next frame too.
+                let _ = counts;
+                return Ok(Accepted::Busy);
             }
             Err(accepted) => return Ok(accepted),
         };

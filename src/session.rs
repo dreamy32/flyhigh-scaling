@@ -13,7 +13,7 @@ use crate::{
     diagnostics,
     framegen::{EngineInstallation, Held, PacerOptions, Request, Runtime, Stream, Warm},
     gpu_frames::{FramePool, GpuFrame},
-    gpu_outputs::Outputs,
+    gpu_outputs::{Outputs, Waiter},
     pacing::{Playback, host_ms},
     preferences::{Content, Generation, GpuPriority, OutputRate},
     present,
@@ -219,6 +219,7 @@ struct State {
     playback: Option<Playback>,
     anchor: Option<Instant>,
     pacing: Generation,
+    game: bool,
     warp_only: bool,
     pushed: Option<Picture>,
     generated: u64,
@@ -354,7 +355,7 @@ fn tests_warp_sample(mouse_read: Instant, pixels: &Pixels) {
     }
 }
 
-const WARP_WAIT: Duration = Duration::from_millis(4);
+const WARP_WAIT: Duration = Duration::from_micros(500);
 const WARP_LEAD_MAX: Duration = Duration::from_millis(6);
 const WARP_RECENT: usize = 120;
 const WARP_MARGIN_MS: f64 = 0.25;
@@ -385,6 +386,7 @@ impl Shared {
         }
         let mut playback = Playback::new(pacer, content != Content::Game);
         playback.recorder = self.recorder.clone();
+        state.game = content == Content::Game;
         state.playback = Some(playback);
         state.cadence = (generation.even_pacing && content == Content::Game).then(Default::default);
         Ok(())
@@ -618,7 +620,11 @@ impl Shared {
             pixels,
             held: None,
         };
-        if state.incoming.len() >= INCOMING {
+        // Games: latest frame wins. A depth-2 FIFO under overload makes
+        // every frame exactly one source interval staler, forever; video
+        // keeps the queue for an even pace.
+        let capacity = if state.game { 1 } else { INCOMING };
+        while state.incoming.len() >= capacity {
             state.incoming.pop_front();
             state.dropped += 1;
             state.metrics.busy += 1;
@@ -1021,6 +1027,10 @@ impl Shared {
     fn release_stream(&self) {
         let _gpu = GENERATION.lock();
         *self.side.lock().unwrap() = Side::default();
+        if let Some(runtime) = self.runtime.get() {
+            let _ = runtime.set_gpu_priority(false);
+        }
+        let _ = crate::gpu_priority::set(crate::gpu_priority::Class::Normal);
     }
 
     fn set_gpu_priority(&self, runtime: &Arc<Runtime>) {
@@ -1043,15 +1053,13 @@ impl Shared {
 
     fn apply_gpu_priority(&self, realtime: bool, why: &str) {
         use crate::gpu_priority::Class;
-        if realtime && let Some(runtime) = self.runtime.get() {
-            match runtime.set_gpu_priority(true) {
-                Ok(true) => {
-                    self.log("info", "gpu.priority", format!("Realtime (FlyHigh){why}"));
-                    return;
-                }
-                Ok(false) => self.log("warn", "gpu.priority_failed", "FlyHigh: not here"),
-                Err(error) => self.log("warn", "gpu.priority_failed", format!("{error:#}")),
-            }
+        // Both mechanisms, both directions: the engine class used to latch
+        // realtime forever, and capture/present kept whatever D3DKMT class
+        // an earlier session had set.
+        if let Some(runtime) = self.runtime.get()
+            && let Err(error) = runtime.set_gpu_priority(realtime)
+        {
+            self.log("warn", "gpu.priority_failed", format!("FlyHigh: {error:#}"));
         }
         let class = if realtime {
             Class::Realtime
@@ -1115,6 +1123,7 @@ impl Shared {
             held: VecDeque::new(),
             outputs_failed: false,
             calibration_read: Instant::now(),
+            pair_pending: VecDeque::new(),
         };
         while !self.stopped() {
             let (frame, requests, skipped) = {
@@ -1134,9 +1143,10 @@ impl Shared {
                     }
                     state = match release {
                         Some(at) => {
-                            drop(state);
-                            thread::sleep((at - now).min(Duration::from_millis(1)));
-                            self.state.lock().unwrap()
+                            self.work
+                                .wait_timeout(state, (at - now).min(Duration::from_millis(1)))
+                                .unwrap()
+                                .0
                         }
                         None => self.work.wait(state).unwrap(),
                     };
@@ -1172,6 +1182,7 @@ struct Worker<'a> {
     held: VecDeque<Pixels>,
     outputs_failed: bool,
     calibration_read: Instant,
+    pair_pending: VecDeque<(Arc<Waiter>, u64, Instant)>,
 }
 
 pub(crate) fn supported((width, height): (u32, u32)) -> bool {
@@ -1179,7 +1190,31 @@ pub(crate) fn supported((width, height): (u32, u32)) -> bool {
 }
 
 impl Worker<'_> {
+    /// Pair costs are collected when their fence lands instead of blocking
+    /// the worker (and the GENERATION lock, and warp) on every pair.
+    fn collect_pair_costs(&mut self) -> anyhow::Result<()> {
+        loop {
+            let ready = match self.pair_pending.front() {
+                Some((waiter, mark, _)) => waiter.done(*mark) || self.pair_pending.len() > 4,
+                None => break,
+            };
+            if !ready {
+                break;
+            }
+            let (waiter, mark, started) = self.pair_pending.pop_front().unwrap();
+            let _ = waiter.wait(mark);
+            let cost = started.elapsed();
+            let mut state = self.shared.state.lock().unwrap();
+            state.metrics.pair = cost;
+            if let Some(playback) = state.playback.as_mut() {
+                playback.pair_cost(Instant::now(), cost)?;
+            }
+        }
+        Ok(())
+    }
+
     fn source(&mut self, frame: Picture, pts: Instant, skipped: u32) -> anyhow::Result<()> {
+        self.collect_pair_costs()?;
         let size = (frame.width, frame.height);
         if !supported(size) {
             return Ok(());
@@ -1241,7 +1276,7 @@ impl Worker<'_> {
         };
         self.serve(requests)?;
 
-        let cost = {
+        let pending = {
             let _gpu = GENERATION.lock();
             let mut side = self.shared.side.lock().unwrap();
             if self.shared.generation().camera_warp
@@ -1254,14 +1289,17 @@ impl Worker<'_> {
                 .as_mut()
                 .unwrap()
                 .push(slot, host_ms(arrived), !wants_pair)?;
-            if wants_pair
-                && let Some(outputs) = side.outputs.as_mut()
-                && let Err(error) = outputs.finish()
-            {
-                self.shared
-                    .log("warn", "pair.wait_failed", format!("{error:#}"));
-            }
-            let cost = started.elapsed();
+            // Do not wait for the pair here: mids queue behind it on the GPU
+            // and present is fence-gated, so blocking only drains the
+            // pipeline and stalls warp behind the GENERATION lock.
+            let pending = if wants_pair {
+                side.outputs
+                    .as_mut()
+                    .and_then(|outputs| outputs.finish_async().ok())
+                    .map(|(waiter, mark)| (waiter, mark, started))
+            } else {
+                None
+            };
             if self.shared.generation().camera_warp
                 && self.calibration_read.elapsed() >= Duration::from_millis(250)
             {
@@ -1273,12 +1311,14 @@ impl Worker<'_> {
                 drop(side);
                 self.shared.state.lock().unwrap().metrics.calibration = calibration;
             }
-            cost
+            pending
         };
+        if let Some(pending) = pending {
+            self.pair_pending.push_back(pending);
+        }
         let mut state = self.shared.state.lock().unwrap();
         if wants_pair {
             state.metrics.pairs.record(Instant::now());
-            state.metrics.pair = cost;
         }
         if let Some(recorder) = &self.shared.recorder {
             recorder.note(Moment::Source {
@@ -1286,13 +1326,12 @@ impl Worker<'_> {
                 kind: class.map_or(0, |class| class.kind),
                 motion: class.map(|class| class.motion),
                 skipped,
-                pair_ms: wants_pair.then(|| cost.as_secs_f32() * 1000.),
+                pair_ms: None,
             });
         }
         if let Some(playback) = state.playback.as_mut() {
             playback.pushed(id);
             if wants_pair {
-                playback.pair_cost(Instant::now(), cost)?;
                 playback.pair_ready(Instant::now())?;
             }
         }
@@ -1539,6 +1578,7 @@ impl Worker<'_> {
     }
 
     fn serve(&mut self, requests: Vec<Request>) -> anyhow::Result<()> {
+        self.collect_pair_costs()?;
         let wanted: Vec<Request> = {
             let mut state = self.shared.state.lock().unwrap();
             let Some(playback) = state.playback.as_mut() else {
@@ -1576,6 +1616,18 @@ impl Worker<'_> {
             };
             let mut made = Vec::with_capacity(wanted.len());
             for request in &wanted {
+                // A newer source frame may have landed while this batch was
+                // being served; generating expired mids only delays its pair.
+                let expired = {
+                    let state = self.shared.state.lock().unwrap();
+                    state.playback.as_ref().is_some_and(|playback| {
+                        host_ms(Instant::now()) > playback.deadline(request)
+                    })
+                };
+                if expired {
+                    made.push(Made::Done(None, Duration::ZERO));
+                    continue;
+                }
                 let queued = match self.queue(&mut side, request.t) {
                     Ok(queued) => queued,
                     Err(error) => {
@@ -1713,10 +1765,20 @@ fn pacer_options(
     };
     options.max_factor = generation.max_factor;
     options.factor = generation.factor;
-    options.queue_capacity = (3 * generation.factor_ceiling()).max(24);
+    if content == Content::Game {
+        // The engine default delay floor is 60 ms; low_latency is meant to
+        // bypass it, but pin it so the schedule can never add it back.
+        options.delay_floor_ms = 0.;
+        options.queue_capacity = (generation.factor_ceiling() + 2).max(6);
+    } else {
+        options.queue_capacity = (3 * generation.factor_ceiling()).max(24);
+    }
     options.target_fps = f64::from(generation.fps);
     options.limit_to_display = u32::from(generation.limit_to_display);
     options.compute_budget = match generation.gpu_limit {
+        // 90% of the GPU for generation starves the game, lengthens the
+        // source interval and feeds back into more delay.
+        0 if content == Content::Game => 0.6,
         0 => FLYHIGH_COMPUTE_BUDGET,
         percent => f64::from(percent) / 100.,
     };
@@ -1760,7 +1822,9 @@ impl Session {
                 ..State::default()
             }),
             target: Some(target),
-            plays_video: crate::capture::plays_video(target),
+            // A browser filling the monitor is a game, not a video: the
+            // video path would add a whole frame of lookahead.
+            plays_video: crate::capture::plays_video(target) && !target.fills_monitor(),
             started: Some(Instant::now()),
             trace_folder: std::env::var_os("FLYHIGHSCALING_PACER_TRACE").map(Into::into),
             recorder: Recorder::start().map(Arc::new),
@@ -1798,9 +1862,9 @@ impl Session {
             let generator = thread::spawn(move || {
                 unsafe {
                     use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                     };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 }
                 if let Err(error) = worker.interpolate(&engine) {
                     worker.fail("engine.failed", format!("{error:#}"));

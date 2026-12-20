@@ -32,24 +32,25 @@ window instead.
 | | Default | Lowest latency | Balanced | Maximum quality |
 |---|---|---|---|---|
 | Quality | Normal | Fast | Normal | Maximum |
-| Output rate | Auto, up to x8 | Fixed x2 | Auto, up to x8 | Auto, up to x8 |
-| Spread | Auto | 50 % | 100 % | 100 % |
+| Output rate | Auto, up to x4 | Fixed x2 | Auto, up to x8 | Auto, up to x8 |
+| Spread | Auto (50 %) | 25 % | 100 % | 100 % |
 | Even frame pacing | Off | Off | On | On |
 
-Changing anything by hand turns the preset into **Custom**.
+Changing anything by hand turns the preset into **Custom**. **Camera warp** is not part of a preset:
+it stays as you set it, and it is off unless you turn it on.
 
 | Setting | What it does |
 |---|---|
 | **Output rate** | **Auto**: as many frames as your GPU can make, up to **Up to** (x2–x32). **Fixed**: always the chosen multiplier. **Refresh rate**: the monitor's rate. **FPS**: a target frame rate. **Warp only**: no new frames, see [Camera warp](#camera-warp-experimental). |
 | **Quality** | **Fast**: the light FlyHighFG2s model on a third of the frame's lines. **Normal**: FlyHighFG2 on 480 lines. **Maximum**: motion is searched on a larger picture when the GPU has time for it. |
 | **Render scale** | The size new frames are made at: **Auto**, 100, 75 or 50 % of the source. Auto picks the largest size that fits and follows the real cost while you play. |
-| **Content** | **Game**: the lowest delay. **Video**: one frame of lookahead for an even pace. **Anime**: Video, plus re-timing of animation drawn on twos and threes. **Auto**: Video in browsers and video players, Game everywhere else. |
+| **Content** | **Game**: the lowest delay. **Video**: one frame of lookahead for an even pace. **Anime**: Video, plus re-timing of animation drawn on twos and threes. **Auto**: Video in browsers and video players, Game everywhere else and whenever a browser fills the monitor. |
 | **Model** | **FlyHighFG2**: the best picture. **FlyHighFG2s**: three times smaller, for weaker GPUs. **FlyHighFG**: the previous model. **Auto**: FlyHighFG2, or FlyHighFG2s where FlyHighFG2 does not fit. |
 | **Blending** | Games: what a new frame shows where its two source frames disagree. **Regions**, **Pixels** or **Soft**. |
 | **Motion path** | Games: **Curved** keeps the acceleration of the previous frames, **Straight** moves at one speed, **Auto** goes straight in fast mouse turns while Camera warp is on. |
 | **Pattern repair** | Fixes repeating patterns such as fences and window grids. Off by default. |
 | **GPU priority** | **Realtime** puts generation ahead of everything on the GPU, **High** ahead of ordinary programs, **Auto** switches to Realtime while another program keeps the GPU busy. |
-| **Spread** | Games: how much of a frame's time its new frames take. Lower shows the game's own frame sooner. |
+| **Spread** | Games: how much of a frame's time its new frames take. Lower shows the game's own frame sooner. **Auto** is 50 % for games. |
 | **Cap at refresh rate** | No more frames than the monitor can show. |
 | **Even frame pacing** | Frames wait up to one refresh so they go out at an even rhythm. |
 | **Protect static UI** | A HUD, logos and subtitles that stand still are not interpolated. |

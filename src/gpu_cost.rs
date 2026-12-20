@@ -81,7 +81,7 @@ pub(crate) fn auto_scale(full: Cost, fps: f32) -> u32 {
 }
 
 pub(crate) fn auto_scale_live(cost: Cost, percent: u32, fps: f32) -> u32 {
-    let fps = fps.min(60.);
+    let fps = fps.min(120.);
     let full = from_scale(cost, percent);
     let fits = auto_scale_within(full, fps, AUTO_SHARE);
     if fits >= percent {
