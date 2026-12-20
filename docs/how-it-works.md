@@ -6,7 +6,7 @@
 Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream (Vulkan) ──► shared D3D11 texture
                                                          ▲            ▲                            │
                                          FhPacer: ticks from vblank   camera warp ◄── Raw Input   ▼
-                                                                                  DirectComposition overlay
+                                                                                  flip-model overlay
 ```
 
 - **Capture.** Each frame is copied into a texture FlyHigh reads directly. Repeated frames are found by comparing the

@@ -36,6 +36,9 @@ window instead.
 | Output rate | Auto, up to x4 | Fixed x2 | Auto, up to x8 | Auto, up to x8 |
 | Spread | Auto (50 %) | 25 % | 100 % | 100 % |
 | Even frame pacing | Off | Off | On | On |
+| Content | Auto | Game | Auto | Auto |
+| GPU priority | Auto | Realtime | Auto | Auto |
+| Render scale | Auto | Auto | Auto | 100 % |
 
 Changing anything by hand turns the preset into **Custom**. **Camera warp** is not part of a preset:
 it stays as you set it, and it is off unless you turn it on.
