@@ -133,6 +133,7 @@ impl Flip {
             None => None,
         };
         if let Some((_, context)) = self.device.take() {
+            self.painter = None;
             self.swapchain = None;
             self.media = None;
             self.presents.clear();
@@ -166,6 +167,11 @@ impl Flip {
         unsafe {
             match &self.swapchain {
                 Some((swapchain, current)) if *current != size => {
+                    if let Some(painter) = self.painter.as_mut() {
+                        painter.release_targets();
+                    }
+                    self.presents.clear();
+                    self.last_reported = None;
                     swapchain.ResizeBuffers(
                         2,
                         size.0,

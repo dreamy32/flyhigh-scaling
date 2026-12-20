@@ -156,6 +156,13 @@ impl Painter {
         }
     }
 
+    /// Drop cached backbuffer views. DXGI requires every reference
+    /// to the buffers released before ResizeBuffers, and the cache
+    /// otherwise holds both of them across a size change.
+    pub(super) fn release_targets(&mut self) {
+        self.targets.clear();
+    }
+
     pub(super) fn device(&self) -> &ID3D11Device {
         &self.device
     }
