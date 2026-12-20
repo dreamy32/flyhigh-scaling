@@ -39,7 +39,7 @@ use crate::{
 };
 
 struct ZonePanel {
-    report: Option<Report>,
+    report: Option<Arc<Report>>,
     ring_drops: u64,
     worker_drops: u64,
     missing_pts: u64,

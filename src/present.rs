@@ -360,6 +360,10 @@ pub(crate) fn run(
     };
     let mut painter: Option<hud::Painter> = None;
     let mut past_composition = false;
+    // Hysteresis streaks: a single direct-flip sample (or a single
+    // composed one) must not flip the pacing mode back and forth.
+    let mut past_streak = 0_u32;
+    let mut composed_streak = 0_u32;
     let mut composed_known = false;
     let mut stats_every = 0_u32;
     let poll_setting = std::env::var("FLYHIGHSCALING_POLL");
@@ -532,28 +536,49 @@ pub(crate) fn run(
                     shared.presented(generated, fresh, frame.arrived, draw_started);
                 }
                 if let Presenter::Flip(flip) = &presenter {
-                    // Frame statistics are two DXGI calls plus locks on the
-                    // present thread; sample them when something reads the
-                    // numbers, and periodically otherwise to notice the
-                    // composition mode changing.
+                    // Frame statistics are DXGI calls plus locks on the
+                    // present thread; sample display lag when something
+                    // reads the numbers, and periodically otherwise.
                     stats_every += 1;
                     let wanted = debug.load(Ordering::Relaxed)
                         || COUNTER.load(Ordering::Relaxed)
                         || shared.recorder().is_some()
                         || stats_every % 30 == 0;
-                    if wanted {
-                        if let Some(lag) = flip.display_lag() {
+                    // With tearing the composition mode decides polling,
+                    // so sample it on every present; display lag keeps
+                    // the cheaper cadence.
+                    if wanted || tearing {
+                        if wanted && let Some(lag) = flip.display_lag() {
                             shared.displayed(lag);
                         }
                         let mode = flip.presentation_mode();
                         way.mode = mode.or(way.mode);
-                        past_composition = matches!(mode, Some(1 | 2));
+                        match mode {
+                            Some(1 | 2) => {
+                                past_streak += 1;
+                                composed_streak = 0;
+                                if past_streak >= 3 {
+                                    past_composition = true;
+                                }
+                            }
+                            Some(0) => {
+                                composed_streak += 1;
+                                past_streak = 0;
+                                if composed_streak >= 3 {
+                                    past_composition = false;
+                                }
+                            }
+                            _ => {
+                                past_streak = 0;
+                                composed_streak = 0;
+                            }
+                        }
                         // A transient unknown mode must not drop the lead
                         // back to the direct-flip timing for a refresh.
                         if let Some(mode) = mode {
                             composed_known = mode == 0;
                         }
-                        if let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
+                        if wanted && let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
                             *count += 1;
                             shared.shown_by(mode.unwrap_or_default() as usize);
                         }

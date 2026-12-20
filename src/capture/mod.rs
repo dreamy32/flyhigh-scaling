@@ -742,11 +742,15 @@ fn composition_time(frame: &Frame<'_>, now: Instant) -> Instant {
     let Ok(composed) = frame.timestamp() else {
         return now;
     };
-    let (mut counter, mut frequency) = (0_i64, 0_i64);
-    let counted = unsafe {
-        QueryPerformanceCounter(&mut counter).is_ok()
-            && QueryPerformanceFrequency(&mut frequency).is_ok()
-    };
+    // The QPC frequency never changes; query it once instead of per frame.
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut frequency = 0_i64;
+        let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+        frequency
+    });
+    let mut counter = 0_i64;
+    let counted = unsafe { QueryPerformanceCounter(&mut counter).is_ok() };
     if !counted || frequency <= 0 {
         return now;
     }

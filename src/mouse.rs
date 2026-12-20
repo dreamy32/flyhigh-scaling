@@ -74,11 +74,20 @@ pub(crate) fn listen() -> Result<()> {
 
 pub(crate) fn since(after: u64) -> (Vec<Motion>, u64) {
     let hub = HUB.lock().unwrap();
-    let motion = hub
-        .events
-        .iter()
-        .filter(|(sequence, _)| *sequence > after)
-        .map(|(_, motion)| *motion)
+    // Sequences only grow, so the 3 s buffer is ordered: binary-search the
+    // first unconsumed event instead of filtering the whole buffer (up to
+    // thousands of events at high polling rates) on every drain.
+    let (mut low, mut high) = (0, hub.events.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if hub.events[middle].0 <= after {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let motion = (low..hub.events.len())
+        .map(|index| hub.events[index].1)
         .collect();
     (motion, hub.next - 1)
 }

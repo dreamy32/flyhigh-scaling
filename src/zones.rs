@@ -74,7 +74,7 @@ pub(crate) struct Observer {
     pub missing_pts: AtomicU64,
     pub gpu_drops: AtomicU64,
     pub behind: Arc<AtomicU64>,
-    report: Arc<Mutex<Option<Report>>>,
+    report: Arc<Mutex<Option<Arc<Report>>>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -102,7 +102,7 @@ impl Observer {
                     match detector.follows(&frame) {
                         Follows::Next => {
                             if let Some(result) = detector.observe(&frame) {
-                                *published.lock().unwrap() = Some(result);
+                                *published.lock().unwrap() = Some(Arc::new(result));
                             }
                         }
                         Follows::Behind => {
@@ -123,7 +123,7 @@ impl Observer {
                             detector = Detector::default();
                             *published.lock().unwrap() = None;
                             if let Some(result) = detector.observe(&frame) {
-                                *published.lock().unwrap() = Some(result);
+                                *published.lock().unwrap() = Some(Arc::new(result));
                             }
                         }
                     }
@@ -178,7 +178,10 @@ impl Observer {
         }
     }
 
-    pub fn report(&self) -> Option<Report> {
+    pub fn report(&self) -> Option<Arc<Report>> {
+        // Called on every capture frame: hand out the shared report instead
+        // of cloning its zone Vec; a new Arc is made only when the detector
+        // publishes a new report.
         self.report
             .lock()
             .unwrap()

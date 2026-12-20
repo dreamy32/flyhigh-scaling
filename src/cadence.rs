@@ -41,32 +41,33 @@ impl Cadence {
         if self.frames.len() < WARM {
             return 0.0;
         }
-        let Some((period, residuals)) = self.fit() else {
+        let Some((period, mut residuals, count)) = self.fit() else {
             return 0.0;
         };
         self.period = Some(period);
-        let mut sorted = residuals.clone();
+        let own = residuals[count - 1];
+        // Sort the stack array in place; no per-frame allocation.
+        let sorted = &mut residuals[..count];
         sorted.sort_by(f64::total_cmp);
         let at = |share: f64| sorted[((sorted.len() - 1) as f64 * share).round() as usize];
         if at(ENVELOPE) - at(1.0 - ENVELOPE) > MAX_SPREAD_SHARE * period {
             return 0.0;
         }
-        let own = residuals[residuals.len() - 1];
         (at(ENVELOPE) - own).clamp(0.0, MAX_HOLD_MS.min(MAX_HOLD_SHARE * period))
     }
 
-    fn fit(&self) -> Option<(f64, Vec<f64>)> {
+    fn fit(&self) -> Option<(f64, [f64; WINDOW], usize)> {
         let (first_number, first_ms) = *self.frames.front()?;
-        let points: Vec<(f64, f64)> = self
-            .frames
-            .iter()
-            .map(|&(number, ms)| (number - first_number, ms - first_ms))
-            .collect();
-        let count = points.len() as f64;
-        let mean_x = points.iter().map(|p| p.0).sum::<f64>() / count;
-        let mean_y = points.iter().map(|p| p.1).sum::<f64>() / count;
+        let count = self.frames.len() as f64;
+        let (mut sum_x, mut sum_y) = (0.0, 0.0);
+        for &(number, ms) in &self.frames {
+            sum_x += number - first_number;
+            sum_y += ms - first_ms;
+        }
+        let (mean_x, mean_y) = (sum_x / count, sum_y / count);
         let (mut xx, mut xy) = (0.0, 0.0);
-        for &(x, y) in &points {
+        for &(number, ms) in &self.frames {
+            let (x, y) = (number - first_number, ms - first_ms);
             xx += (x - mean_x) * (x - mean_x);
             xy += (x - mean_x) * (y - mean_y);
         }
@@ -75,11 +76,11 @@ impl Cadence {
             return None;
         }
         let intercept = mean_y - period * mean_x;
-        let residuals = points
-            .iter()
-            .map(|&(x, y)| y - (intercept + period * x))
-            .collect();
-        Some((period, residuals))
+        let mut residuals = [0.0; WINDOW];
+        for (residual, &(number, ms)) in residuals.iter_mut().zip(&self.frames) {
+            *residual = (ms - first_ms) - (intercept + period * (number - first_number));
+        }
+        Some((period, residuals, self.frames.len()))
     }
 }
 

@@ -11,7 +11,7 @@ use windows::{
                 DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
                 DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory1,
-                IDXGIFactory2, IDXGIFactory5, IDXGIOutput, IDXGISwapChain1,
+                IDXGIFactory2, IDXGIFactory5, IDXGIOutput, IDXGISwapChain1, IDXGISwapChainMedia,
             },
         },
     },
@@ -31,6 +31,7 @@ pub(super) struct Flip {
     foreign: u32,
     factory: IDXGIFactory2,
     swapchain: Option<(IDXGISwapChain1, (u32, u32))>,
+    media: Option<IDXGISwapChainMedia>,
     tearing: bool,
     opened: Option<HashMap<u64, ID3D11Texture2D>>,
     recent: VecDeque<Picture>,
@@ -53,6 +54,7 @@ impl Flip {
                 foreign: 0,
                 factory,
                 swapchain: None,
+                media: None,
                 tearing,
                 opened: Some(HashMap::new()),
                 recent: VecDeque::new(),
@@ -87,8 +89,10 @@ impl Flip {
     }
 
     pub(super) fn presentation_mode(&self) -> Option<i32> {
-        use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS_MEDIA, IDXGISwapChainMedia};
-        let media: IDXGISwapChainMedia = self.swapchain.as_ref()?.0.cast().ok()?;
+        use windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS_MEDIA;
+        // The media interface is cast once when the swapchain is created,
+        // not on every sampled present.
+        let media = self.media.as_ref()?;
         let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();
         unsafe { media.GetFrameStatisticsMedia(&mut stats) }.ok()?;
         Some(stats.CompositionMode.0)
@@ -117,6 +121,7 @@ impl Flip {
         };
         if let Some((_, context)) = self.device.take() {
             self.swapchain = None;
+            self.media = None;
             unsafe {
                 context.ClearState();
                 context.Flush();
@@ -186,6 +191,7 @@ impl Flip {
                     {
                         let _ = dxgi.SetMaximumFrameLatency(1);
                     }
+                    self.media = swapchain.cast().ok();
                     self.swapchain = Some((swapchain, size));
                 }
             }
@@ -295,11 +301,17 @@ fn allows_tearing(factory: &IDXGIFactory2) -> bool {
 
 fn instant_from_qpc(counter: i64) -> Option<std::time::Instant> {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    // The QPC frequency never changes; query it once.
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut frequency = 0_i64;
+        let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+        frequency
+    });
     let now = std::time::Instant::now();
-    let (mut current, mut frequency) = (0_i64, 0_i64);
+    let mut current = 0_i64;
     unsafe {
         QueryPerformanceCounter(&mut current).ok()?;
-        QueryPerformanceFrequency(&mut frequency).ok()?;
     }
     let ago = current.checked_sub(counter)?;
     if frequency <= 0 || !(0..=frequency).contains(&ago) {
@@ -319,6 +331,10 @@ pub(super) struct VBlank {
     pub(super) monitor: Option<isize>,
     last: Option<std::time::Instant>,
     intervals: VecDeque<std::time::Duration>,
+    // The same intervals kept sorted, so period() reads the median in O(1)
+    // instead of allocating and sorting on every present. Maintained by
+    // insertion/removal as intervals arrive and age out.
+    sorted: Vec<std::time::Duration>,
 }
 
 impl VBlank {
@@ -346,6 +362,7 @@ impl VBlank {
             monitor,
             last: None,
             intervals: VecDeque::new(),
+            sorted: Vec::with_capacity(INTERVALS),
         }
     }
 
@@ -359,13 +376,21 @@ impl VBlank {
             Some(last) => {
                 let interval = now.saturating_duration_since(last);
                 if (MIN_REFRESH..=MAX_REFRESH).contains(&interval) {
-                    self.intervals.push_back(interval);
-                    if self.intervals.len() > INTERVALS {
-                        self.intervals.pop_front();
+                    if self.intervals.len() >= INTERVALS
+                        && let Some(old) = self.intervals.pop_front()
+                        && let Ok(at) = self.sorted.binary_search(&old)
+                    {
+                        self.sorted.remove(at);
                     }
+                    self.intervals.push_back(interval);
+                    let at = self.sorted.partition_point(|known| *known < interval);
+                    self.sorted.insert(at, interval);
                 }
             }
-            None if !waited => self.intervals.clear(),
+            None if !waited => {
+                self.intervals.clear();
+                self.sorted.clear();
+            }
             None => {}
         }
         waited
@@ -376,13 +401,11 @@ impl VBlank {
     }
 
     pub(super) fn period(&self) -> Option<std::time::Duration> {
-        if self.intervals.len() < INTERVALS / 2 {
+        if self.sorted.len() < INTERVALS / 2 {
             return None;
         }
         // Median, not minimum: the minimum is biased low by wake jitter and
         // makes every present slot earlier than it needs to be.
-        let mut sorted: Vec<_> = self.intervals.iter().copied().collect();
-        sorted.sort_unstable();
-        Some(sorted[sorted.len() / 2])
+        Some(self.sorted[self.sorted.len() / 2])
     }
 }

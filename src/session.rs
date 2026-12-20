@@ -174,6 +174,8 @@ struct Metrics {
     warped: Rate,
     warp: Smoothed,
     warp_recent: VecDeque<f64>,
+    warp_lead: Option<Duration>,
+    warp_lead_age: usize,
     warp_started: Option<Instant>,
     camera: Smoothed,
     warp_missed: u64,
@@ -359,6 +361,7 @@ fn tests_warp_sample(mouse_read: Instant, pixels: &Pixels) {
 const WARP_WAIT: Duration = Duration::from_micros(500);
 const WARP_LEAD_MAX: Duration = Duration::from_millis(6);
 const WARP_RECENT: usize = 120;
+const WARP_LEAD_EVERY: usize = 16;
 const WARP_MARGIN_MS: f64 = 0.25;
 
 #[derive(Clone, Copy, Default, Debug, serde::Deserialize)]
@@ -509,19 +512,27 @@ impl Shared {
                 },
                 (None, Pixels::Cpu(_)) => return Ok(None),
             };
+            // Take the output first and drain the mouse last, right before
+            // warp_into, so the motion the warp sees is as fresh as
+            // possible. Events not drained here stay in the hub with their
+            // timestamps and are fed by the next warp or source frame.
+            let Some((out, texture)) = (match (side.stream.as_mut(), side.outputs.as_mut()) {
+                (Some(stream), Some(outputs)) => outputs.take(stream)?,
+                _ => return Ok(None),
+            }) else {
+                return Ok(None);
+            };
             side.feed_mouse(target)?;
-            let (Some(stream), Some(outputs)) = (side.stream.as_mut(), side.outputs.as_mut())
-            else {
-                return Ok(None);
-            };
-            let Some((out, texture)) = outputs.take(stream)? else {
-                return Ok(None);
-            };
             mouse_read = Instant::now();
-            if !stream.warp_into(held, host_ms(mouse_read), out)? {
+            if !side
+                .stream
+                .as_mut()
+                .unwrap()
+                .warp_into(held, host_ms(mouse_read), out)?
+            {
                 return Ok(None);
             }
-            outputs.finish()?;
+            side.outputs.as_mut().unwrap().finish()?;
             let delivered = Some(Pixels::Gpu(texture));
             #[cfg(test)]
             if let Some(pixels) = &delivered {
@@ -541,6 +552,7 @@ impl Shared {
                 if metrics.warp_recent.len() > WARP_RECENT {
                     metrics.warp_recent.pop_front();
                 }
+                metrics.warp_lead_age += 1;
                 metrics.warp_started = Some(mouse_read);
                 drop(state);
                 crate::warp_dump::offer(frame, &pixels);
@@ -570,15 +582,24 @@ impl Shared {
     }
 
     pub(crate) fn warp_lead(&self) -> Duration {
-        let state = self.state.lock().unwrap();
-        let metrics = &state.metrics;
+        let mut state = self.state.lock().unwrap();
+        let metrics = &mut state.metrics;
         if metrics.warped.per_second(Instant::now()) <= 0.0 || metrics.warp_recent.is_empty() {
             return Duration::ZERO;
         }
-        let mut recent: Vec<f64> = metrics.warp_recent.iter().copied().collect();
-        recent.sort_by(f64::total_cmp);
-        let p95 = recent[(recent.len() * 95 / 100).min(recent.len() - 1)];
-        Duration::from_secs_f64((p95 + WARP_MARGIN_MS) / 1000.0).min(WARP_LEAD_MAX)
+        // Cache the p95: recomputing it allocated and sorted on every
+        // present, while a new warp sample lands almost every frame too.
+        // Refreshing every WARP_LEAD_EVERY samples keeps the lead current
+        // to within a few frames at a fraction of the cost.
+        if metrics.warp_lead.is_none() || metrics.warp_lead_age >= WARP_LEAD_EVERY {
+            let mut recent: Vec<f64> = metrics.warp_recent.iter().copied().collect();
+            recent.sort_by(f64::total_cmp);
+            let p95 = recent[(recent.len() * 95 / 100).min(recent.len() - 1)];
+            metrics.warp_lead =
+                Some(Duration::from_secs_f64((p95 + WARP_MARGIN_MS) / 1000.0).min(WARP_LEAD_MAX));
+            metrics.warp_lead_age = 0;
+        }
+        metrics.warp_lead.unwrap_or_default()
     }
 
     pub(crate) fn capture_busy(&self) {
@@ -648,7 +669,11 @@ impl Shared {
             pts: arrived + hold,
         });
         state.latest = Some(picture);
+        drop(state);
         self.work.notify_all();
+        // Wake a polling present now, not only after the next generated
+        // answer: the new source frame may already be showable.
+        self.generated_signal.set();
     }
 
     pub(crate) fn output(&self, now: Instant, preview: bool) -> Option<(Picture, bool)> {
@@ -1392,6 +1417,10 @@ impl Worker<'_> {
                 playback.pair_ready(Instant::now())?;
             }
         }
+        drop(state);
+        // The pair (or the pushed source frame) may make output due;
+        // do not leave a polling present asleep until the next answer.
+        self.shared.generated_signal.set();
         self.previous_slot = Some(slot);
         self.times.push_back(arrived);
         if self.times.len() > 3 {
@@ -1848,8 +1877,42 @@ fn pacer_options(
 
 const FLYHIGH_COMPUTE_BUDGET: f64 = 0.9;
 
+/// Raises the Windows timer resolution to 1 ms for the session's life:
+/// without it condvar wait_timeout and sleeps round up to the default
+/// ~15.6 ms tick. Refcounted so overlapping sessions share one
+/// timeBeginPeriod/timeEndPeriod pair.
+struct TimerResolution;
+
+static TIMER_USERS: Mutex<usize> = Mutex::new(0);
+
+impl TimerResolution {
+    fn new() -> Self {
+        let mut users = TIMER_USERS.lock().unwrap();
+        if *users == 0 {
+            unsafe {
+                windows::Win32::Media::timeBeginPeriod(1);
+            }
+        }
+        *users += 1;
+        Self
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        let mut users = TIMER_USERS.lock().unwrap();
+        *users -= 1;
+        if *users == 0 {
+            unsafe {
+                windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub(crate) struct Session {
     shared: Arc<Shared>,
+    _timer: TimerResolution,
 }
 
 impl Session {
@@ -1863,6 +1926,7 @@ impl Session {
     ) -> Self {
         static SESSION_ID: AtomicU64 = AtomicU64::new(1);
         let id = SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let timer = TimerResolution::new();
         host_ms(Instant::now());
         let zones = if matches!(target, Target::Monitor(_)) {
             Observer::new(debug.clone())
@@ -1958,7 +2022,10 @@ impl Session {
             supervisor.log("info", "session.stopped", "Session ended");
         });
 
-        Self { shared }
+        Self {
+            shared,
+            _timer: timer,
+        }
     }
 
     pub(crate) fn rebuild(&self, generation: Generation) {

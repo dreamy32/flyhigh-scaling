@@ -14,10 +14,13 @@ use windows::{
             DXGI_ERROR_WAS_STILL_DRAWING,
         },
     },
-    core::s,
+    core::{Interface, s},
 };
 
 static SHADER: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+
+// Channel depth (3) plus the sample being read and the one being observed.
+const BUFFERS: usize = 6;
 
 pub(crate) fn prepare_shader() {
     SHADER.get_or_init(|| {
@@ -65,8 +68,13 @@ pub(super) struct Sampler {
     output: ID3D11Texture2D,
     output_view: ID3D11UnorderedAccessView,
     input_copy: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    input_view: Option<(usize, ID3D11ShaderResourceView)>,
     free: Vec<ID3D11Texture2D>,
     pending: VecDeque<(ID3D11Texture2D, i64, Instant)>,
+    // Readback buffers kept for reuse: a buffer whose only reference is
+    // this pool has been consumed by the observer and can be overwritten
+    // instead of allocating 36 KB per sample.
+    buffers: Vec<Arc<[u8]>>,
 }
 
 impl Sampler {
@@ -131,6 +139,8 @@ impl Sampler {
             free,
             pending: VecDeque::new(),
             input_copy,
+            input_view: None,
+            buffers: Vec::new(),
         }))
     }
 
@@ -138,9 +148,17 @@ impl Sampler {
         &mut self,
         ctx: &ID3D11DeviceContext,
     ) -> Result<Option<(Arc<[u8]>, i64, Instant)>> {
-        let Some((tex, pts, captured)) = self.pending.front() else {
+        if self.pending.is_empty() {
             return Ok(None);
-        };
+        }
+        // Take a consumed buffer out of the pool before borrowing pending;
+        // it goes back on every path that does not hand it to the caller.
+        let reused = self
+            .buffers
+            .iter()
+            .position(|buffer| Arc::strong_count(buffer) == 1)
+            .map(|at| self.buffers.swap_remove(at));
+        let (tex, pts, captured) = self.pending.front().unwrap();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             match ctx.Map(
@@ -150,25 +168,39 @@ impl Sampler {
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
                 Some(&mut mapped),
             ) {
-                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                    if let Some(buffer) = reused {
+                        self.buffers.push(buffer);
+                    }
+                    return Ok(None);
+                }
                 other => other?,
             }
             let stride = SAMPLE_SIZE.0 as usize * 4;
             if mapped.pData.is_null() || (mapped.RowPitch as usize) < stride {
                 ctx.Unmap(tex, 0);
+                if let Some(buffer) = reused {
+                    self.buffers.push(buffer);
+                }
                 anyhow::bail!("Invalid zone readback pitch");
             }
-            let mut bytes = Arc::<[u8]>::new_uninit_slice(stride * SAMPLE_SIZE.1 as usize);
+            let mut bytes = match reused {
+                Some(buffer) => buffer,
+                None => Arc::<[u8]>::from(vec![0; stride * SAMPLE_SIZE.1 as usize]),
+            };
             for (i, row) in Arc::get_mut(&mut bytes)
                 .unwrap()
                 .chunks_exact_mut(stride)
                 .enumerate()
             {
                 let src = mapped.pData.cast::<u8>().add(i * mapped.RowPitch as usize);
-                std::ptr::copy_nonoverlapping(src, row.as_mut_ptr().cast::<u8>(), stride);
+                std::ptr::copy_nonoverlapping(src, row.as_mut_ptr(), stride);
             }
             ctx.Unmap(tex, 0);
-            let result = (bytes.assume_init(), *pts, *captured);
+            let result = (bytes.clone(), *pts, *captured);
+            if self.buffers.len() < BUFFERS {
+                self.buffers.push(bytes);
+            }
             self.free.push(self.pending.pop_front().unwrap().0);
             Ok(Some(result))
         }
@@ -189,8 +221,16 @@ impl Sampler {
             let input = if let Some((copy, srv)) = &self.input_copy {
                 ctx.CopyResource(copy, source);
                 srv.clone()
+            } else if let Some((known, srv)) = &self.input_view
+                && *known == source.as_raw() as usize
+            {
+                // The WGC pool reuses one texture; recreating its SRV every
+                // sample is pure driver work (as in gpu_frames).
+                srv.clone()
             } else {
-                view(device, source)?
+                let srv = view(device, source)?;
+                self.input_view = Some((source.as_raw() as usize, srv.clone()));
+                srv
             };
             ctx.CSSetShader(&self.shader, None);
             ctx.CSSetShaderResources(0, Some(&[Some(input)]));
