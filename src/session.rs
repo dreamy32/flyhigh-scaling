@@ -2788,6 +2788,8 @@ impl Session {
     }
 
     pub(crate) fn rebuild(&self, generation: Generation) {
+        // A transient warp failure latches only until a rebuild.
+        self.shared.warp_failed.store(false, Ordering::Release);
         let generation = generation.for_session();
         *self.shared.generation.lock().unwrap() = generation;
         let cap = output_cap(
