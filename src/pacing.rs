@@ -13,7 +13,6 @@ use crate::{
     session::Picture,
 };
 
-const KEEP: usize = 32;
 const HELD_FRAME: u32 = 2;
 const KEEP_AGE: Duration = Duration::from_millis(400);
 
@@ -68,8 +67,11 @@ pub(crate) struct Playback {
     pub(crate) recorder: Option<Arc<Recorder>>,
 }
 
+/// Pictures held per side: what the pacer queue can still ask for,
+/// plus the ones around it. Holding more only pins output textures
+/// the pool could be reusing.
 fn kept_for(queue: u32) -> usize {
-    KEEP.max(queue as usize + 8)
+    queue as usize + 4
 }
 
 impl Playback {
@@ -409,7 +411,10 @@ impl Playback {
         let announced = self.announced;
         self.sources
             .retain(|kept| kept.place >= place || reads(kept.id) || announced == Some(kept.id));
-        self.outputs.retain(|kept| kept.place >= place);
+        // The shown output itself is already cloned into present, so
+        // dropping it here frees its texture for the pool at once.
+        // Sources keep >= above: the pair still reads the shown one.
+        self.outputs.retain(|kept| kept.place > place);
     }
 
     pub(crate) fn status(&self) -> &'static str {

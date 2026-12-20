@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -14,7 +14,7 @@ use crate::{
     diagnostics,
     framegen::{EngineInstallation, Held, PacerOptions, Request, Runtime, Stream, Warm},
     gpu_frames::{FramePool, GpuFrame},
-    gpu_outputs::{Outputs, Waiter},
+    gpu_outputs::{Outputs, Waiter, output_cap, queue_capacity},
     pacing::{Playback, host_ms},
     preferences::{Content, Generation, GpuPriority, OutputRate},
     present,
@@ -268,6 +268,14 @@ pub(crate) struct Shared {
     crosshair: Mutex<Option<crate::crosshair::Shape>>,
     crosshair_changed: AtomicBool,
     through_memory: AtomicBool,
+    /// Desired output-pool cap, updated on live pacing changes and
+    /// rebuilds; the worker and warp apply it to the pool they hold.
+    /// Zero until the first stream sizes it.
+    pool_cap: AtomicUsize,
+    pool_len: AtomicUsize,
+    pool_peak: AtomicUsize,
+    pool_cap_hits: AtomicU64,
+    pool_downloads: AtomicU64,
 }
 
 pub(crate) struct Signal(isize);
@@ -516,10 +524,16 @@ impl Shared {
             // warp_into, so the motion the warp sees is as fresh as
             // possible. Events not drained here stay in the hub with their
             // timestamps and are fed by the next warp or source frame.
-            let Some((out, texture)) = (match (side.stream.as_mut(), side.outputs.as_mut()) {
-                (Some(stream), Some(outputs)) => outputs.take(stream)?,
+            let taken = match (side.stream.as_mut(), side.outputs.as_mut()) {
+                (Some(stream), Some(outputs)) => {
+                    self.apply_pool_cap(outputs);
+                    let taken = outputs.take(stream)?;
+                    self.note_pool(outputs);
+                    taken
+                }
                 _ => return Ok(None),
-            }) else {
+            };
+            let Some((out, texture)) = taken else {
                 return Ok(None);
             };
             side.feed_mouse(target)?;
@@ -954,6 +968,25 @@ impl Shared {
                 None => " | Warp: no mouse input yet".into(),
             };
         }
+        let pool = match self.pool_cap.load(Ordering::Relaxed) {
+            0 => String::new(),
+            cap => {
+                let mut pool = format!(
+                    " · Pool {}/{cap} peak {}",
+                    self.pool_len.load(Ordering::Relaxed),
+                    self.pool_peak.load(Ordering::Relaxed)
+                );
+                let cap_hits = self.pool_cap_hits.load(Ordering::Relaxed);
+                if cap_hits > 0 {
+                    pool += &format!(" · Cap-hits {cap_hits}");
+                }
+                let downloads = self.pool_downloads.load(Ordering::Relaxed);
+                if downloads > 0 {
+                    pool += &format!(" · Downloads {downloads}");
+                }
+                pool
+            }
+        };
         (
             format!(
                 "Input {:.1} · Unique {:.1} · Drawn {:.1} · Generated {:.1} FPS",
@@ -963,7 +996,7 @@ impl Shared {
                 metrics.synthesized.per_second(now)
             ),
             format!(
-                "Copy {:.1} ms @ {:.0} FPS · FG {} / {:.1} ms · Draw {:.1} · Age {:.1} ms{} · Display {:.1} ms | Late {} · Busy {}{}",
+                "Copy {:.1} ms @ {:.0} FPS · FG {} / {:.1} ms · Draw {:.1} · Age {:.1} ms{} · Display {:.1} ms | Late {} · Busy {}{}{}",
                 ms(metrics.copy),
                 metrics.copied.per_second(now),
                 metrics
@@ -987,7 +1020,8 @@ impl Shared {
                 {
                     0 => String::new(),
                     missing => format!(" · Missing {missing}"),
-                }
+                },
+                pool
             ),
             cadence,
         )
@@ -995,6 +1029,20 @@ impl Shared {
 
     pub(crate) fn log(&self, level: &str, event: &str, message: impl AsRef<str>) {
         diagnostics::event(level, event, Some(self.id), message);
+    }
+
+    fn note_pool(&self, outputs: &Outputs) {
+        self.pool_len.store(outputs.len(), Ordering::Relaxed);
+        self.pool_peak.store(outputs.peak(), Ordering::Relaxed);
+        self.pool_cap_hits
+            .store(outputs.cap_hits(), Ordering::Relaxed);
+    }
+
+    fn apply_pool_cap(&self, outputs: &mut Outputs) {
+        let cap = self.pool_cap.load(Ordering::Relaxed);
+        if cap > 0 && cap != outputs.cap() {
+            outputs.set_cap(cap);
+        }
     }
 
     fn overloaded(&self) -> Option<f32> {
@@ -1174,6 +1222,7 @@ impl Shared {
             times: VecDeque::new(),
             held: VecDeque::new(),
             outputs_failed: false,
+            pool_exhausted_logged: false,
             calibration_read: Instant::now(),
             pair_tx,
             pair_rx,
@@ -1235,6 +1284,7 @@ struct Worker<'a> {
     times: VecDeque<Instant>,
     held: VecDeque<Pixels>,
     outputs_failed: bool,
+    pool_exhausted_logged: bool,
     calibration_read: Instant,
     pair_tx: mpsc::Sender<(Arc<Waiter>, u64, Instant, u64)>,
     pair_rx: mpsc::Receiver<(u64, Duration)>,
@@ -1490,6 +1540,10 @@ impl Worker<'_> {
         // generation tag keeps them out of the next playback. Rebuild
         // and new_stream both pass through here.
         self.pair_generation = self.pair_generation.wrapping_add(1);
+        self.pool_exhausted_logged = false;
+        self.shared.pool_len.store(0, Ordering::Relaxed);
+        self.shared.pool_peak.store(0, Ordering::Relaxed);
+        self.shared.pool_cap_hits.store(0, Ordering::Relaxed);
         self.previous_slot = None;
         self.times.clear();
         self.held.clear();
@@ -1503,20 +1557,26 @@ impl Worker<'_> {
         warm: bool,
     ) -> anyhow::Result<()> {
         self.drop_stream(side);
+        let generation = self.shared.generation();
+        let content = self.shared.content();
         let make = if warm { Stream::new } else { Stream::cold };
-        let stream = make(
-            self.runtime.clone(),
-            size,
-            &self.shared.generation(),
-            self.shared.content(),
-        )?;
+        let stream = make(self.runtime.clone(), size, &generation, content)?;
         self.shared.mask_crosshair(&stream)?;
         if warm {
             self.note_stream(&stream);
         }
         side.stream = Some(stream);
         if !self.outputs_failed && std::env::var_os("FLYHIGHSCALING_DOWNLOAD_FRAMES").is_none() {
-            match Outputs::new(&self.runtime, size, device) {
+            // A live pacing change may have sized the pool already;
+            // shared generation alone would lose a raised ceiling.
+            let desired = self.shared.pool_cap.load(Ordering::Relaxed);
+            let cap = if desired > 0 {
+                desired
+            } else {
+                output_cap(&generation, content)
+            };
+            self.shared.pool_cap.store(cap, Ordering::Relaxed);
+            match Outputs::new(&self.runtime, size, device, cap) {
                 Ok(outputs) => side.outputs = Some(outputs),
                 Err(error) => {
                     self.shared.log(
@@ -1526,6 +1586,12 @@ impl Worker<'_> {
                     );
                     self.outputs_failed = true;
                 }
+            }
+            // Stream::new is already warmed up, so the CPU path can
+            // fill the pool here; the cold GPU path waits for
+            // supply_frames to warm up (and possibly rebuild) first.
+            if warm {
+                self.preallocate_outputs(side);
             }
         }
         let mut state = self.shared.state.lock().unwrap();
@@ -1546,6 +1612,54 @@ impl Worker<'_> {
         let mut state = self.shared.state.lock().unwrap();
         state.metrics.network = network;
         state.metrics.model = stream.model();
+    }
+
+    /// Fill the pool to the working set once the stream is warm, so
+    /// take() in the hot path only ever reuses. Partial success keeps
+    /// what was made; only a pool that got nothing counts as failed.
+    fn preallocate_outputs(&mut self, side: &mut Side) {
+        let generation = self.shared.generation();
+        let ceiling = self
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .pacing
+            .factor_ceiling()
+            .max(generation.factor_ceiling());
+        let wanted = ceiling as usize + 4 + 2 * usize::from(generation.camera_warp);
+        let (made, cap, error) = {
+            let Side {
+                stream, outputs, ..
+            } = side;
+            let (Some(stream), Some(outputs)) = (stream.as_mut(), outputs.as_mut()) else {
+                return;
+            };
+            let (made, error) = outputs.preallocate(stream, wanted);
+            self.shared.note_pool(outputs);
+            (made, outputs.cap(), error)
+        };
+        match error {
+            None => self.shared.log(
+                "info",
+                "generation.outputs_pool",
+                format!("preallocated {made}/{cap} textures"),
+            ),
+            Some(error) if made > 0 => self.shared.log(
+                "warn",
+                "generation.outputs_pool",
+                format!("preallocated {made}/{cap} textures, then {error:#}"),
+            ),
+            Some(error) => {
+                self.shared.log(
+                    "warn",
+                    "generation.outputs_unavailable",
+                    format!("{error:#}"),
+                );
+                side.outputs = None;
+                self.outputs_failed = true;
+            }
+        }
     }
 
     fn import(&self, side: &mut Side, frame: &GpuFrame) {
@@ -1608,6 +1722,7 @@ impl Worker<'_> {
                 let _ = side.stream.as_mut().unwrap().warm_up()?;
             }
             self.note_stream(side.stream.as_ref().unwrap());
+            self.preallocate_outputs(side);
         }
         for frame in made {
             self.shared.frame_pool.add(frame);
@@ -1653,8 +1768,11 @@ impl Worker<'_> {
         let Some(outputs) = side.outputs.as_mut() else {
             return Ok(Queued::NoTexture);
         };
-        let Some((out, frame)) = outputs.take(stream)? else {
-            return Ok(Queued::NoTexture);
+        self.shared.apply_pool_cap(outputs);
+        let taken = outputs.take(stream)?;
+        self.shared.note_pool(outputs);
+        let Some((out, frame)) = taken else {
+            return Ok(Queued::Exhausted);
         };
         if !stream.generate_into(t, out)? {
             return Ok(Queued::NotWritten);
@@ -1689,7 +1807,8 @@ impl Worker<'_> {
         if wanted.is_empty() {
             return Ok(());
         }
-        let back = usize::from(self.shared.content() != Content::Game);
+        let game = self.shared.content() == Content::Game;
+        let back = usize::from(!game);
         let at = |from_end: usize| {
             self.times
                 .len()
@@ -1728,8 +1847,33 @@ impl Worker<'_> {
                         Queued::NoTexture
                     }
                 };
+                if matches!(queued, Queued::Exhausted) && !self.pool_exhausted_logged {
+                    self.pool_exhausted_logged = true;
+                    if let Some(outputs) = side.outputs.as_ref() {
+                        self.shared.log(
+                            "warn",
+                            "generation.outputs_exhausted",
+                            format!(
+                                "pool exhausted at {}/{} (peak {}): {}",
+                                outputs.len(),
+                                outputs.cap(),
+                                outputs.peak(),
+                                if game {
+                                    "skipping mids instead of downloading"
+                                } else {
+                                    "downloading mids"
+                                }
+                            ),
+                        );
+                    }
+                }
                 made.push(match queued {
-                    Queued::NoTexture => {
+                    // In a game a synchronous download under the
+                    // GENERATION lock costs more latency than the mid
+                    // is worth; video keeps the frame and downloads.
+                    Queued::Exhausted if game => Made::Done(None, Duration::ZERO),
+                    Queued::NoTexture | Queued::Exhausted => {
+                        self.shared.pool_downloads.fetch_add(1, Ordering::Relaxed);
                         let at = Instant::now();
                         let generated = self.download(&mut side, request.t)?;
                         Made::Done(generated, at.elapsed())
@@ -1812,7 +1956,10 @@ enum Queued {
         mark: u64,
     },
     NotWritten,
+    /// No pool at all (unavailable or disabled): download instead.
     NoTexture,
+    /// The pool exists but every texture is in use at its cap.
+    Exhausted,
 }
 
 enum Made {
@@ -1859,10 +2006,8 @@ fn pacer_options(
         // The engine default delay floor is 60 ms; low_latency is meant to
         // bypass it, but pin it so the schedule can never add it back.
         options.delay_floor_ms = 0.;
-        options.queue_capacity = (generation.factor_ceiling() + 2).max(6);
-    } else {
-        options.queue_capacity = (3 * generation.factor_ceiling()).max(24);
     }
+    options.queue_capacity = queue_capacity(generation, content);
     options.target_fps = f64::from(generation.fps);
     options.limit_to_display = u32::from(generation.limit_to_display);
     options.compute_budget = match generation.gpu_limit {
@@ -2031,6 +2176,8 @@ impl Session {
     pub(crate) fn rebuild(&self, generation: Generation) {
         let generation = generation.for_session();
         *self.shared.generation.lock().unwrap() = generation;
+        let cap = output_cap(&generation, self.shared.content());
+        self.shared.pool_cap.store(cap, Ordering::Relaxed);
         let mut state = self.shared.state.lock().unwrap();
         state.pacing = generation;
         state.game = content_of(&generation, self.shared.plays_video) == Content::Game;
@@ -2055,11 +2202,13 @@ impl Session {
             playback.set_pacer_options(Instant::now(), &options, generation.spread == 0)?;
         }
         drop(state);
+        let cap = output_cap(&generation, content);
+        self.shared.pool_cap.store(cap, Ordering::Relaxed);
         self.shared.log(
             "info",
             "pacer.options",
             format!(
-                "{:?}, up to x{}, x{}, {} fps, cap at refresh {}",
+                "{:?}, up to x{}, x{}, {} fps, cap at refresh {}, pool cap {cap}",
                 generation.rate,
                 generation.max_factor,
                 generation.factor,

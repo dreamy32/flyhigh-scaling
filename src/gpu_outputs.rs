@@ -19,13 +19,35 @@ use windows::{
 use crate::{
     framegen::{Fence, Runtime, Stream},
     gpu_frames::GpuFrame,
+    preferences::{Content, Generation},
 };
 
-const MAX_TARGETS: usize = 48;
+pub(crate) const MAX_CAP: usize = 48;
 const WAIT_MS: u32 = 1000;
+
+/// How deep the pacer may queue generated frames for this content. The
+/// output pool is sized from the same number, so the two cannot drift.
+pub(crate) fn queue_capacity(generation: &Generation, content: Content) -> u32 {
+    match content {
+        // Auto is unresolved only in estimates; a session resolves it to
+        // Game or Video first, and most sources are games.
+        Content::Game | Content::Auto => (generation.factor_ceiling() + 2).max(6),
+        Content::Video | Content::Anime => (3 * generation.factor_ceiling()).max(24),
+    }
+}
+
+/// Pool bound: the pacer queue plus the frames in flight around it
+/// (being generated, being presented, warp), clamped so a small factor
+/// still has slack and x32 video cannot grow without limit.
+pub(crate) fn output_cap(generation: &Generation, content: Content) -> usize {
+    (queue_capacity(generation, content) + 6).clamp(12, MAX_CAP as u32) as usize
+}
 
 pub(crate) struct Outputs {
     size: (u32, u32),
+    cap: usize,
+    peak: usize,
+    cap_hits: u64,
     targets: Vec<(Arc<GpuFrame>, u32)>,
     d3d: ID3D11Device,
     engine_fence: Fence,
@@ -42,6 +64,7 @@ impl Outputs {
         runtime: &Arc<Runtime>,
         size: (u32, u32),
         capture: Option<&ID3D11Device>,
+        cap: usize,
     ) -> Result<Self> {
         let d3d = match capture {
             Some(device) => device.clone(),
@@ -59,6 +82,9 @@ impl Outputs {
             let done = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
             Ok(Self {
                 size,
+                cap: cap.max(1),
+                peak: 0,
+                cap_hits: 0,
                 targets: Vec::new(),
                 d3d,
                 engine_fence,
@@ -78,13 +104,61 @@ impl Outputs {
         {
             return Ok(Some((*slot, frame.clone())));
         }
-        if self.targets.len() >= MAX_TARGETS {
+        if self.targets.len() >= self.cap {
+            self.cap_hits += 1;
             return Ok(None);
         }
+        Ok(Some(self.grow(stream)?))
+    }
+
+    fn grow(&mut self, stream: &mut Stream) -> Result<(u32, Arc<GpuFrame>)> {
         let frame = Arc::new(GpuFrame::new(&self.d3d, self.size)?);
         let slot = stream.import_output(frame.handle())?;
         self.targets.push((frame.clone(), slot));
-        Ok(Some((slot, frame)))
+        self.peak = self.peak.max(self.targets.len());
+        Ok((slot, frame))
+    }
+
+    /// Allocate up to `n` textures ahead of the hot path. Partial
+    /// success is usable: returns how many the pool holds afterwards
+    /// and the error that stopped it, if any.
+    pub(crate) fn preallocate(
+        &mut self,
+        stream: &mut Stream,
+        n: usize,
+    ) -> (usize, Option<anyhow::Error>) {
+        let n = n.min(self.cap);
+        let mut error = None;
+        while self.targets.len() < n {
+            if let Err(failed) = self.grow(stream) {
+                error = Some(failed);
+                break;
+            }
+        }
+        (self.targets.len(), error)
+    }
+
+    /// Follow a live factor change: raising the cap lets take() grow
+    /// the pool to it; lowering it only stops further growth, the
+    /// textures already made stay for reuse.
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap.max(1);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub(crate) fn peak(&self) -> usize {
+        self.peak
+    }
+
+    pub(crate) fn cap_hits(&self) -> u64 {
+        self.cap_hits
     }
 
     pub(crate) fn finish(&mut self) -> Result<()> {
@@ -120,11 +194,6 @@ impl Outputs {
             fence: self.fence.clone(),
             done: unsafe { Owned::new(CreateEventW(None, false, false, PCWSTR::null())?) },
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.targets.len()
     }
 }
 

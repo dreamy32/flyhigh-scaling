@@ -195,7 +195,7 @@ pub(crate) fn measure(root: &Path, generation: &Generation, size: (u32, u32)) ->
     let _gpu = crate::session::GENERATION.lock();
     let runtime = Runtime::shared(root)?;
     let mut stream = Stream::new(runtime.clone(), size, generation, Content::Game)?;
-    let mut outputs = Outputs::new(&runtime, size, None)?;
+    let mut outputs = Outputs::new(&runtime, size, None, crate::gpu_outputs::MAX_CAP)?;
     let frames = [0, 1, 2, 3].map(|n| moving_bar(size, n));
     let (mut pairs, mut mids) = (Vec::new(), Vec::new());
     for round in 0..ROUNDS + 3 {
@@ -354,7 +354,7 @@ mod tests {
         };
         let _gpu = crate::session::GENERATION.lock();
         let mut stream = Stream::new(runtime.clone(), SIZE, &generation, Content::Game).unwrap();
-        let mut outputs = Outputs::new(&runtime, SIZE, None).unwrap();
+        let mut outputs = Outputs::new(&runtime, SIZE, None, crate::gpu_outputs::MAX_CAP).unwrap();
         let frames = [0, 1, 2, 3].map(|n| moving_bar(SIZE, n));
         let modes: [(&str, &dyn Fn()); 3] = [
             ("normal", &|| set(Class::Normal).unwrap()),

@@ -25,7 +25,7 @@ fn generated_textures_match_downloads() {
         }
         pixels
     };
-    let mut outputs = Outputs::new(&runtime, size, None).unwrap();
+    let mut outputs = Outputs::new(&runtime, size, None, MAX_CAP).unwrap();
     let (mut download_ms, mut direct_ms, mut rounds) = (0.0, 0.0, 0);
     let mut held = Vec::new();
     for n in 0..12 {
@@ -99,7 +99,7 @@ fn in_betweens_have_no_black_patches() {
         let content = crate::preferences::Content::Game;
         let mut gpu = crate::test_support::Gpu::new();
         let mut stream = Stream::new(runtime.clone(), size, &generation, content).unwrap();
-        let mut outputs = Outputs::new(&runtime, size, Some(&gpu.device)).unwrap();
+        let mut outputs = Outputs::new(&runtime, size, Some(&gpu.device), MAX_CAP).unwrap();
         let block = |x: usize, y: usize, size: usize| {
             let n = (x / size).wrapping_mul(0x9E37_79B1) ^ (y / size).wrapping_mul(0x85EB_CA77);
             (n ^ (n >> 13)).wrapping_mul(0xC2B2_AE35) >> 7 & 63
@@ -173,4 +173,25 @@ fn in_betweens_have_no_black_patches() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn pool_cap_follows_the_pacer_queue() {
+    let at = |ceiling, content| {
+        let generation = Generation {
+            max_factor: ceiling,
+            factor: 2,
+            ..Default::default()
+        };
+        (
+            queue_capacity(&generation, content),
+            output_cap(&generation, content),
+        )
+    };
+    assert_eq!(at(2, Content::Game), (6, 12));
+    assert_eq!(at(4, Content::Game), (6, 12));
+    assert_eq!(at(32, Content::Game), (34, 40));
+    assert_eq!(at(4, Content::Video), (24, 30));
+    assert_eq!(at(32, Content::Video), (96, MAX_CAP));
+    assert_eq!(at(4, Content::Auto), at(4, Content::Game));
 }

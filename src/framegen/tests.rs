@@ -1222,7 +1222,8 @@ fn in_betweens_one_at_a_time_or_queued() {
                     crate::preferences::Content::Game,
                 )
                 .unwrap();
-                let mut outputs = Outputs::new(&runtime, size, None).unwrap();
+                let mut outputs =
+                    Outputs::new(&runtime, size, None, crate::gpu_outputs::MAX_CAP).unwrap();
                 let rounds = 30;
                 let (mut pair_ms, mut mids_ms) = (0.0, 0.0);
                 for round in 0..rounds + 3 {
@@ -1379,7 +1380,13 @@ fn streams_dropped_give_their_memory_back() {
                 }
             }
             let _outputs = outputs.then(|| {
-                crate::gpu_outputs::Outputs::new(&runtime, SIZE, Some(&gpu.device)).unwrap()
+                crate::gpu_outputs::Outputs::new(
+                    &runtime,
+                    SIZE,
+                    Some(&gpu.device),
+                    crate::gpu_outputs::MAX_CAP,
+                )
+                .unwrap()
             });
         }
         if flush {

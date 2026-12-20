@@ -6,6 +6,7 @@ use windows::Win32::{
 
 use crate::{
     capture::Target,
+    gpu_outputs::output_cap,
     preferences::{Generation, Quality},
 };
 
@@ -13,7 +14,10 @@ const MIB: f64 = 1_048_576.0;
 
 pub(crate) const RUNTIME: u64 = 13 * 1_048_576;
 
-const TEXTURES: f64 = 16.0;
+/// Full-size textures besides the output pool (capture and engine
+/// inputs). Calibrated with the pool cap below so the default x4 game
+/// estimate is the measured 16 it was before the pool was sized.
+const BASE_TEXTURES: f64 = 4.0;
 const WARP_TEXTURES: f64 = 10.0;
 
 pub(crate) fn per_source(generation: &Generation, size: (u32, u32)) -> u64 {
@@ -34,7 +38,10 @@ pub(crate) fn per_source(generation: &Generation, size: (u32, u32)) -> u64 {
         };
         (network, per_megapixel * megapixels)
     };
-    let textures = TEXTURES
+    // The pool may grow to its cap, so estimate that, not the smaller
+    // preallocated working set. Content Auto estimates as a game.
+    let textures = BASE_TEXTURES
+        + output_cap(generation, generation.content) as f64
         + if generation.camera_warp {
             WARP_TEXTURES
         } else {
@@ -120,6 +127,22 @@ mod tests {
             (1920, 1080),
         );
         assert!(warp > per_source(&Generation::default(), (1920, 1080)));
+        let video = per_source(
+            &Generation {
+                content: crate::preferences::Content::Video,
+                ..Default::default()
+            },
+            (1920, 1080),
+        );
+        assert!(video > per_source(&Generation::default(), (1920, 1080)));
+        let x32 = per_source(
+            &Generation {
+                max_factor: 32,
+                ..Default::default()
+            },
+            (1920, 1080),
+        );
+        assert!(x32 > per_source(&Generation::default(), (1920, 1080)));
     }
 
     #[test]
