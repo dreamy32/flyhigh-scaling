@@ -71,29 +71,67 @@ in the future and whether the engine already extrapolates is undocumented
 (bug report item 6); the safe host part is draining the mouse last before
 `fh_stream_warp`.
 
+The second-pass items were then fixed too: timer resolution requested for
+the session, MMCSS Games on the hot threads, `mouse::since` binary search,
+cadence without per-frame allocation, cached vblank median and warp-lead
+p95, zone sampler SRV/buffer reuse, crosshair search on a side thread,
+serve split into submit/answer so the pair submit no longer waits behind
+mid fences (GPU bubble), warp fence wait moved outside GENERATION+side,
+uncapped warp capped at refresh×2, game input pool filled at supply.
+A second review of all of it found and fixed another round: unbounded
+pair-cost queue under GPU hang, `outputs_failed` latching forever, pacer
+report cache race, pool cap/keep/queue not closing at x32, warp result
+surviving a stream rebuild, serve errors stranding pacer requests,
+async dedup delivering under its lock and abandoning textures the GPU
+may still write, bundle redaction gaps.
+
 ## Still there (next steps, in order)
 
 1. **Synchronous `Map(READ)` per captured frame** in duplicate detection
    (`gpu_frames.rs`): the capture thread blocks until the whole GPU queue
-   ahead of the compare dispatch drains. Fix needs a staging ring +
-   `DO_NOT_WAIT` with the repeat decision one frame late, plus an explicit
-   input fence to the engine (today the Map implicitly guarantees the copy
-   finished). Estimated 0.5–3 ms under load, worse on iGPU.
-2. **Adapter agreement**: capture device is the default adapter, the engine
-   adapter is user-chosen, nothing compares LUIDs. On hybrid laptops the
-   import can fail and every frame silently takes a CPU readback + re-upload
-   path (+2–8 ms). Needs LUID plumbing and a visible warning.
-3. **Polling without the G-Sync toggle**: present-between-refreshes is gated
-   on tearing + past-composition; vsync tick quantization costs on average
-   half a refresh (8.3 ms at 60 Hz, 2.1 at 240).
-4. **Warp extrapolation**: warp aims at mouse-read time, not photon time;
-   aiming ~2–4 ms ahead (lead + half scanout) would cut the rest.
-5. Output texture pool grows in the hot path up to 48 full frames
-   (707 MB at 1440p); preallocate factor + 2 and cap near 12.
-6. Per-frame overhead: FFI cost samples and JSON pacer reports under the
-   global state lock; HUD `age + display` is an EMA with no tails. The
-   recording cannot prove input lag: no input timestamps, present→screen
-   lag is one global last value, no frame ids to join stages.
+   ahead of the compare dispatch drains. Implemented behind
+   `FLYHIGHSCALING_ASYNC_DEDUP=1`: 3-slot staging ring, decision against
+   the last submitted frame with an accumulated aside mask (error only
+   toward an extra New), resolver thread polling `DO_NOT_WAIT` so the
+   last frame of a static scene still delivers, frames reach the engine
+   only after their flag Map succeeds so no engine fence is needed.
+   Needs A/B measurement on Windows (callback p95, submit→resolve,
+   New/Repeat/Aside rates, torn frames, iGPU) before it can default on.
+   Speculative delivery before the decision would need `fh_vk_wait`
+   (bug report).
+2. **Adapter agreement**: capture LUID is read and compared against an
+   explicit Engine GPU selector, mismatch and CPU-fallback latches now
+   warn visibly instead of silently round-tripping. Still open: creating
+   the capture device on the engine adapter (windows-capture takes no
+   device; needs a crate patch) and the Automatic policy, plus LUID
+   selection in the engine (ABI 1.15).
+3. **Polling without the G-Sync toggle**: decided non-fix (above). The
+   remaining lever is hinting the VRR toggle when past-composition is
+   stable and tearing is supported but off, and an adaptive composed
+   lead measured against the real DWM deadline.
+4. **Warp extrapolation**: warp aims at mouse-read time, not photon time.
+   The residual is ~10–14 ms at 60 Hz, ~5–6 at 144, ~4 at 240 (lead +
+   half scanout), so a capped ~3–4 ms horizon is the safe shape — but
+   only once the engine documents `now_ms` semantics (bug report 6).
+5. Output pool: capped by queue+8, preallocated, keep queue+4,
+   exhaustion skips the mid in game mode. Remaining: preallocate on live
+   factor raise, video prealloc below its working set.
+6. Instrumentation: pacer report cached 150 ms, display lag deduped by
+   PresentCount, age/display p95/p99 rings in the HUD, frame sequence in
+   recording rows. Still missing to *prove* input lag: input timestamps
+   in the recording (privacy decision), generated-frame provenance
+   (prev/current sequence), per-present display rows joined by id.
+
+## Latency budget after the fixes (code estimates, 60 fps game)
+
+Unavoidable: one source interval (16.7 ms) + generation + half a refresh
+of present quantization. Removed on top of that, where present: capture
+cap ~0–16.7 ms, spread hold ~6–12.5, composed extra refresh 16.7,
+incoming FIFO 16.7 under overload, pair fence drain, pacer floor/queue
+inflation, callback side work, timer granularity up to ~15.6 on waits.
+What remains measurable on hardware: `delay_ms` in the pacer sample,
+HUD age/display tails, `screen: composed · plane · direct` counts,
+source rate above 60 fps, pool cap-hits, report FFI timing.
 
 ## Bug report for the FlyHigh engine (not fixed here)
 
@@ -117,9 +155,17 @@ upgrade, and until then these are hard floors on latency:
    milliseconds of added delay, and what is the minimum sane capacity for
    game mode? The pacer also has no input for refresh rate or vblank phase,
    so "cap at refresh" is inferred from tick cadence.
-6. `fh_stream_warp` `now_ms` semantics: does the engine extrapolate mouse
-   motion to photon time internally (it has calibration `lag_ms`), or should
-   the host pass a target time? Needed for item 4 above.
+6. `fh_stream_warp` `now_ms` semantics: is it wall-clock now or the target
+   time the camera should reach? May it be in the future, is it clamped to
+   the last mouse sample, does the engine extrapolate velocity past the
+   last sample (window, decay, stale timeout, angular cap), and does it
+   add its own prediction horizon (double extrapolation if the host also
+   aims ahead)? What exactly is calibration `lag_ms` in the turn formula —
+   `mouse(now) - mouse(pts - lag)` or `mouse(now - lag) - mouse(pts - lag)`
+   — and what are the scale/thresholds of `r`? `WarpOptions` has no
+   horizon/gain/decay fields for the host to bound prediction. A test
+   vector (constant velocity → stop → reverse, expected angle vs `now_ms`
+   past the last sample) would settle it.
 7. Adapter selection is `vendor:device`, not LUID (fixed in 1.15); auto
    selection ignores the capture source's adapter, and import errors do not
    distinguish the cross-adapter case.
@@ -131,3 +177,12 @@ upgrade, and until then these are hard floors on latency:
 10. `fh_vk_semaphore_destroy` waits for the engine queue, stalling stream
     rebuilds; per-stream thread safety is undocumented, so the host
     serializes all engine GPU work behind one global lock.
+11. No input fence: `fh_stream_classify`/`push` cannot wait on a host
+    D3D11 fence (`fh_vk_wait`), so speculative delivery of a captured frame
+    before its duplicate check resolves is impossible; the host must hold
+    the frame until a CPU Map proves the producer dispatch finished. Also
+    undocumented whether classify/push/generate share one queue, which
+    decides if a standalone wait call would even order correctly.
+12. Pacer report is JSON behind a lock with no thread-safe snapshot API;
+    calibration report likewise. Cheap structured getters would let hosts
+    stop serializing instrumentation against generation.
