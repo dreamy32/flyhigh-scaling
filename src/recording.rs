@@ -278,15 +278,15 @@ Attach this zip to your GitHub issue. It holds:
                   missing, and why)
   settings.json   FlyHighScaling's settings, with folder paths
                   reduced to program names and window titles removed
-  logs/           FlyHighScaling's full log
+  logs/           FlyHighScaling's log, the last two runs
   recording/      the newest diagnostics recording, when there is
                   one, plus its session.json on its own
   gpu-costs.json  this GPU's measured generation cost, when measured
 
 No picture, no sound and no key presses are in here. Paths under
-your account's home folder are replaced with ~ wherever they are
-found, including inside the recording; program and window names
-the log mentions are not removed. The recording holds frame
+a user profile folder are replaced with ~ wherever they are
+found, including inside the recording; program names the log
+mentions, and whatever follows ~ in a path, are not removed. The recording holds frame
 timings and load, never what was on the screen.
 ";
 
@@ -348,22 +348,27 @@ fn bundle_in(
     };
 
     push_bytes(&mut files, "README.txt", BUNDLE_README.as_bytes().to_vec());
-    let mut settings = serde_json::to_vec_pretty(&sanitized_settings(&inputs.settings))?;
+    let settings = serde_json::to_string_pretty(&sanitized_settings(&inputs.settings))?;
+    let mut settings = redact(&settings, home).into_bytes();
     settings.push(b'\n');
     push_bytes(&mut files, "settings.json", settings);
 
-    let mut logs = 0;
-    for name in ["previous.jsonl", "flyhighscaling.jsonl"] {
-        match read_text(&base.join("logs").join(name)) {
-            Some(bytes) => {
-                logs += 1;
-                push_bytes(&mut files, &format!("logs/{name}"), bytes);
-            }
-            None => missing.push(format!("logs/{name}")),
-        }
-    }
-    if logs == 0 {
+    // The log rotates by size, so both files whole can be months
+    // of activity. The bundle takes the last two runs of the app:
+    // this one, and the one before it, where a crash would be.
+    let log: String = ["previous.jsonl", "flyhighscaling.jsonl"]
+        .iter()
+        .filter_map(|name| fs::read_to_string(base.join("logs").join(name)).ok())
+        .collect();
+    if log.is_empty() {
+        missing.push("logs/flyhighscaling.jsonl".into());
         notes.push("No log file was found.".into());
+    } else {
+        push_bytes(
+            &mut files,
+            "logs/flyhighscaling.jsonl",
+            redact(&recent_runs(&log), home).into_bytes(),
+        );
     }
 
     // A recording still being written is never snapshotted: its
@@ -542,9 +547,15 @@ fn recording_session(path: &Path, home: &str) -> Result<Option<Vec<u8>>> {
 /// eat the head of `C:\\Users\\Anna\\...`, which is a different
 /// account's folder, nor of `Ann.bak` or `Ann-2`.
 fn redact(text: &str, home: &str) -> String {
+    // Any account under a `users` component goes, not just this
+    // one: 8.3 names, a renamed profile, another account, a UNC
+    // share and the builder's paths in panics all spell the account
+    // differently from USERPROFILE, and an empty USERPROFILE must
+    // not turn redaction off.
+    let text = redact_users(text);
     let home = home.trim_end_matches(['\\', '/']);
     if home.is_empty() {
-        return text.to_owned();
+        return text;
     }
     let mut spellings = vec![
         // Plain, JSON-escaped, and JSON-inside-JSON (a log line
@@ -557,10 +568,164 @@ fn redact(text: &str, home: &str) -> String {
     ];
     spellings.sort();
     spellings.dedup();
-    let mut out = text.to_owned();
+    let mut out = text;
     for spelling in &spellings {
         out = redact_spelling(&out, spelling);
     }
+    // The account name as a lone path component (a mapped drive, a
+    // relative path) is still the account name.
+    if let Some(user) = home.rsplit(['\\', '/']).find(|part| !part.is_empty()) {
+        out = redact_component(&out, user);
+    }
+    out
+}
+
+/// Replace `<anything>\users\<account>` with `~`, whatever the
+/// account is called and however the separators are spelled (any
+/// run of `\\` or `/` is one separator, which covers JSON escaping
+/// and mixed spellings). `Public` and the default profiles are not
+/// an account and stay.
+fn redact_users(text: &str) -> String {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let sep = |c: char| c == '\\' || c == '/';
+    let delim =
+        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '|' | ';' | ',' | '=');
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        // One component: a run of non-separator, non-delimiter chars.
+        let start = index;
+        while index < chars.len() && !sep(chars[index].1) && !delim(chars[index].1) {
+            index += 1;
+        }
+        let component: String = chars[start..index].iter().map(|&(_, c)| c).collect();
+        let after = index;
+        if component.eq_ignore_ascii_case("users") && after < chars.len() && sep(chars[after].1) {
+            // Skip separators and `.` components to the account.
+            let mut at = after;
+            loop {
+                while at < chars.len() && sep(chars[at].1) {
+                    at += 1;
+                }
+                if at < chars.len() && chars[at].1 == '.' {
+                    let mut dot = at;
+                    while dot < chars.len() && chars[dot].1 == '.' {
+                        dot += 1;
+                    }
+                    if dot < chars.len() && sep(chars[dot].1) {
+                        at = dot;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let account_start = at;
+            while at < chars.len() && !sep(chars[at].1) && !delim(chars[at].1) {
+                at += 1;
+            }
+            // An account name can hold a space; extend over
+            // `word word` only when a separator follows, so prose
+            // after a path is not eaten.
+            loop {
+                let mut probe = at;
+                if probe < chars.len() && chars[probe].1 == ' ' {
+                    probe += 1;
+                    let word = probe;
+                    while probe < chars.len() && !sep(chars[probe].1) && !delim(chars[probe].1) {
+                        probe += 1;
+                    }
+                    if probe > word && probe < chars.len() && sep(chars[probe].1) {
+                        at = probe;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let account: String = chars[account_start..at].iter().map(|&(_, c)| c).collect();
+            let shared = ["public", "default", "default user", "all users"]
+                .iter()
+                .any(|name| account.eq_ignore_ascii_case(name));
+            if at > account_start && !shared {
+                // Walk back over the path prefix (drive, UNC host
+                // and share) to the last delimiter.
+                let mut begin = start;
+                while begin > 0 {
+                    let c = chars[begin - 1].1;
+                    if delim(c) {
+                        break;
+                    }
+                    begin -= 1;
+                }
+                let from = chars[begin].0;
+                let to = chars.get(at).map_or(text.len(), |&(at, _)| at);
+                spans.push((from, to));
+                index = at;
+                continue;
+            }
+        }
+        if index == start {
+            index += 1;
+        }
+    }
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (from, to) in spans {
+        if from < copied {
+            continue;
+        }
+        out.push_str(&text[copied..from]);
+        out.push('~');
+        copied = to;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Replace a lone path component equal to `user` with `~`.
+fn redact_component(text: &str, user: &str) -> String {
+    if user.is_empty() {
+        return text.to_owned();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let sep = |c: char| c == '\\' || c == '/';
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        let start = index;
+        while index < chars.len() && !sep(chars[index].1) && !chars[index].1.is_whitespace() {
+            index += 1;
+        }
+        let component: String = chars[start..index].iter().map(|&(_, c)| c).collect();
+        let before_sep = start > 0 && sep(chars[start - 1].1);
+        let after_sep = index >= chars.len() || sep(chars[index].1);
+        if before_sep && after_sep && component.eq_ignore_ascii_case(user) {
+            // Take the path prefix with it: a UNC host name is as
+            // identifying as the account after it.
+            let mut begin = start;
+            while begin > 0 {
+                let c = chars[begin - 1].1;
+                if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '|' | ';' | ',' | '=')
+                {
+                    break;
+                }
+                begin -= 1;
+            }
+            if chars[begin].0 < copied {
+                begin = start;
+            }
+            out.push_str(&text[copied..chars[begin].0]);
+            out.push('~');
+            copied = chars.get(index).map_or(text.len(), |&(at, _)| at);
+        }
+        if index == start {
+            index += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -612,6 +777,15 @@ fn redacted_recording(path: &Path, home: &str) -> Result<Vec<u8>> {
             continue;
         }
         let name = entry.name().to_owned();
+        // Only the recording's own files; anything else that ended
+        // up in the zip does not ride along into a bundle.
+        let known = name == "session.json"
+            || name == "seconds.csv"
+            || name == "log.jsonl"
+            || (name.starts_with("frames-") && name.ends_with(".csv"));
+        if !known {
+            continue;
+        }
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
         writer.start_file(name, options)?;
@@ -625,6 +799,31 @@ fn redacted_recording(path: &Path, home: &str) -> Result<Vec<u8>> {
 /// a chat, a video) dropped. Everything else is kept as stored.
 fn sanitized_settings(settings: &Value) -> Value {
     let mut settings = sanitized(settings);
+    // Monitor entries are PnP device interface names: model plus a
+    // stable instance id, sometimes the serial. Only the count is
+    // diagnostic.
+    if let Some(map) = settings.as_object_mut() {
+        if let Some(monitors) = map.get_mut("monitors") {
+            let count = monitors.as_array().map_or(0, Vec::len);
+            *monitors = Value::from(count);
+        }
+        for (key, value) in map.iter_mut() {
+            if key.starts_with("monitor:") {
+                *value = Value::String("monitor".into());
+            }
+        }
+        // Keys built from a monitor id leak it as the key itself.
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|key| key.contains("display#"))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(value) = map.remove(&key) {
+                map.insert("monitor".into(), value);
+            }
+        }
+    }
     if let Some(matching) = settings.get_mut("matching").and_then(Value::as_object_mut) {
         for rule in matching.values_mut() {
             if let Some(rule) = rule.as_object_mut() {
@@ -667,7 +866,7 @@ fn sanitized(value: &Value) -> Value {
 }
 
 fn looks_like_path(text: &str) -> bool {
-    text.contains('\\') || (text.contains('/') && (text.contains(':') || text.starts_with('/')))
+    text.contains('\\') || text.contains('/')
 }
 
 fn basename(path: &str) -> &str {
@@ -1083,6 +1282,19 @@ fn log(facts: &Value) -> String {
         facts["started_unix_ms"].as_u64().unwrap_or_default(),
         &std::env::var("USERPROFILE").unwrap_or_default(),
     )
+}
+
+/// The last two `app.started` segments of the log.
+fn recent_runs(log: &str) -> String {
+    let starts: Vec<usize> = log
+        .match_indices("\"app.started\"")
+        .map(|(at, _)| log[..at].rfind('\n').map_or(0, |line| line + 1))
+        .collect();
+    let from = starts
+        .get(starts.len().saturating_sub(2))
+        .copied()
+        .unwrap_or(0);
+    log[from..].to_owned()
 }
 
 fn session_lines(log: &str, session: u64, started: u64, home: &str) -> String {

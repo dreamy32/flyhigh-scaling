@@ -373,10 +373,14 @@ fn a_bundle_carries_the_logs_and_the_newest_recording() {
     fs::create_dir_all(&logs).unwrap();
     fs::write(
         logs.join("flyhighscaling.jsonl"),
-        "{\"event\":\"engine.loaded\",\"message\":\"C:\\\\Users\\\\Someone\\\\app\"}\n",
+        "{\"event\":\"app.started\"}\n{\"event\":\"engine.loaded\",\"message\":\"C:\\\\Users\\\\Someone\\\\app\"}\n",
     )
     .unwrap();
-    fs::write(logs.join("previous.jsonl"), "{\"event\":\"app.started\"}\n").unwrap();
+    fs::write(
+        logs.join("previous.jsonl"),
+        "{\"event\":\"app.started\"}\n{\"event\":\"old.run\"}\n{\"event\":\"app.started\"}\n{\"event\":\"middle.run\"}\n",
+    )
+    .unwrap();
     fs::write(base.path().join("gpu-costs.json"), "{\"10de:2684\":{}}").unwrap();
 
     let recordings = base.path().join("recordings");
@@ -400,7 +404,11 @@ fn a_bundle_carries_the_logs_and_the_newest_recording() {
     let entries = bundle_entries(&made);
     let log = String::from_utf8_lossy(bundle_entry(&entries, "logs/flyhighscaling.jsonl"));
     assert!(log.contains(r"~\\app") && !log.contains("Someone"), "{log}");
-    assert!(bundle_entry(&entries, "logs/previous.jsonl").starts_with(b"{"));
+    // Only the last two runs of the app: the older run in the
+    // previous log is not months of history riding along.
+    assert!(!log.contains("old.run"), "{log}");
+    assert!(log.contains("middle.run"), "{log}");
+    assert_eq!(log.matches("app.started").count(), 2, "{log}");
     // The nested recording is rebuilt with its entries redacted,
     // never nested as it was: its own session.json held the home
     // path in the clear.
@@ -457,7 +465,8 @@ fn bundle_settings_keep_no_paths_or_window_titles() {
     assert_eq!(settings["rates"]["game.exe"], "auto");
     // Things that are not paths stay exactly as stored.
     assert_eq!(settings["gpu"], "10de:2684");
-    assert_eq!(settings["monitors"], json!(["monitor:DISPLAY1"]));
+    // Monitor device ids are stable identifiers; only the count goes.
+    assert_eq!(settings["monitors"], json!(1));
     assert_eq!(settings["record"], true);
 }
 
@@ -504,11 +513,49 @@ fn redaction_is_case_insensitive_and_stops_at_component_boundaries() {
     assert_eq!(redact(r"C:\\USERS\\ANN\\game", home), r"~\\game");
     assert_eq!(redact("C:/Users/Ann/game", home), "~/game");
     assert_eq!(redact(r#""C:\Users\Ann""#, home), r#""~""#);
-    // A different account whose name starts with this one, and
-    // sibling files, are not this home folder.
-    assert_eq!(redact(r"C:\Users\Anna\game", home), r"C:\Users\Anna\game");
-    assert_eq!(redact(r"C:\Users\Ann.bak", home), r"C:\Users\Ann.bak");
-    assert_eq!(redact(r"C:\Users\Ann-2\game", home), r"C:\Users\Ann-2\game");
     assert_eq!(redact("nothing here", ""), "nothing here");
     assert_eq!(redact(r"C:\Users\Ann\game", "C:\\Users\\Ann\\"), r"~\game");
+}
+
+#[test]
+fn redaction_covers_other_accounts_and_spellings() {
+    let home = r"C:\Users\Alexander";
+    for (text, want) in [
+        // 8.3 name, another account, a renamed profile.
+        (r"C:\Users\ALEXAN~1\game", r"~\game"),
+        (r"C:\Users\Bob\game", r"~\game"),
+        (r"C:\Users\Alexander.DESKTOP-AB12\game", r"~\game"),
+        (r"D:\Users\Bob\game", r"~\game"),
+        // UNC, with the host name.
+        (r"\\DESKTOP-AB12\C$\Users\Alexander\game", r"~\game"),
+        (r"\\server\home\Alexander\game", r"~\game"),
+        // Mixed and doubled separators, JSON spellings.
+        (r"C:\Users/Alexander\game", r"~\game"),
+        ("C:/Users\\Alexander/game", "~/game"),
+        (r"C:\Users\\Alexander\game", r"~\game"),
+        (r#""C:\\Users\\Alexander\\game""#, r#""~\\game""#),
+        // Dot components and relative paths.
+        (r"C:\Users\.\Alexander\game", r"~\game"),
+        (r"Users\Alexander\game", r"~\game"),
+        (r"..\Alexander\game", r"~\game"),
+        (r"Z:\Alexander\game", r"~\game"),
+        // Shared profiles are not an account.
+        (r"C:\Users\Public\game", r"C:\Users\Public\game"),
+        (r"C:\Users\Default\game", r"C:\Users\Default\game"),
+        // Prose is not a path.
+        ("the users Alexander and Bob", "the users Alexander and Bob"),
+    ] {
+        assert_eq!(redact(text, home), want, "{text}");
+    }
+    // An empty USERPROFILE does not turn redaction off.
+    assert_eq!(redact(r"C:\Users\Bob\game", ""), r"~\game");
+    // A profile outside \Users\, and a name with a space.
+    assert_eq!(
+        redact(r"D:\Profiles\Ann\game", r"D:\Profiles\Ann"),
+        r"~\game"
+    );
+    assert_eq!(
+        redact(r"C:\Users\Ann Smith\game", r"C:\Users\Ann Smith"),
+        r"~\game"
+    );
 }

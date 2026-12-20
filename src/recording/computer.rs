@@ -109,7 +109,6 @@ fn gpus() -> Vec<Value> {
         gpus.push(json!({
             "name": String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'),
             "id": format!("{:04x}:{:04x}", desc.VendorId, desc.DeviceId),
-            "luid": crate::adapters::format_luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
             "memory_mb": desc.DedicatedVideoMemory >> 20,
             "driver": driver.ok(),
         }));
