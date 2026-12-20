@@ -516,6 +516,7 @@ impl Painter {
                     let mut readout = Readout::default();
                     let mut shading = Shade::default();
                     let mut failed = false;
+                    let mut last: Option<u64> = None;
                     while !stop.load(Ordering::Acquire) {
                         let started = Instant::now();
                         let current = *scene.lock().unwrap();
@@ -539,7 +540,21 @@ impl Painter {
                                 every = SMOOTH;
                             }
                             match frame_image(hud, &layout, scene.frame) {
-                                Ok(painted) => *image.lock().unwrap() = Some(painted),
+                                // An unchanged HUD must not force a
+                                // full-frame copy and present three
+                                // times a second over a static scene.
+                                Ok(painted) => {
+                                    let mut hash =
+                                        u64::from(painted.width) << 32 | u64::from(painted.height);
+                                    for byte in &painted.pixels {
+                                        hash =
+                                            (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+                                    }
+                                    if last != Some(hash) {
+                                        last = Some(hash);
+                                        *image.lock().unwrap() = Some(painted);
+                                    }
+                                }
                                 Err(error) => {
                                     shared.log(
                                         "warn",

@@ -261,10 +261,22 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
+                    // In the tray there is nothing to redraw, but
+                    // this thread woke on every vblank forever
+                    // (360/s on a 360 Hz monitor) invalidating
+                    // hidden windows.
+                    let mut visible = false;
                     for hwnd in all_windows.read().iter() {
                         unsafe {
-                            let _ = RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
+                            if IsWindowVisible(hwnd.as_raw()).as_bool() {
+                                visible = true;
+                                let _ =
+                                    RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
+                            }
                         }
+                    }
+                    if !visible {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                 }
             })

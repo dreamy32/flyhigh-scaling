@@ -1,7 +1,10 @@
 use std::{
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use windows::{
@@ -26,6 +29,16 @@ pub(crate) struct Sample {
 struct Measured {
     latest: Mutex<Option<Sample>>,
     adapters: Mutex<Vec<(String, u64)>>,
+    // When a reader last asked. Nobody reads in the tray without a
+    // session, and PDH sampling every 250 ms forever is pure idle
+    // cost; the sampler parks until a reader returns.
+    last_read_ms: AtomicU64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |at| at.as_millis() as u64)
 }
 
 fn measured() -> &'static Measured {
@@ -45,11 +58,15 @@ pub(crate) fn start() {
 }
 
 pub(crate) fn latest() -> Option<Sample> {
-    *measured().latest.lock().unwrap()
+    let measured = measured();
+    measured.last_read_ms.store(now_ms(), Ordering::Relaxed);
+    *measured.latest.lock().unwrap()
 }
 
 pub(crate) fn adapter_used(luid: &str) -> Option<u64> {
-    let adapters = measured().adapters.lock().unwrap();
+    let measured = measured();
+    measured.last_read_ms.store(now_ms(), Ordering::Relaxed);
+    let adapters = measured.adapters.lock().unwrap();
     let mut found = adapters
         .iter()
         .filter(|(name, _)| name.to_ascii_lowercase().starts_with(luid))
@@ -65,6 +82,9 @@ fn sample_forever(measured: &Measured) {
     gpu.collect();
     loop {
         thread::sleep(PERIOD);
+        if now_ms().saturating_sub(measured.last_read_ms.load(Ordering::Relaxed)) > 2_000 {
+            continue;
+        }
         gpu.collect();
         let (gpu_all, vram_all) = gpu.adapter();
         *measured.latest.lock().unwrap() = Some(Sample {
