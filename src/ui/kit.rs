@@ -222,13 +222,6 @@ impl Button {
         self
     }
 
-    /// Narrower pills: seven settings tabs plus Reset must fit the
-    /// minimum window width.
-    pub(crate) fn compact(mut self) -> Self {
-        self.compact = true;
-        self
-    }
-
     pub(crate) fn active(mut self, active: bool) -> Self {
         self.active = active;
         self
@@ -800,6 +793,13 @@ impl Segmented {
 
     pub(crate) fn inset(mut self) -> Self {
         self.inset = true;
+        self
+    }
+
+    /// Narrower pills: seven settings tabs plus Reset must fit the
+    /// minimum window width.
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
