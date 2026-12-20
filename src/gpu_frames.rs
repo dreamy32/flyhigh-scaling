@@ -431,7 +431,6 @@ struct Pending {
     reference: Option<Arc<GpuFrame>>,
     slot: usize,
     composed: Instant,
-    size: (u32, u32),
 }
 
 #[derive(Default)]
@@ -708,7 +707,7 @@ impl Frames {
         if deliver {
             drain(&state);
         } else {
-            abandon(&state);
+            abandon(&state, true);
         }
         {
             let mut inner = state.inner.lock().unwrap();
@@ -887,7 +886,6 @@ impl Frames {
             reference,
             slot,
             composed,
-            size,
         });
         inner.submitted = Some(frame);
         inner.stats.submitted += 1;
@@ -938,7 +936,7 @@ fn resolver(state: &AsyncState) {
                 // Backstop for a receiver dropped without
                 // shutdown_async: never drop pending frame Arcs
                 // while their dispatches may still be queued.
-                abandon(state);
+                abandon(state, true);
                 return;
             }
             if inner.disabled || inner.pending.is_empty() {
@@ -1026,16 +1024,17 @@ fn resolve_oldest(state: &AsyncState) {
     }
 }
 
-/// Abandon pending verdicts without delivering them (the session is
-/// stopping): wait out any deliverer, then blocking-map each
-/// pending slot so the queued dispatch is known complete before
-/// its frame Arc is dropped. A slot whose blocking map still fails
-/// has its frames quarantined in the state instead, so the pool
-/// can never recycle a texture the GPU may still be writing.
-fn abandon(state: &AsyncState) {
+/// Abandon pending verdicts without delivering them: blocking-map
+/// each pending slot so the queued dispatch is known complete
+/// before its frame Arc is dropped. A slot whose map still fails
+/// has its frames quarantined in the state, so the pool can never
+/// recycle a texture the GPU may still be writing. Called from
+/// shutdown (waits out any deliverer) and from inside the
+/// deliverer role itself (already it).
+fn abandon(state: &AsyncState, wait_for_deliverer: bool) {
     let pending: Vec<Pending> = {
         let mut inner = state.inner.lock().unwrap();
-        while inner.delivering {
+        while wait_for_deliverer && inner.delivering {
             inner = state.delivered.wait(inner).unwrap();
         }
         inner.counted = None;
@@ -1072,7 +1071,7 @@ fn abandon(state: &AsyncState) {
 /// the decider travels with the role. A readback error disables
 /// async dedup and drains the ring blocking, delivering what is
 /// still readable; if even that fails, the rest are abandoned via
-/// the quarantine in `abandon_pending`, the counted frame is
+/// the quarantine in `abandon`, the counted frame is
 /// forgotten, and the synchronous path resumes with a forced `New`.
 fn deliver_loop(state: &AsyncState, mode: Resolve) {
     let mut decider = {
@@ -1135,7 +1134,7 @@ fn deliver_loop(state: &AsyncState, mode: Resolve) {
                     // Even the blocking drain cannot read this slot:
                     // abandon what is left, quarantining frames
                     // whose completion cannot be proven.
-                    abandon_pending(state);
+                    abandon(state, false);
                     break 'deliver;
                 }
                 // Drain the rest blocking, delivering what is readable.
@@ -1155,41 +1154,11 @@ fn deliver_loop(state: &AsyncState, mode: Resolve) {
     state.wake.notify_all();
 }
 
-/// Abandon the pending queue from inside the deliverer role: same
-/// completion wait and quarantine as `abandon`, without waiting on
-/// a deliverer (this thread is it).
-fn abandon_pending(state: &AsyncState) {
-    let pending: Vec<Pending> = {
-        let mut inner = state.inner.lock().unwrap();
-        inner.counted = None;
-        inner.submitted = None;
-        inner.pending.drain(..).collect()
-    };
-    let reads: Vec<ID3D11Buffer> = {
-        let inner = state.inner.lock().unwrap();
-        pending
-            .iter()
-            .map(|pending| inner.slots[pending.slot].read.clone())
-            .collect()
-    };
-    let mut quarantined = Vec::new();
-    for (pending, read) in pending.into_iter().zip(reads) {
-        if !matches!(map_flag(&state.context, &read, true), Ok(Some(_))) {
-            quarantined.push(pending.frame);
-            quarantined.extend(pending.reference);
-        }
-    }
-    if !quarantined.is_empty() {
-        state.inner.lock().unwrap().quarantined.extend(quarantined);
-    }
-}
-
 /// Decide one resolved frame and hand it to the sink, outside the
 /// inner lock. The readback landing proves the dispatch that wrote
 /// the frame has completed, so delivering it now carries the same
 /// guarantee the synchronous blocking map gave.
 fn deliver(state: &AsyncState, decider: &mut Decider, pending: Pending, changed: Changed) {
-    assert_eq!(pending.size, pending.frame.size);
     let changed = pending.reference.is_some().then_some(changed);
     let verdict = decider.decide(changed, &mut |mask| {
         state.sink.counts(pending.composed, mask)
