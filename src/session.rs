@@ -582,7 +582,7 @@ impl Shared {
         if self.trace_folder.is_some() {
             pacer.record("FlyHighScaling")?;
         }
-        let mut playback = Playback::new(pacer, content != Content::Game, state.pacing.spread == 0);
+        let mut playback = Playback::new(pacer, content != Content::Game);
         playback.recorder = self.recorder.clone();
         state.game = content == Content::Game;
         state.playback = Some(playback);
@@ -986,7 +986,7 @@ impl Shared {
             return;
         };
         let options = pacer_options(playback.pacer_options(), &pacing, content, polling);
-        let result = playback.set_pacer_options(Instant::now(), &options, pacing.spread == 0);
+        let result = playback.set_pacer_options(Instant::now(), &options);
         drop(state);
         match result {
             Ok(()) => self.log(
@@ -2740,7 +2740,7 @@ impl Session {
         if let Some(playback) = state.playback.as_mut() {
             let polling = self.shared.polling.load(Ordering::Relaxed);
             let options = pacer_options(playback.pacer_options(), &generation, content, polling);
-            playback.set_pacer_options(Instant::now(), &options, generation.spread == 0)?;
+            playback.set_pacer_options(Instant::now(), &options)?;
         }
         drop(state);
         let cap = output_cap(&generation, content);

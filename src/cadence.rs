@@ -16,6 +16,7 @@ const MAX_SPREAD_SHARE: f64 = 0.45;
 pub(crate) struct Cadence {
     frames: VecDeque<(f64, f64)>,
     period: Option<f64>,
+    last_shown: f64,
 }
 
 impl Cadence {
@@ -24,11 +25,14 @@ impl Cadence {
             Some(&(number, last)) => {
                 let step = arrived_ms - last;
                 if step.abs() < SAME_MS {
-                    return 0.0;
+                    // Even a duplicate must not release before the
+                    // previous frame's held release.
+                    return (self.last_shown - arrived_ms).max(0.0);
                 }
                 if !(SAME_MS..STALL_MS).contains(&step) {
                     self.frames.clear();
                     self.period = None;
+                    self.last_shown = 0.0;
                     0.0
                 } else {
                     let skipped = self.period.map_or(1.0, |period| (step / period).round());
@@ -42,9 +46,11 @@ impl Cadence {
             self.frames.pop_front();
         }
         if self.frames.len() < WARM {
+            self.last_shown = self.last_shown.max(arrived_ms);
             return 0.0;
         }
         let Some((period, mut residuals, count)) = self.fit() else {
+            self.last_shown = self.last_shown.max(arrived_ms);
             return 0.0;
         };
         self.period = Some(period);
@@ -54,9 +60,15 @@ impl Cadence {
         sorted.sort_by(f64::total_cmp);
         let at = |share: f64| sorted[((sorted.len() - 1) as f64 * share).round() as usize];
         if at(ENVELOPE) - at(1.0 - ENVELOPE) > MAX_SPREAD_SHARE * period {
+            self.last_shown = self.last_shown.max(arrived_ms);
             return 0.0;
         }
-        (at(ENVELOPE) - own).clamp(0.0, MAX_HOLD_MS.min(MAX_HOLD_SHARE * period))
+        let hold = (at(ENVELOPE) - own).clamp(0.0, MAX_HOLD_MS.min(MAX_HOLD_SHARE * period));
+        // Releases never go backwards: a jittered arrival after a
+        // held frame would otherwise show before it.
+        let hold = hold.max(self.last_shown - arrived_ms).max(0.0);
+        self.last_shown = arrived_ms + hold;
+        hold
     }
 
     fn fit(&self) -> Option<(f64, [f64; WINDOW], usize)> {

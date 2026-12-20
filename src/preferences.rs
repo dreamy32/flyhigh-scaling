@@ -269,12 +269,21 @@ impl Preset {
             camera_warp: generation.camera_warp,
             warp_fov: generation.warp_fov,
             mouse_path: generation.mouse_path,
+            // Warp-only is the same choice expressed as a rate: a
+            // preset must not silently switch it off either.
+            rate: if generation.rate == OutputRate::Warp {
+                OutputRate::Warp
+            } else {
+                defaults.rate
+            },
             ..defaults
         };
         match self {
             Self::LowestLatency => {
                 generation.quality = Quality::Fast;
-                generation.rate = OutputRate::Multiplier;
+                if generation.rate != OutputRate::Warp {
+                    generation.rate = OutputRate::Multiplier;
+                }
                 generation.factor = 2;
                 generation.spread = 25;
                 generation.content = Content::Game;

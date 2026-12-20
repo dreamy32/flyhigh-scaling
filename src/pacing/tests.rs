@@ -10,7 +10,7 @@ fn auto_around(fps: f64, hold: bool) -> (usize, f64) {
     let mut options = runtime.pacer_defaults();
     options.low_latency = 1;
     options.max_factor = 8;
-    let mut playback = Playback::new(Pacer::new(runtime, &options).unwrap(), false, true);
+    let mut playback = Playback::new(Pacer::new(runtime, &options).unwrap(), false);
     let start = Instant::now();
     let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
     let pixels = Pixels::Cpu(Arc::from([0_u8; 4]));
@@ -88,18 +88,4 @@ fn auto_does_not_go_off_and_on_around_half_the_refresh_rate() {
         assert!(held <= 2, "{held}");
         assert!(held_shown > capped_shown);
     }
-}
-
-#[test]
-fn a_rate_on_the_line_does_not_flip_the_slow_spread() {
-    let mut slow = false;
-    let mut flips = 0;
-    for n in 0..200 {
-        let now = is_slow(slow, 20.0 + if n % 2 == 0 { 0.9 } else { -0.9 });
-        flips += u32::from(now != slow);
-        slow = now;
-    }
-    assert!(slow && flips == 1, "{flips} flips");
-    assert!(!is_slow(slow, 1000. / 60.));
-    assert!(is_slow(false, 1000. / 30.));
 }
