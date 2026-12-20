@@ -44,6 +44,33 @@ Goal: minimum felt input lag. Interpolation cannot beat one source interval
   work keeps its cadence.
 - Auto render scale now budgets against up to 120 fps source (was 60).
 
+## Second pass (2026-12-20, after the fixes above)
+
+Review of the fix commit found and fixed: capture retry never tried
+`Default+Default`; async pair cost was stamped at collection time, not fence
+completion (the pacer was fed most of a source interval); `State.game` unset
+until first playback (never in warp-only); preview window hit-testing broken
+by the overlay's `HTTRANSPARENT`; composed lead reset on transient statistics
+failure; slow-source spread floor overriding an explicit spread; zones not
+sampled on the CPU capture path.
+
+A repeat audit also found, not in the first list: warp waits synchronously on
+its GPU fence in the present thread under the GENERATION lock; `serve()` waits
+each mid's fence before submitting the pair (GPU bubble); nobody requests
+timer resolution, so condvar/sleep waits can floor at ~15.6 ms; hot threads are
+HIGHEST inside a NORMAL priority class (below a HIGH-class game's threads);
+`mouse::since` scans the whole 3 s buffer under locks; cadence allocates and
+sorts under the state lock per frame; the shared D3D11 immediate context means
+the capture `Map` can stall present's `CopyResource` too.
+
+Decisions from the second pass: polling present without tearing is a
+non-fix (the show slot does not move without a tearing flag; gain 0, risk of
+Present blocking and judder) — hysteresis for past-composition instead. Warp
+extrapolation to photon time must not be done blind: whether `now_ms` may be
+in the future and whether the engine already extrapolates is undocumented
+(bug report item 6); the safe host part is draining the mouse last before
+`fh_stream_warp`.
+
 ## Still there (next steps, in order)
 
 1. **Synchronous `Map(READ)` per captured frame** in duplicate detection
