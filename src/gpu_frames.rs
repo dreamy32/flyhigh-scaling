@@ -716,8 +716,11 @@ impl Frames {
                 self.previous = inner.counted.take();
             }
             log_stats(&inner, "shutdown");
+            // Under the lock the resolver checks the predicate with:
+            // storing outside it can lose the wakeup between its
+            // check and its wait, hanging the join below.
+            state.stopped.store(true, Ordering::Release);
         }
-        state.stopped.store(true, Ordering::Release);
         state.wake.notify_all();
         if let Some(thread) = self.async_thread.take() {
             let _ = thread.join();
@@ -906,7 +909,9 @@ impl Drop for Frames {
         // receiver goes away without it, still tell the thread to
         // stop so it releases the sink (and with it the session).
         if let Some(state) = &self.async_state {
+            let _inner = state.inner.lock().unwrap();
             state.stopped.store(true, Ordering::Release);
+            drop(_inner);
             state.wake.notify_all();
         }
     }
@@ -937,7 +942,15 @@ fn resolver(state: &AsyncState) {
                 return;
             }
             if inner.disabled || inner.pending.is_empty() {
-                drop(state.wake.wait(inner).unwrap());
+                // Timed as a backstop: a lost wakeup must not park
+                // this thread (and shutdown's join) forever.
+                drop(
+                    state
+                        .wake
+                        .wait_timeout(inner, Duration::from_millis(50))
+                        .unwrap()
+                        .0,
+                );
                 continue;
             }
         }
