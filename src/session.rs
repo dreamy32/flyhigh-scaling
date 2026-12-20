@@ -1561,6 +1561,7 @@ impl Shared {
             pair_wait_failed: 0,
             pool_exhausted_logged: false,
             calibration_read: Instant::now(),
+            last_mid_done: None,
             pair_tx,
             pair_rx,
             pair_generation: 0,
@@ -1631,6 +1632,10 @@ struct Worker<'a> {
     pair_wait_failed: u64,
     pool_exhausted_logged: bool,
     calibration_read: Instant,
+    /// When the last mid fence of the latest batch landed: the pair
+    /// queues behind those mids, so its cost clock starts there,
+    /// not at push, or the mids are counted twice.
+    last_mid_done: Option<Instant>,
     pair_tx: mpsc::SyncSender<(Arc<Waiter>, u64, Instant, u64)>,
     pair_rx: mpsc::Receiver<(u64, Duration)>,
     pair_generation: u64,
@@ -1773,6 +1778,7 @@ impl Worker<'_> {
         }
         match pending? {
             Some(Ok((waiter, mark, started))) => {
+                let started = self.last_mid_done.map_or(started, |done| started.max(done));
                 let job = (waiter, mark, started, self.pair_generation);
                 match self.pair_tx.try_send(job) {
                     Ok(()) => {}
@@ -2461,6 +2467,7 @@ impl Worker<'_> {
         } = batch;
         let mut last = started;
         let mut first_error = None;
+        let mut answered_any = false;
         // Marks land in order on one queue: after a wait fails,
         // waiting on each later mid only multiplies the stall.
         let mut fence_dead = false;
@@ -2472,6 +2479,7 @@ impl Worker<'_> {
                         .flatten()
                     {
                         Some(Ok(())) => {
+                            answered_any = true;
                             let now = Instant::now();
                             let cost = now.saturating_duration_since(last);
                             last = now;
@@ -2524,6 +2532,9 @@ impl Worker<'_> {
             }
             drop(state);
             self.shared.generated_signal.set();
+        }
+        if answered_any {
+            self.last_mid_done = Some(last);
         }
         match first_error {
             Some(error) => Err(error),
