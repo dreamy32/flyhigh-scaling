@@ -357,11 +357,7 @@ impl Api {
     /// report is read several times a second and a fresh zeroed 64 KiB
     /// allocation each time is pure overhead. The buffer only ever
     /// grows, and only when the engine asks for more room.
-    fn json_into(
-        &self,
-        scratch: &mut Vec<u8>,
-        write: impl Fn(*mut c_char, usize) -> i32,
-    ) -> String {
+    fn json_into(scratch: &mut Vec<u8>, write: impl Fn(*mut c_char, usize) -> i32) -> String {
         let mut size = scratch.len().max(64 * 1024);
         let written = loop {
             if scratch.len() < size {
@@ -1313,9 +1309,9 @@ impl Pacer {
 
     pub(crate) fn report(&mut self) -> String {
         let started = Instant::now();
-        let api = self.api();
-        let report = api.json_into(&mut self.report_scratch, |buffer, cap| unsafe {
-            (api.pacer_report)(self.handle.as_ptr(), buffer, cap)
+        let (pacer_report, handle) = (self.api().pacer_report, self.handle.as_ptr());
+        let report = Api::json_into(&mut self.report_scratch, |buffer, cap| unsafe {
+            pacer_report(handle, buffer, cap)
         });
         let us = started.elapsed().as_micros() as u64;
         self.report_calls.fetch_add(1, Ordering::Relaxed);
