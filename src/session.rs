@@ -757,11 +757,24 @@ impl Shared {
         })();
         drop(gpu);
         let turned = turned.and_then(|turned| match turned {
-            Some((pixels, waiter, mark)) => waiter.wait(mark).map(|()| {
-                #[cfg(test)]
-                tests_warp_sample(mouse_read, &pixels);
-                Some(pixels)
-            }),
+            // Bounded: a hung fence must not park the present
+            // thread for the generic 1 s wait, and a timeout is a
+            // missed warp, not a latched warp failure. The texture
+            // Arc drops here; the pool may reuse it only once its
+            // strong count allows, and the queued warp write is
+            // ordered before any later submit on the same queue.
+            Some((pixels, waiter, mark)) => match waiter.wait_for(mark, Duration::from_millis(8)) {
+                Ok(true) => {
+                    #[cfg(test)]
+                    tests_warp_sample(mouse_read, &pixels);
+                    Ok(Some(pixels))
+                }
+                Ok(false) => {
+                    self.state.lock().unwrap().metrics.warp_missed += 1;
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            },
             None => Ok(None),
         });
         // The stream was dropped or rebuilt while the warp fence was

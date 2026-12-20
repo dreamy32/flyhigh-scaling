@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use windows::{
@@ -241,7 +241,18 @@ unsafe impl Sync for Waiter {}
 
 impl Waiter {
     pub(crate) fn wait(&self, mark: u64) -> Result<()> {
-        wait(&self.fence, &self.done, mark)
+        wait(&self.fence, &self.done, mark, WAIT_MS).map(|_| ())
+    }
+
+    /// Bounded wait: `Ok(false)` on timeout, for callers on a
+    /// deadline that would rather skip than stall (warp).
+    pub(crate) fn wait_for(&self, mark: u64, limit: Duration) -> Result<bool> {
+        wait(
+            &self.fence,
+            &self.done,
+            mark,
+            limit.as_millis().clamp(1, u128::from(WAIT_MS)) as u32,
+        )
     }
 }
 
@@ -255,17 +266,20 @@ fn cached_waiter(slot: &mut Option<Arc<Waiter>>, fence: &ID3D11Fence) -> Result<
     Ok(slot.clone().unwrap())
 }
 
-fn wait(fence: &ID3D11Fence, done: &Owned<HANDLE>, mark: u64) -> Result<()> {
+fn wait(fence: &ID3D11Fence, done: &Owned<HANDLE>, mark: u64, limit_ms: u32) -> Result<bool> {
     unsafe {
         if fence.GetCompletedValue() >= mark {
-            return Ok(());
+            return Ok(true);
         }
         fence.SetEventOnCompletion(mark, **done)?;
-        if WaitForSingleObject(**done, WAIT_MS) != WAIT_OBJECT_0 {
-            bail!("Waiting for a generated frame");
+        if WaitForSingleObject(**done, limit_ms) != WAIT_OBJECT_0 {
+            if limit_ms >= WAIT_MS {
+                bail!("Waiting for a generated frame");
+            }
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn hardware_device() -> Result<ID3D11Device> {
