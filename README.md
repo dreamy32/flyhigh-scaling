@@ -47,3 +47,9 @@ FlyHighScaling is free. If it is useful to you: [ko-fi.com/monzikxd](https://ko-
 
 Built on the [FlyHigh Engine](https://github.com/getflyhigh/flyhigh-engine) and its models. Other components and their
 licences: [Third-party](docs/how-it-works.md#third-party). Building the app yourself: [Build from source](docs/building.md).
+
+## License
+
+Apache License 2.0, see [`LICENSE`](LICENSE). It covers the code of this repository; the FlyHigh models that ship with a
+build have their [own licence](https://github.com/getflyhigh/flyhigh-engine/blob/main/models/WEIGHTS_LICENSE.md), and
+the other components theirs ([Third-party](docs/how-it-works.md#third-party)).
