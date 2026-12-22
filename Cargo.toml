@@ -1,6 +1,6 @@
 [package]
 name = "flyhighscaling"
-version = "0.2.2-b"
+version = "0.2.3-b"
 edition = "2024"
 rust-version = "1.95"
 publish = false

@@ -231,6 +231,8 @@ fn windows_above(window: HWND, area: RECT) -> Vec<String> {
 }
 
 const PRESENT_LEAD: Duration = Duration::from_millis(1);
+const LEAST_GAP: f64 = 0.8;
+const ROOM_FOR: Duration = Duration::from_secs(1);
 // WM_DISPLAYCHANGE is documented for a change of resolution, not of refresh rate alone.
 const REFRESH_READ: Duration = Duration::from_secs(1);
 // Frame statistics can name another presentation mode for a single present.
@@ -431,6 +433,8 @@ pub(crate) fn run(
     let polls = poll_setting.as_deref() != Ok("0");
     let always_polls = tearing && poll_setting.as_deref() == Ok("always");
     let mut polled;
+    let mut early = false;
+    let mut room_since: Option<Instant> = None;
     let mut last_poll = Instant::now();
     let mut stepping = aside::Aside::new(Instant::now());
     let mut aside = false;
@@ -493,9 +497,26 @@ pub(crate) fn run(
         } else {
             None
         };
-        let polling =
-            tearing && (past_composition || always_polls) && polls && uncapped_tick.is_none();
-        shared.set_polling(polling);
+        let tears = tearing && (past_composition || always_polls);
+        let room = shared
+            .factor_with_room(hz, early)
+            .filter(|_| !tears && !preview && matches!(target, Target::Window(_)));
+        match room {
+            Some(_) => {
+                room_since.get_or_insert_with(Instant::now);
+            }
+            None => room_since = None,
+        }
+        early = room_since.is_some_and(|since| since.elapsed() >= ROOM_FOR);
+        let polling = (tears || early) && polls && uncapped_tick.is_none();
+        shared.set_polling(polling.then(|| crate::session::Polling {
+            gap: if early {
+                period.mul_f64(LEAST_GAP)
+            } else {
+                Duration::ZERO
+            },
+            doubled: early && room == Some(2),
+        }));
         if let Some(tick) = uncapped_tick {
             let now = Instant::now();
             next_tick = if next_tick + tick < now {

@@ -33,7 +33,7 @@ change running sessions at once; the other settings make their streams anew.
 | | Default | Lowest latency | Balanced | Maximum quality |
 |---|---|---|---|---|
 | Quality | Normal | Fast | Normal | Maximum |
-| Output rate | Auto, up to x8 | Fixed x2 | Auto, up to x8 | Auto, up to x8 |
+| Output rate | Auto, up to x8 | Auto, up to x2 | Auto, up to x8 | Auto, up to x8 |
 | Spread | Auto | 50 % | 100 % | 100 % |
 | Even frame pacing | Off | Off | On | On |
 

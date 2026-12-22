@@ -22,6 +22,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::session::{Picture, Pixels};
 
+const BUFFERS: u32 = 3;
 const RECENT: usize = 1;
 const MOVE_AFTER: u32 = 120;
 
@@ -168,7 +169,7 @@ impl Flip {
             match &self.swapchain {
                 Some((swapchain, current)) if *current != size => {
                     swapchain.ResizeBuffers(
-                        2,
+                        BUFFERS,
                         size.0,
                         size.1,
                         DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -188,7 +189,7 @@ impl Flip {
                             Quality: 0,
                         },
                         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                        BufferCount: 2,
+                        BufferCount: BUFFERS,
                         Scaling: DXGI_SCALING_STRETCH,
                         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                         AlphaMode: DXGI_ALPHA_MODE_IGNORE,

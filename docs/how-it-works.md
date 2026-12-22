@@ -19,6 +19,8 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
   than only on ticks.
 - **Delay.** Game mode adds about one source frame plus the generation time. Video and Anime keep one frame of
   lookahead for an even pace.
+  While a game in a window leaves the display refreshes to spare, a frame goes out as soon as it is ready
+  instead of waiting for a refresh.
 
 Frames stay on the GPU; only when FlyHigh runs on another GPU than the capture (one picked by hand in
 **Settings → Engine**) do they go through the CPU. A frame is queued 1 ms before the vblank it goes out on.
