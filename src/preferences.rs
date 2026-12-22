@@ -36,9 +36,9 @@ pub(crate) struct AppMatch {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Appearance {
-    #[default]
     Light,
     Dark,
+    #[default]
     System,
 }
 
