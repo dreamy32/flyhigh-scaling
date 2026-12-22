@@ -259,7 +259,7 @@ pub(crate) struct Shared {
     streams_dropped: AtomicU64,
     warp_failed: AtomicBool,
     pub(crate) generated_signal: Signal,
-    polling: AtomicBool,
+    polling: AtomicU64,
     lost: AtomicBool,
     crosshair: Mutex<Option<crate::crosshair::Shape>>,
     crosshair_changed: AtomicBool,
@@ -389,7 +389,7 @@ impl Shared {
     fn new_playback(&self, runtime: &Arc<Runtime>) -> anyhow::Result<()> {
         let content = self.content();
         let mut state = self.state.lock().unwrap();
-        let polling = self.polling.load(Ordering::Relaxed);
+        let polling = Polling::unpack(self.polling.load(Ordering::Relaxed));
         let options = pacer_options(runtime.pacer_defaults()?, &state.pacing, content, polling);
         let mut pacer = crate::framegen::Pacer::new(runtime.clone(), &options)?;
         if self.trace_folder.is_some() {
@@ -720,8 +720,22 @@ impl Shared {
         }
     }
 
-    pub(crate) fn set_polling(&self, polling: bool) {
-        if self.polling.swap(polling, Ordering::Relaxed) == polling {
+    pub(crate) fn factor_with_room(&self, hz: u32, already: bool) -> Option<u32> {
+        if self.content() != Content::Game {
+            return None;
+        }
+        let state = self.state.lock().unwrap();
+        let pacing = &state.pacing;
+        if pacing.even_pacing || pacing.camera_warp {
+            return None;
+        }
+        let source = state.playback.as_ref()?.source_hz()?;
+        free_refreshes(pacing, source, f64::from(hz), already)
+    }
+
+    pub(crate) fn set_polling(&self, polling: Option<Polling>) {
+        let packed = Polling::pack(polling);
+        if self.polling.swap(packed, Ordering::Relaxed) == packed {
             return;
         }
         let content = self.content();
@@ -737,7 +751,13 @@ impl Shared {
             Ok(()) => self.log(
                 "info",
                 "pacer.polling",
-                format!("{polling}; spread {}", options.spread),
+                format!(
+                    "{}; least gap {:.2} ms; spread {}; steady x2 {}",
+                    polling.is_some(),
+                    options.min_present_interval_ms,
+                    options.spread,
+                    polling.is_some_and(|polling| polling.doubled)
+                ),
             ),
             Err(error) => self.log("warn", "pacer.options_failed", format!("{error:#}")),
         }
@@ -1804,20 +1824,65 @@ pub(crate) fn tests_calibration(report: &str) -> Option<WarpCalibration> {
     calibration(report)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Polling {
+    pub gap: Duration,
+    pub doubled: bool,
+}
+
+impl Polling {
+    fn pack(polling: Option<Self>) -> u64 {
+        polling.map_or(0, |polling| {
+            ((polling.gap.as_micros() as u64 + 1) << 1) | u64::from(polling.doubled)
+        })
+    }
+
+    fn unpack(packed: u64) -> Option<Self> {
+        (packed >> 1).checked_sub(1).map(|gap| Self {
+            gap: Duration::from_micros(gap),
+            doubled: packed & 1 == 1,
+        })
+    }
+}
+
+fn free_refreshes(
+    generation: &Generation,
+    source_hz: f64,
+    display_hz: f64,
+    already: bool,
+) -> Option<u32> {
+    let (share, margin) = if already { (0.95, 0.1) } else { (0.85, 0.25) };
+    let factor = match generation.rate {
+        OutputRate::Auto => (display_hz / source_hz + margin)
+            .floor()
+            .clamp(1., f64::from(generation.max_factor)),
+        OutputRate::Multiplier => f64::from(generation.factor),
+        OutputRate::Display | OutputRate::Fps | OutputRate::Warp => return None,
+    };
+    (source_hz * factor <= display_hz * share).then_some(factor as u32)
+}
+
 fn pacer_options(
     mut options: PacerOptions,
     generation: &Generation,
     content: Content,
-    polling: bool,
+    polling: Option<Polling>,
 ) -> PacerOptions {
     options.low_latency = u32::from(content == Content::Game);
     options.uneven_source = u32::from(content == Content::Game && generation.even_pacing);
     options.timestamps = options.uneven_source;
     options.spread = if content == Content::Game {
-        generation.spread(polling)
+        generation.spread(polling.is_some())
     } else {
         1.
     };
+    if content == Content::Game {
+        options.delay_floor_ms = START_DELAY_MS;
+        options.pair_cost_seed_ms = PAIR_COST_GUESS_MS;
+        options.mid_cost_seed_ms = MID_COST_GUESS_MS;
+    }
+    options.min_present_interval_ms =
+        polling.map_or(0., |polling| polling.gap.as_secs_f64() * 1000.);
     options.lookahead = u32::from(content != Content::Game);
     options.mode = match generation.rate {
         OutputRate::Auto => 0,
@@ -1828,6 +1893,9 @@ fn pacer_options(
     };
     options.max_factor = generation.max_factor;
     options.factor = generation.factor;
+    if generation.rate == OutputRate::Auto && polling.is_some_and(|polling| polling.doubled) {
+        (options.mode, options.factor) = (1, 2);
+    }
     options.target_fps = f64::from(generation.fps);
     options.limit_to_display = u32::from(generation.limit_to_display);
     options.compute_budget = match generation.gpu_limit {
@@ -1838,6 +1906,9 @@ fn pacer_options(
 }
 
 const FLYHIGH_COMPUTE_BUDGET: f64 = 0.9;
+const START_DELAY_MS: f64 = 10.;
+const PAIR_COST_GUESS_MS: f64 = 2.;
+const MID_COST_GUESS_MS: f64 = 1.;
 
 pub(crate) struct Session {
     shared: Arc<Shared>,
@@ -1989,7 +2060,7 @@ impl Session {
         let content = self.shared.content();
         let mut state = self.shared.state.lock().unwrap();
         if let Some(playback) = state.playback.as_mut() {
-            let polling = self.shared.polling.load(Ordering::Relaxed);
+            let polling = Polling::unpack(self.shared.polling.load(Ordering::Relaxed));
             let options = pacer_options(playback.pacer_options(), &generation, content, polling);
             playback.set_pacer_options(Instant::now(), &options)?;
         }

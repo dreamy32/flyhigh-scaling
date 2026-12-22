@@ -93,6 +93,12 @@ impl Playback {
         }
     }
 
+    pub(crate) fn source_hz(&self) -> Option<f64> {
+        self.interval_ms
+            .filter(|interval| *interval > 0.0)
+            .map(|interval| 1000.0 / interval)
+    }
+
     pub(crate) fn pacer_options(&self) -> PacerOptions {
         self.options
     }

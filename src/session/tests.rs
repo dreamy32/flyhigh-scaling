@@ -1733,10 +1733,95 @@ fn even_pacing_takes_a_game_s_capture_times_as_arrivals() {
         ..Generation::default()
     };
     let paced = |generation: &Generation, content| {
-        let options = pacer_options(PacerOptions::default(), generation, content, false);
+        let options = pacer_options(PacerOptions::default(), generation, content, None);
         (options.uneven_source, options.timestamps)
     };
     assert_eq!(paced(&even, Content::Game), (1, 1));
     assert_eq!(paced(&even, Content::Video), (0, 0));
     assert_eq!(paced(&Generation::default(), Content::Game), (0, 0));
+}
+
+#[test]
+fn frames_go_out_early_only_while_the_display_has_refreshes_to_spare() {
+    let auto = |max_factor| Generation {
+        max_factor,
+        ..Generation::default()
+    };
+    let room = |generation: &Generation, source| free_refreshes(generation, source, 240., false);
+    for source in [45., 60., 74., 90., 100.] {
+        assert_eq!(room(&auto(2), source), Some(2), "{source}");
+    }
+    for source in [140., 150., 200.] {
+        assert_eq!(room(&auto(2), source), Some(1), "{source}");
+    }
+    for source in [115., 120., 125., 230.] {
+        assert_eq!(room(&auto(2), source), None, "{source}");
+    }
+    assert_eq!(room(&auto(8), 60.), None);
+    assert_eq!(room(&auto(8), 95.), Some(2));
+    let fixed = |factor| Generation {
+        rate: OutputRate::Multiplier,
+        factor,
+        ..Generation::default()
+    };
+    assert_eq!(room(&fixed(3), 60.), Some(3));
+    assert_eq!(room(&fixed(4), 60.), None);
+    assert_eq!(free_refreshes(&auto(2), 104., 240., false), None);
+    assert_eq!(free_refreshes(&auto(2), 104., 240., true), Some(2));
+    for rate in [OutputRate::Display, OutputRate::Fps, OutputRate::Warp] {
+        let generation = Generation {
+            rate,
+            ..Generation::default()
+        };
+        assert_eq!(room(&generation, 30.), None);
+    }
+}
+
+#[test]
+fn polling_carries_its_gap_and_a_steady_factor_to_the_pacer() {
+    let given = |polling| {
+        let options = pacer_options(
+            PacerOptions::default(),
+            &Generation::default(),
+            Content::Game,
+            polling,
+        );
+        (options.mode, options.min_present_interval_ms)
+    };
+    let polling = |gap, doubled| {
+        Some(Polling {
+            gap: Duration::from_micros(gap),
+            doubled,
+        })
+    };
+    for state in [
+        None,
+        polling(0, false),
+        polling(3333, false),
+        polling(3333, true),
+    ] {
+        assert_eq!(Polling::unpack(Polling::pack(state)), state);
+    }
+    assert_eq!(given(None), (0, 0.));
+    assert_eq!(given(polling(0, false)), (0, 0.));
+    assert_eq!(given(polling(3333, false)), (0, 3.333));
+    assert_eq!(given(polling(3333, true)), (1, 3.333));
+}
+
+#[test]
+fn a_game_starts_with_a_short_delay_and_light_cost_guesses() {
+    let given = |content| {
+        let mut defaults = PacerOptions::default();
+        defaults.delay_floor_ms = 60.;
+        defaults.pair_cost_seed_ms = 4.;
+        defaults.mid_cost_seed_ms = 10.;
+        let options = pacer_options(defaults, &Generation::default(), content, None);
+        (
+            options.delay_floor_ms,
+            options.pair_cost_seed_ms,
+            options.mid_cost_seed_ms,
+        )
+    };
+    assert_eq!(given(Content::Game), (10., 2., 1.));
+    assert_eq!(given(Content::Video), (60., 4., 10.));
 }
