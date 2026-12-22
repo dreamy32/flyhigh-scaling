@@ -43,12 +43,15 @@ pub(crate) fn host_ms(time: Instant) -> f64 {
     }
 }
 
+const STEADY_WORK: f64 = 0.5;
+
 pub(crate) struct Playback {
     pacer: Pacer,
     options: PacerOptions,
     last_ms: Option<f64>,
     interval_ms: Option<f64>,
     slow: bool,
+    pair_ms: f64,
     mid_ms: f64,
     sources: VecDeque<Kept>,
     outputs: VecDeque<Kept>,
@@ -75,6 +78,7 @@ impl Playback {
             last_ms: None,
             interval_ms: None,
             slow: false,
+            pair_ms: 0.0,
             mid_ms: 0.0,
             pushed: VecDeque::new(),
             announced: None,
@@ -97,6 +101,17 @@ impl Playback {
         self.interval_ms
             .filter(|interval| *interval > 0.0)
             .map(|interval| 1000.0 / interval)
+    }
+
+    pub(crate) fn has_time_for(&self, factor: u32) -> bool {
+        let Some(interval) = self.interval_ms else {
+            return false;
+        };
+        if self.mid_ms <= 0.0 {
+            return factor <= 2;
+        }
+        let work = self.pair_ms + self.mid_ms * f64::from(factor.saturating_sub(1));
+        work <= interval * STEADY_WORK
     }
 
     pub(crate) fn pacer_options(&self) -> PacerOptions {
@@ -335,6 +350,7 @@ impl Playback {
     ) -> Result<()> {
         let now = host_ms(now);
         if let Some(ms) = pair_ms {
+            average(&mut self.pair_ms, ms);
             self.pacer
                 .cost_sample(now, crate::framegen::STAGE_PAIR, ms)?;
         }

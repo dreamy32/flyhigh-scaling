@@ -39,6 +39,7 @@ fn hud_paints_before_the_first_generated_frame() -> Result<()> {
         pacer: None,
         way: Way::default(),
         overloaded: None,
+        covered_by: None,
         zones: Some(ZonePanel {
             report: None,
             ring_drops: 0,
@@ -97,6 +98,7 @@ fn hud_paints_each_line_into_an_offscreen_bitmap() -> Result<()> {
             gdi: false,
         },
         overloaded: Some(0.98),
+        covered_by: None,
         stats: HudMetrics {
             status: "Interpolation x2",
             input: 240.0,
@@ -190,6 +192,7 @@ fn dark_text_keeps_the_coverage() -> Result<()> {
         pacer: None,
         way: Way::default(),
         overloaded: None,
+        covered_by: None,
         zones: None,
         stats: HudMetrics {
             status: "Interpolation x2",
@@ -319,6 +322,7 @@ fn an_idle_counter_is_the_mark_alone() -> Result<()> {
         pacer: None,
         way: Way::default(),
         overloaded: None,
+        covered_by: None,
         zones: None,
     };
     let (width, height) = (WIDTH as usize, height(&hud.stats, None, false) as usize);
@@ -414,6 +418,7 @@ fn the_counter_has_one_margin_all_round() -> Result<()> {
         pacer: None,
         way: Way::default(),
         overloaded: None,
+        covered_by: None,
         zones: None,
     };
     let (width, height) = (
@@ -465,6 +470,7 @@ fn the_uncapped_counter_fits_its_width() -> Result<()> {
         pacer: None,
         way: Way::default(),
         overloaded: Some(0.99),
+        covered_by: None,
         zones: None,
     };
     let (width, height) = (
@@ -509,6 +515,7 @@ fn the_mark_alone_has_an_even_ground() -> Result<()> {
             pacer: None,
             way: Way::default(),
             overloaded: None,
+            covered_by: None,
             zones: None,
         };
         let size = (

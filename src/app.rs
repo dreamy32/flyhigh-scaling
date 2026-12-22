@@ -467,6 +467,17 @@ impl FlyHighScaling {
         }
     }
 
+    pub(crate) fn covered_by(&self) -> Vec<crate::present::cover::Program> {
+        let mut programs: Vec<crate::present::cover::Program> = Vec::new();
+        for program in self.sessions.values().flat_map(Session::covered_by) {
+            if program.still_there() && programs.iter().all(|known| known.key() != program.key()) {
+                programs.push(program);
+            }
+        }
+        programs.sort_by_cached_key(|program| program.name.to_lowercase());
+        programs
+    }
+
     pub(crate) fn sessions_of(&self, application: &str) -> Vec<&Session> {
         let front =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;

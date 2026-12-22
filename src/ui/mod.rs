@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod about;
+mod cover;
 mod icons;
 mod kit;
 mod motion;
@@ -23,6 +24,8 @@ mod settings;
 mod sources;
 mod theme;
 mod tray_menu;
+
+pub(crate) use sources::display_name;
 
 use kit::{Glyph, Icon};
 use theme::{Theme, color, theme};
@@ -120,6 +123,8 @@ pub(crate) struct Panel {
     bundle_recordings: usize,
     reset_armed: Option<settings::SettingsTab>,
     add_dialog: bool,
+    cover_dialog: bool,
+    cover_steps: std::collections::HashMap<String, cover::Step>,
     app_dialog: Option<String>,
     app_dialog_menu: Option<&'static str>,
     remove_armed: bool,
@@ -195,6 +200,8 @@ impl Panel {
             starting: None,
             app_menu: None,
             add_dialog: false,
+            cover_dialog: false,
+            cover_steps: Default::default(),
             app_dialog: None,
             app_dialog_menu: None,
             remove_armed: false,
@@ -396,7 +403,8 @@ impl Panel {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let dialog = (self.add_dialog || self.app_dialog.is_some()).then_some(&self.dialog);
+        let dialog = (self.add_dialog || self.app_dialog.is_some() || self.cover_dialog)
+            .then_some(&self.dialog);
         if kit::tab_moves_focus(event, dialog, window, cx) {
             cx.stop_propagation();
             return;
@@ -406,6 +414,8 @@ impl Panel {
         }
         if self.menu_open() {
             self.close_menus();
+        } else if self.cover_dialog {
+            self.cover_dialog = false;
         } else if self.add_dialog {
             self.close_add_dialog();
         } else if self.app_dialog.is_some() {
@@ -573,7 +583,11 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
-        let dialog = self.add_dialog || self.app_dialog.is_some();
+        let covering = self.app.covered_by();
+        if covering.is_empty() {
+            self.cover_dialog = false;
+        }
+        let dialog = self.add_dialog || self.app_dialog.is_some() || self.cover_dialog;
         let bar = t.bar(dialog);
         let drag = || {
             div()
@@ -657,6 +671,7 @@ impl Render for Panel {
                     )
                     .child(self.tabs(window, cx))
                     .child(div().flex_1().h_full().relative().child(drag()))
+                    .children(self.cover_warning(&covering, dialog, cx))
                     .child(self.caption_buttons(window, cx)),
             )
             .child(
@@ -668,6 +683,14 @@ impl Render for Panel {
                     .flex()
                     .flex_col()
                     .bg(color(t.background))
+                    .children(self.cover_dialog.then(|| {
+                        deferred(kit::Appear::new(
+                            "cover-scrim",
+                            self.cover_dialog_view(&covering, cx)
+                                .track_focus(&self.dialog),
+                        ))
+                        .with_priority(3)
+                    }))
                     .children(self.add_dialog.then(|| {
                         deferred(kit::Appear::new(
                             "add-scrim",

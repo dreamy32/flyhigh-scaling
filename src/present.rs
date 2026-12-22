@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod aside;
+pub(crate) mod cover;
 mod cursor;
 mod flip;
 mod hud;
@@ -182,7 +183,53 @@ pub(crate) fn tests_pacer_summary(report: &str) -> Option<String> {
     pacer_summary(report)
 }
 
-fn windows_above(window: HWND, area: RECT) -> Vec<String> {
+struct Above {
+    window: isize,
+    process: u32,
+    path: Option<String>,
+    class: String,
+    size: (i32, i32),
+}
+
+impl Above {
+    fn line(&self) -> String {
+        let exe = self
+            .path
+            .as_deref()
+            .and_then(|path| path.rsplit('\\').next())
+            .map_or_else(|| format!("pid {}", self.process), str::to_owned);
+        format!("{exe} · {} · {}×{}", self.class, self.size.0, self.size.1)
+    }
+}
+
+fn covering(window: HWND, area: RECT) -> Vec<cover::Program> {
+    let mut programs: Vec<cover::Program> = Vec::new();
+    for above in windows_above(window, area) {
+        if above.process == std::process::id() {
+            continue;
+        }
+        if let Some(known) = programs
+            .iter_mut()
+            .find(|program| program.process == above.process)
+        {
+            known.windows.push(above.window);
+            continue;
+        }
+        let name = above.path.as_deref().map_or_else(
+            || "an unknown program".into(),
+            |path| cover::named(path, crate::ui::display_name(path)),
+        );
+        programs.push(cover::Program {
+            name,
+            path: above.path,
+            process: above.process,
+            windows: vec![above.window],
+        });
+    }
+    programs
+}
+
+fn windows_above(window: HWND, area: RECT) -> Vec<Above> {
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     let mut found = Vec::new();
     let mut above = unsafe { GetWindow(window, GW_HWNDPREV) };
@@ -211,21 +258,16 @@ fn windows_above(window: HWND, area: RECT) -> Vec<String> {
                 let length = GetClassNameW(next, &mut class).max(0) as usize;
                 let mut process = 0;
                 GetWindowThreadProcessId(next, Some(&mut process));
-                let exe = crate::capture::application_path(process)
-                    .and_then(|path| path.rsplit('\\').next().map(str::to_owned))
-                    .unwrap_or_else(|| format!("pid {process}"));
-                found.push(format!(
-                    "{exe} · {} · {}×{}",
-                    String::from_utf16_lossy(&class[..length]),
-                    rect.right - rect.left,
-                    rect.bottom - rect.top
-                ));
+                found.push(Above {
+                    window: next.0 as isize,
+                    process,
+                    path: crate::capture::application_path(process),
+                    class: String::from_utf16_lossy(&class[..length]),
+                    size: (rect.right - rect.left, rect.bottom - rect.top),
+                });
             }
             above = GetWindow(next, GW_HWNDPREV);
         }
-    }
-    if found.is_empty() {
-        found.push("nothing above".into());
     }
     found
 }
@@ -233,6 +275,31 @@ fn windows_above(window: HWND, area: RECT) -> Vec<String> {
 const PRESENT_LEAD: Duration = Duration::from_millis(1);
 const LEAST_GAP: f64 = 0.8;
 const ROOM_FOR: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Steady {
+    held: Option<u32>,
+    next: Option<(Option<u32>, Instant)>,
+}
+
+impl Steady {
+    fn follow(&mut self, wanted: Option<u32>, now: Instant) -> Option<u32> {
+        if wanted == self.held {
+            self.next = None;
+            return self.held;
+        }
+        match self.next {
+            Some((next, since)) if next == wanted => {
+                if now.saturating_duration_since(since) >= ROOM_FOR {
+                    self.held = wanted;
+                    self.next = None;
+                }
+            }
+            _ => self.next = Some((wanted, now)),
+        }
+        self.held
+    }
+}
 // WM_DISPLAYCHANGE is documented for a change of resolution, not of refresh rate alone.
 const REFRESH_READ: Duration = Duration::from_secs(1);
 // Frame statistics can name another presentation mode for a single present.
@@ -433,8 +500,9 @@ pub(crate) fn run(
     let polls = poll_setting.as_deref() != Ok("0");
     let always_polls = tearing && poll_setting.as_deref() == Ok("always");
     let mut polled;
-    let mut early = false;
-    let mut room_since: Option<Instant> = None;
+    let mut steady = Steady::default();
+    let mut composed_since: Option<Instant> = None;
+    let mut lookout = cover::Lookout::default();
     let mut last_poll = Instant::now();
     let mut stepping = aside::Aside::new(Instant::now());
     let mut aside = false;
@@ -498,25 +566,28 @@ pub(crate) fn run(
             None
         };
         let tears = tearing && (past_composition || always_polls);
-        let room = shared
-            .factor_with_room(hz, early)
-            .filter(|_| !tears && !preview && matches!(target, Target::Window(_)));
-        match room {
-            Some(_) => {
-                room_since.get_or_insert_with(Instant::now);
-            }
-            None => room_since = None,
+        let wanted = shared
+            .steady_factor(hz, past_composition, steady.held)
+            .filter(|_| !preview && matches!(target, Target::Window(_)));
+        let factor = steady.follow(wanted, Instant::now());
+        if past_composition || tears || wanted.is_none() {
+            composed_since = None;
+        } else {
+            composed_since.get_or_insert_with(Instant::now);
         }
-        early = room_since.is_some_and(|since| since.elapsed() >= ROOM_FOR);
+        let early =
+            factor.is_some() && composed_since.is_some_and(|since| since.elapsed() >= ROOM_FOR);
         let polling = (tears || early) && polls && uncapped_tick.is_none();
-        shared.set_polling(polling.then(|| crate::session::Polling {
-            gap: if early {
-                period.mul_f64(LEAST_GAP)
-            } else {
-                Duration::ZERO
-            },
-            doubled: early && room == Some(2),
-        }));
+        shared.set_polling(crate::session::Polling {
+            gap: polling.then(|| {
+                if early {
+                    period.mul_f64(LEAST_GAP)
+                } else {
+                    Duration::ZERO
+                }
+            }),
+            steady: factor.unwrap_or_default(),
+        });
         if let Some(tick) = uncapped_tick {
             let now = Instant::now();
             next_tick = if next_tick + tick < now {
@@ -678,6 +749,22 @@ pub(crate) fn run(
             overlay_changed = false;
         }
 
+        if !preview
+            && let Target::Window(game) = target
+            && unsafe { GetForegroundWindow() }.0 as isize == game
+            && lookout.due(now)
+        {
+            if way.mode == Some(0) && visible {
+                let (shared, window) = (shared.clone(), handle.0 as isize);
+                lookout.look(move || {
+                    let programs = covering(HWND(window as _), bounds);
+                    shared.cover.see(programs, Instant::now());
+                });
+            } else {
+                shared.cover.see(Vec::new(), now);
+            }
+        }
+
         if now >= next_log {
             let status = shared.playback_status();
             if status != last_status || now >= next_sample {
@@ -702,7 +789,15 @@ pub(crate) fn run(
                             ),
                         );
                         if composed > plane + direct {
-                            let above = windows_above(HWND(window as _), bounds).join(", ");
+                            let above: Vec<String> = windows_above(HWND(window as _), bounds)
+                                .iter()
+                                .map(Above::line)
+                                .collect();
+                            let above = if above.is_empty() {
+                                "nothing above".into()
+                            } else {
+                                above.join(", ")
+                            };
                             shared.log("info", "present.composed", above);
                         }
                         let report = shared.pacer_report();

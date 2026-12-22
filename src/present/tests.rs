@@ -802,3 +802,115 @@ fn the_cursor_in_the_frame_keeps_the_output_off_composition() {
         assert!(own_way[1] > own_way[0], "still composed: {own_way:?}");
     }
 }
+
+#[test]
+fn a_steady_factor_changes_only_after_a_second() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut steady = Steady::default();
+    assert_eq!(steady.follow(Some(2), at(0)), None);
+    assert_eq!(steady.follow(Some(2), at(999)), None);
+    assert_eq!(steady.follow(Some(2), at(1000)), Some(2));
+    assert_eq!(steady.follow(Some(3), at(1100)), Some(2));
+    assert_eq!(steady.follow(Some(2), at(1200)), Some(2));
+    assert_eq!(steady.follow(None, at(1300)), Some(2));
+    assert_eq!(steady.follow(Some(3), at(2200)), Some(2));
+    assert_eq!(steady.follow(Some(3), at(3200)), Some(3));
+}
+
+#[test]
+fn only_a_window_that_stays_above_the_game_is_named() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let cover = cover::Cover::default();
+    let shown = |seconds| cover.names(at(seconds));
+    cover.see(vec![above("toast.exe", 1)], at(0));
+    assert_eq!(shown(11), None);
+    cover.see(vec![], at(11));
+    cover.see(vec![above("strip.exe", 2)], at(12));
+    cover.see(vec![above("toast.exe", 1), above("strip.exe", 3)], at(26));
+    assert_eq!(shown(26), None);
+    assert_eq!(shown(27).as_deref(), Some("strip.exe"));
+    cover.see(vec![], at(28));
+    assert_eq!(shown(28), None);
+}
+
+fn above(path: &str, process: u32) -> cover::Program {
+    cover::Program {
+        name: path.into(),
+        path: Some(path.into()),
+        process,
+        windows: Vec::new(),
+    }
+}
+
+#[test]
+fn an_ignored_program_is_not_named() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(20);
+    let cover = cover::Cover::default();
+    let ignored = above("ignored-in-test.exe", 1);
+    cover.see(vec![ignored.clone(), above("loud.exe", 2)], now);
+    cover::ignore(&ignored);
+    assert_eq!(cover.names(later).as_deref(), Some("loud.exe"));
+}
+
+#[test]
+fn only_the_named_program_is_ended_and_never_windows_itself() {
+    let folder = std::env::temp_dir().join(format!("fhs-end-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let exe = folder.join("overlay.exe");
+    let root = std::env::var("SystemRoot").unwrap();
+    std::fs::copy(format!(r"{root}\System32\PING.EXE"), &exe).unwrap();
+    let mut child = std::process::Command::new(&exe)
+        .args(["-n", "60", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let path = crate::capture::application_path(child.id());
+    let mut other = above(r"d:\another.exe", child.id());
+    assert!(!other.end());
+    assert!(child.try_wait().unwrap().is_none());
+    other.path = Some(format!(r"{root}\explorer.exe"));
+    assert!(!other.closable() && !other.end());
+    other.path = path;
+    assert!(other.closable() && other.end());
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_covering_window_is_named_with_its_maker() {
+    let named = |path, name: &str| cover::named(path, name.into());
+    assert_eq!(
+        named(
+            r"c:\program files (x86)\razer\razer cortex\fpsrunner.exe",
+            "FPSRunner"
+        ),
+        "FPSRunner (Razer)"
+    );
+    assert_eq!(
+        named(
+            r"c:\program files\nvidia corporation\nvidia app\cef\nvidia overlay.exe",
+            "NVIDIA Overlay"
+        ),
+        "NVIDIA Overlay"
+    );
+    assert_eq!(named(r"d:\tools\strip.exe", "strip.exe"), "strip.exe");
+}
+
+#[test]
+fn every_program_above_the_game_is_listed_once() {
+    let listed =
+        |names: &[Option<&str>]| cover::listed(names.iter().map(|name| name.map(str::to_owned)));
+    assert_eq!(listed(&[]), None);
+    assert_eq!(
+        listed(&[Some("Steam"), Some("FPSRunner"), Some("Steam")]).as_deref(),
+        Some("FPSRunner, Steam")
+    );
+    assert_eq!(listed(&[None]).as_deref(), Some("an unknown program"));
+    assert_eq!(
+        listed(&[Some("E"), Some("A"), Some("C"), Some("B"), Some("D")]).as_deref(),
+        Some("A, B, C, 2 more")
+    );
+}
