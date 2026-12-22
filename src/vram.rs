@@ -4,45 +4,9 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{GetClientRect, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
 };
 
-use crate::{
-    capture::Target,
-    preferences::{Generation, Quality},
-};
+use crate::capture::Target;
 
 const MIB: f64 = 1_048_576.0;
-
-pub(crate) const RUNTIME: u64 = 13 * 1_048_576;
-
-const TEXTURES: f64 = 16.0;
-const WARP_TEXTURES: f64 = 10.0;
-
-pub(crate) fn per_source(generation: &Generation, size: (u32, u32)) -> u64 {
-    let megapixels = f64::from(size.0) * f64::from(size.1) / 1e6;
-    let (network, state) = if generation.warp_only() {
-        (0.0, 0.0)
-    } else {
-        let network = match generation.quality {
-            Quality::Fast => 37.0,
-            Quality::Normal => 48.0,
-            Quality::Maximum if size.0.max(size.1) > 1280 => 131.0 + 17.3 * megapixels,
-            Quality::Maximum => 61.0,
-        };
-        let per_megapixel = if generation.quality == Quality::Maximum {
-            7.7
-        } else {
-            5.8
-        };
-        (network, per_megapixel * megapixels)
-    };
-    let textures = TEXTURES
-        + if generation.camera_warp {
-            WARP_TEXTURES
-        } else {
-            0.0
-        };
-    let textures = textures * 4.0 * megapixels * 1e6 / MIB;
-    ((network + state + textures) * MIB) as u64
-}
 
 pub(crate) fn capture_size(target: Target) -> Option<(u32, u32)> {
     let rect = match target {
@@ -95,32 +59,6 @@ pub(crate) fn capacity(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn estimates_match_what_was_measured() {
-        let at = |quality| {
-            per_source(
-                &Generation {
-                    quality,
-                    ..Default::default()
-                },
-                (1920, 1080),
-            ) as f64
-                / MIB
-        };
-        let maximum = at(Quality::Maximum) + RUNTIME as f64 / MIB;
-        assert!((300.0..340.0).contains(&maximum), "{maximum}");
-        assert!(at(Quality::Fast) < at(Quality::Normal));
-        assert!(at(Quality::Normal) < at(Quality::Maximum));
-        let warp = per_source(
-            &Generation {
-                camera_warp: true,
-                ..Default::default()
-            },
-            (1920, 1080),
-        );
-        assert!(warp > per_source(&Generation::default(), (1920, 1080)));
-    }
 
     #[test]
     fn sizes_read_as_task_manager_writes_them() {

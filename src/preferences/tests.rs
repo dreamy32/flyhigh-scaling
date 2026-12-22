@@ -95,6 +95,10 @@ fn only_pacer_settings_change_live() {
             gpu_limit: 50,
             ..auto
         },
+        Generation {
+            even_pacing: true,
+            ..auto
+        },
     ];
     for to in live {
         assert!(auto.live_change(&to), "{to:?}");
@@ -264,11 +268,11 @@ fn spread_is_auto_by_default_and_follows_polling() {
 }
 
 #[test]
-fn settings_from_before_flyhigh_0_15_take_auto_priority_and_auto_spread() {
+fn settings_from_before_flyhigh_0_15_take_realtime_priority_and_auto_spread() {
     let prefs: Preferences =
         serde_json::from_str(r#"{"generation": {"rate": "fps", "fps": 90, "gpu_realtime": true}}"#)
             .unwrap();
-    assert_eq!(prefs.generation.gpu_priority, GpuPriority::Auto);
+    assert_eq!(prefs.generation.gpu_priority, GpuPriority::Realtime);
     assert_eq!(prefs.generation.fps, 90);
     assert_eq!(prefs.generation.spread, 0);
 }
@@ -289,7 +293,7 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
         assert_eq!(Preset::of(&generation), Some(preset), "{preset:?}");
         assert_eq!(
             (generation.content, generation.camera_warp),
-            (Content::Auto, false)
+            (Content::Auto, true)
         );
         assert_eq!((generation.warp_fov, generation.fps), (120, 90));
         let changes: [(&str, fn(&mut Generation)); 16] = [
@@ -301,7 +305,7 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
             ("blend", |g| g.blend = Blend::Soft),
             ("motion path", |g| g.motion_path = MotionPath::Straight),
             ("repair", |g| g.repair = Repair::Strong),
-            ("gpu priority", |g| g.gpu_priority = GpuPriority::High),
+            ("gpu priority", |g| g.gpu_priority = GpuPriority::Normal),
             ("cap", |g| g.limit_to_display = false),
             ("spread", |g| g.spread = 25),
             ("even pacing", |g| g.even_pacing = !g.even_pacing),
@@ -338,6 +342,19 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
         set(Preset::MaximumQuality),
         (Quality::Maximum, OutputRate::Auto, 100, true)
     );
+}
+
+#[test]
+fn a_preset_keeps_warp_only() {
+    for preset in Preset::ALL {
+        let mut generation = Generation {
+            rate: OutputRate::Warp,
+            ..Generation::default()
+        };
+        preset.apply(&mut generation);
+        assert_eq!(generation.rate, OutputRate::Warp, "{preset:?}");
+        assert_eq!(Preset::of(&generation), Some(preset), "{preset:?}");
+    }
 }
 
 #[test]
@@ -420,3 +437,17 @@ fn an_applications_own_settings_replace_settings_one_by_one() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn the_former_priorities_read_as_realtime_and_normal() {
+    let read = |priority: &str| {
+        let text = format!(r#"{{"generation": {{"gpu_priority": "{priority}"}}}}"#);
+        serde_json::from_str::<Preferences>(&text)
+            .unwrap()
+            .generation
+            .gpu_priority
+    };
+    assert_eq!(read("auto"), GpuPriority::Realtime);
+    assert_eq!(read("realtime"), GpuPriority::Realtime);
+    assert_eq!(read("high"), GpuPriority::Normal);
+    assert_eq!(read("normal"), GpuPriority::Normal);
+}

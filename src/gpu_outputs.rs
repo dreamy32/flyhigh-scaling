@@ -1,9 +1,12 @@
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
-        Foundation::{GENERIC_ALL, HANDLE, HMODULE, WAIT_OBJECT_0},
+        Foundation::{GENERIC_ALL, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D11::{
@@ -11,7 +14,7 @@ use windows::{
                 D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11Fence,
             },
         },
-        System::Threading::{CreateEventW, WaitForSingleObject},
+        System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject},
     },
     core::{Interface, Owned, PCWSTR},
 };
@@ -22,7 +25,7 @@ use crate::{
 };
 
 const MAX_TARGETS: usize = 48;
-const WAIT_MS: u32 = 1000;
+const WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) struct Outputs {
     size: (u32, u32),
@@ -30,7 +33,6 @@ pub(crate) struct Outputs {
     d3d: ID3D11Device,
     engine_fence: Fence,
     fence: ID3D11Fence,
-    done: Owned<HANDLE>,
     value: u64,
 }
 
@@ -55,14 +57,12 @@ impl Outputs {
             let shared =
                 Owned::new(fence.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())?);
             let engine_fence = runtime.import_d3d11_fence(shared.0 as isize)?;
-            let done = Owned::new(CreateEventW(None, false, false, PCWSTR::null())?);
             Ok(Self {
                 size,
                 targets: Vec::new(),
                 d3d,
                 engine_fence,
                 fence,
-                done,
                 value: 0,
             })
         }
@@ -79,12 +79,24 @@ impl Outputs {
         if self.targets.len() >= MAX_TARGETS {
             return Ok(None);
         }
+        self.grow(stream).map(Some)
+    }
+
+    pub(crate) fn fill(&mut self, stream: &mut Stream, count: usize) -> Result<()> {
+        while self.targets.len() < count.min(MAX_TARGETS) {
+            self.grow(stream)?;
+        }
+        Ok(())
+    }
+
+    fn grow(&mut self, stream: &mut Stream) -> Result<(u32, Arc<GpuFrame>)> {
         let frame = Arc::new(GpuFrame::new(&self.d3d, self.size)?);
         let slot = stream.import_output(frame.handle())?;
         self.targets.push((frame.clone(), slot));
-        Ok(Some((slot, frame)))
+        Ok((slot, frame))
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(&mut self) -> Result<()> {
         let mark = self.mark()?;
         self.wait(mark)
@@ -96,8 +108,9 @@ impl Outputs {
         Ok(self.value)
     }
 
+    #[cfg(test)]
     pub(crate) fn wait(&self, mark: u64) -> Result<()> {
-        wait(&self.fence, &self.done, mark)
+        self.waiter()?.wait(mark)
     }
 
     pub(crate) fn waiter(&self) -> Result<Waiter> {
@@ -122,21 +135,44 @@ unsafe impl Send for Waiter {}
 
 impl Waiter {
     pub(crate) fn wait(&self, mark: u64) -> Result<()> {
-        wait(&self.fence, &self.done, mark)
+        let done = wait_until(
+            WAIT,
+            || unsafe { self.fence.GetCompletedValue() >= mark },
+            |left| unsafe {
+                ResetEvent(*self.done)?;
+                self.fence.SetEventOnCompletion(mark, *self.done)?;
+                let ms = u32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u32::MAX);
+                match WaitForSingleObject(*self.done, ms) {
+                    WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
+                    _ => bail!("Waiting for a generated frame"),
+                }
+            },
+        )?;
+        if !done {
+            bail!("Waiting for a generated frame");
+        }
+        Ok(())
     }
 }
 
-fn wait(fence: &ID3D11Fence, done: &Owned<HANDLE>, mark: u64) -> Result<()> {
-    unsafe {
-        if fence.GetCompletedValue() >= mark {
-            return Ok(());
+// A wake proves nothing on its own: an earlier wait that timed out leaves its
+// registration on the event, which fires once the fence passes that older mark.
+fn wait_until(
+    limit: Duration,
+    mut done: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration) -> Result<()>,
+) -> Result<bool> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if done() {
+            return Ok(true);
         }
-        fence.SetEventOnCompletion(mark, **done)?;
-        if WaitForSingleObject(**done, WAIT_MS) != WAIT_OBJECT_0 {
-            bail!("Waiting for a generated frame");
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
         }
+        sleep(left)?;
     }
-    Ok(())
 }
 
 fn hardware_device() -> Result<ID3D11Device> {

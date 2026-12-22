@@ -8,17 +8,18 @@ use anyhow::Result;
 
 use crate::{
     framegen::{Pacer, PacerOptions, Request, SourceFrame, Tick},
-    half_rate::HalfRate,
     recording::{Moment, Recorder},
     session::Picture,
 };
 
-const KEEP: usize = 32;
+const KEEP: usize = 128;
 const HELD_FRAME: u32 = 2;
 const KEEP_AGE: Duration = Duration::from_millis(400);
 
 const SLOW_MS: std::ops::Range<f64> = 18.5..20.5;
 const SLOW_SPREAD: f64 = 0.75;
+const AVERAGE_MS: f64 = 300.0;
+const STALL_MS: f64 = 250.0;
 
 type Place = (u32, f32);
 
@@ -45,10 +46,9 @@ pub(crate) fn host_ms(time: Instant) -> f64 {
 pub(crate) struct Playback {
     pacer: Pacer,
     options: PacerOptions,
-    half_rate: HalfRate,
-    pub(crate) x2_held: bool,
+    last_ms: Option<f64>,
+    interval_ms: Option<f64>,
     slow: bool,
-    pair_ms: f64,
     mid_ms: f64,
     sources: VecDeque<Kept>,
     outputs: VecDeque<Kept>,
@@ -63,25 +63,18 @@ pub(crate) struct Playback {
     pub(crate) last: Tick,
     pub(crate) anchor: Option<Instant>,
     pub(crate) missing: u64,
-    keep: usize,
     pub(crate) recorder: Option<Arc<Recorder>>,
-}
-
-fn kept_for(queue: u32) -> usize {
-    KEEP.max(queue as usize + 8)
 }
 
 impl Playback {
     pub(crate) fn new(pacer: Pacer, lookahead: bool) -> Self {
         let options = pacer.options();
         Self {
-            keep: kept_for(options.queue_capacity),
             pacer,
             options,
-            half_rate: HalfRate::default(),
-            x2_held: false,
+            last_ms: None,
+            interval_ms: None,
             slow: false,
-            pair_ms: 0.0,
             mid_ms: 0.0,
             pushed: VecDeque::new(),
             announced: None,
@@ -105,38 +98,34 @@ impl Playback {
     }
 
     pub(crate) fn set_pacer_options(&mut self, now: Instant, options: &PacerOptions) -> Result<()> {
-        self.keep = kept_for(options.queue_capacity);
+        self.apply_options(now, options, self.slow)?;
         self.options = *options;
-        self.x2_held &= holds_x2(options);
-        self.apply_options(now)
+        Ok(())
     }
 
-    fn apply_options(&mut self, now: Instant) -> Result<()> {
-        let mut options = self.options;
-        if self.x2_held {
-            options.limit_to_display = 0;
-            options.max_factor = 2;
-        }
-        if self.slow && options.low_latency == 1 {
+    fn apply_options(&mut self, now: Instant, options: &PacerOptions, slow: bool) -> Result<()> {
+        let mut options = *options;
+        if slow && options.low_latency == 1 {
             options.spread = options.spread.max(SLOW_SPREAD);
         }
         self.pacer.set_options(host_ms(now), &options)
     }
 
-    fn follow_rate(&mut self, now: Instant, refresh_hz: u32) -> Result<()> {
-        let work = self.pair_ms + self.mid_ms;
-        let held = self
-            .half_rate
-            .frame(host_ms(now), f64::from(refresh_hz), work)
-            && holds_x2(&self.options);
+    fn follow_interval(&mut self, now: Instant) -> Result<()> {
+        let now_ms = host_ms(now);
+        let gap = self.last_ms.replace(now_ms).map(|last| now_ms - last);
+        if let Some(gap) = gap.filter(|gap| (0.0..STALL_MS).contains(gap)) {
+            let average = self.interval_ms.unwrap_or(gap);
+            let weight = 1.0 - (-gap / AVERAGE_MS).exp();
+            self.interval_ms = Some(average + (gap - average) * weight);
+        }
         let slow = self
-            .half_rate
-            .interval_ms()
+            .interval_ms
             .is_some_and(|interval| is_slow(self.slow, interval));
-        if held != self.x2_held || slow != self.slow {
-            self.x2_held = held;
+        if slow != self.slow {
+            let options = self.options;
+            self.apply_options(now, &options, slow)?;
             self.slow = slow;
-            self.apply_options(now)?;
         }
         Ok(())
     }
@@ -155,10 +144,9 @@ impl Playback {
         kind: u32,
         motion: Option<f64>,
         skipped: u32,
-        refresh_hz: u32,
     ) -> Result<(u32, Vec<Request>, bool)> {
         if kind != HELD_FRAME {
-            self.follow_rate(now, refresh_hz)?;
+            self.follow_interval(now)?;
         }
         let id = self.id();
         let frame = SourceFrame {
@@ -175,7 +163,7 @@ impl Playback {
             place: (id, 1.0),
             picture,
         });
-        prune(&mut self.sources, now, self.keep);
+        prune(&mut self.sources, now);
         self.pacer.source_frame(host_ms(now), &frame)?;
         let wants_pair = self.pacer.wants_pair()?;
         let requests = self.pacer.requests()?;
@@ -304,7 +292,6 @@ impl Playback {
         now: Instant,
         request: &Request,
         picture: Option<Picture>,
-        cost: Duration,
     ) -> Result<()> {
         self.answered.push(request.id);
         let now_ms = host_ms(now);
@@ -314,7 +301,7 @@ impl Playback {
                     recorder.note(Moment::Made {
                         id: request.current,
                         t: request.t,
-                        cost_ms: ms(cost) as f32,
+                        cost_ms: self.mid_ms as f32,
                         left_ms: (self.deadline(request) - now_ms) as f32,
                     });
                 }
@@ -324,11 +311,8 @@ impl Playback {
                     place: (request.current, request.t),
                     picture,
                 });
-                prune(&mut self.outputs, now, self.keep);
-                self.pacer.generated(now_ms, request.id, id)?;
-                average(&mut self.mid_ms, ms(cost));
-                self.pacer
-                    .cost_sample(now_ms, crate::framegen::STAGE_MID, ms(cost))
+                prune(&mut self.outputs, now);
+                self.pacer.generated(now_ms, request.id, id)
             }
             None => {
                 self.note_skipped(request);
@@ -337,10 +321,23 @@ impl Playback {
         }
     }
 
-    pub(crate) fn pair_cost(&mut self, now: Instant, cost: Duration) -> Result<()> {
-        average(&mut self.pair_ms, ms(cost));
-        self.pacer
-            .cost_sample(host_ms(now), crate::framegen::STAGE_PAIR, ms(cost))
+    pub(crate) fn gpu_costs(
+        &mut self,
+        now: Instant,
+        pair_ms: Option<f64>,
+        mid_ms: Option<f64>,
+    ) -> Result<()> {
+        let now = host_ms(now);
+        if let Some(ms) = pair_ms {
+            self.pacer
+                .cost_sample(now, crate::framegen::STAGE_PAIR, ms)?;
+        }
+        if let Some(ms) = mid_ms {
+            average(&mut self.mid_ms, ms);
+            self.pacer
+                .cost_sample(now, crate::framegen::STAGE_MID, ms)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn present_cost(&mut self, now: Instant, cost: Duration) -> Result<()> {
@@ -426,13 +423,6 @@ fn is_slow(was: bool, interval: f64) -> bool {
     interval >= if was { SLOW_MS.start } else { SLOW_MS.end }
 }
 
-fn holds_x2(options: &PacerOptions) -> bool {
-    options.mode == 0
-        && options.low_latency == 1
-        && options.limit_to_display == 1
-        && options.max_factor >= 2
-}
-
 fn average(value: &mut f64, sample: f64) {
     *value = if *value > 0.0 {
         *value + (sample - *value) * 0.1
@@ -441,8 +431,8 @@ fn average(value: &mut f64, sample: f64) {
     };
 }
 
-fn prune(pictures: &mut VecDeque<Kept>, now: Instant, keep: usize) {
-    while pictures.len() > keep
+fn prune(pictures: &mut VecDeque<Kept>, now: Instant) {
+    while pictures.len() > KEEP
         || (pictures.len() > 4
             && pictures
                 .front()

@@ -1,20 +1,13 @@
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Mutex,
-    time::Instant,
-};
+use std::{collections::HashMap, path::Path, sync::Mutex};
 
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::Result;
 
 use crate::{
-    framegen::{Runtime, Stream},
-    gpu_outputs::Outputs,
+    framegen::{Pace, Runtime, Stream},
     preferences::{Content, Generation, Model, Quality},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Cost {
     pub pair_ms: f32,
     pub mid_ms: f32,
@@ -127,7 +120,13 @@ impl From<Generation> for Kind {
     }
 }
 
-static COSTS: Mutex<Option<HashMap<String, Cost>>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Estimate {
+    pub cost: Option<Cost>,
+    pub bytes: u64,
+}
+
+static ESTIMATES: Mutex<Option<HashMap<String, Estimate>>> = Mutex::new(None);
 
 fn key(gpu: &str, engine: &str, kind: Kind, (width, height): (u32, u32)) -> String {
     let quarters = (f64::from(width) * f64::from(height) / 250_000.).round();
@@ -138,118 +137,48 @@ fn key(gpu: &str, engine: &str, kind: Kind, (width, height): (u32, u32)) -> Stri
     )
 }
 
-fn file() -> Option<PathBuf> {
-    crate::preferences::path()
-        .ok()
-        .map(|settings| settings.with_file_name("gpu-costs.json"))
-}
-
-fn with_costs<T>(use_them: impl FnOnce(&mut HashMap<String, Cost>) -> T) -> T {
-    let mut costs = COSTS.lock().unwrap();
-    let costs = costs.get_or_insert_with(|| {
-        file()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    });
-    use_them(costs)
+pub(crate) fn estimated(gpu: &str, engine: &str, kind: Kind, size: (u32, u32)) -> Option<Estimate> {
+    let estimates = ESTIMATES.lock().unwrap();
+    estimates
+        .as_ref()?
+        .get(&key(gpu, engine, kind, size))
+        .copied()
 }
 
 pub(crate) fn known(gpu: &str, engine: &str, kind: Kind, size: (u32, u32)) -> Option<Cost> {
-    with_costs(|costs| costs.get(&key(gpu, engine, kind, size)).copied())
+    estimated(gpu, engine, kind, size)?.cost
 }
 
-pub(crate) fn learn(gpu: &str, engine: &str, kind: Kind, size: (u32, u32), cost: Cost) {
-    if !(cost.pair_ms > 0. && cost.mid_ms > 0.) {
-        return;
-    }
-    let changed = with_costs(|costs| {
-        let key = key(gpu, engine, kind, size);
-        let moved = costs.get(&key).is_none_or(|was| {
-            (cost.pair_ms - was.pair_ms).abs() > 0.1 * was.pair_ms
-                || (cost.mid_ms - was.mid_ms).abs() > 0.1 * was.mid_ms
-        });
-        if moved {
-            let release = format!(" FlyHigh {engine} ");
-            costs.retain(|known, _| known.contains(&release));
-            costs.insert(key, cost);
-        }
-        moved
-            .then(|| serde_json::to_vec_pretty(costs).ok())
-            .flatten()
-    });
-    if let (Some(bytes), Some(path)) = (changed, file()) {
-        let _ = save(&path, &bytes);
-    }
+pub(crate) fn remember(gpu: &str, engine: &str, kind: Kind, size: (u32, u32), estimate: Estimate) {
+    ESTIMATES
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(key(gpu, engine, kind, size), estimate);
 }
 
-fn save(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::create_dir_all(path.parent().context("no folder")?)?;
-    std::fs::write(path, bytes)?;
-    Ok(())
-}
-
-pub(crate) fn measure(root: &Path, generation: &Generation, size: (u32, u32)) -> Result<Cost> {
-    const ROUNDS: usize = 12;
-    const MIDS: u32 = 3;
+pub(crate) fn measure(root: &Path, generation: &Generation, size: (u32, u32)) -> Result<Estimate> {
     let _gpu = crate::session::GENERATION.lock();
-    let runtime = Runtime::shared(root)?;
-    let mut stream = Stream::new(runtime.clone(), size, generation, Content::Game)?;
-    let mut outputs = Outputs::new(&runtime, size, None)?;
-    let frames = [0, 1, 2, 3].map(|n| moving_bar(size, n));
-    let (mut pairs, mut mids) = (Vec::new(), Vec::new());
-    for round in 0..ROUNDS + 3 {
-        let slot = stream.write_rgba(&frames[round % frames.len()])?;
-        outputs.finish()?;
-        let started = Instant::now();
-        stream.push(slot, round as f64 * 16.7, false)?;
-        outputs.finish()?;
-        let paired = started.elapsed();
-        if round == 0 {
-            continue;
-        }
-        let started = Instant::now();
-        let mut held = Vec::new();
-        let mut last = None;
-        for i in 1..=MIDS {
-            let Some((out, texture)) = outputs.take(&mut stream)? else {
-                break;
-            };
-            stream.generate_into(i as f32 / (MIDS + 1) as f32, out)?;
-            held.push(texture);
-            last = Some(outputs.mark()?);
-        }
-        if let Some(mark) = last {
-            outputs.wait(mark)?;
-        }
-        if round >= 3 {
-            pairs.push(paired.as_secs_f32() * 1000.);
-            mids.push(started.elapsed().as_secs_f32() * 1000. / MIDS as f32);
-        }
-    }
-    let median = |mut values: Vec<f32>| {
-        values.sort_by(f32::total_cmp);
-        values[values.len() / 2]
+    let runtime = Runtime::shared(root, crate::adapters::capture())?;
+    let pace = Pace {
+        refresh_hz: main_refresh(),
+        source_fps: 0.0,
     };
-    Ok(Cost {
-        pair_ms: median(pairs),
-        mid_ms: median(mids),
-    })
-}
-
-fn moving_bar(size: (u32, u32), n: u32) -> Vec<u8> {
-    let mut pixels = vec![0_u8; (size.0 * size.1 * 4) as usize];
-    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (y, x) = (i as u32 / size.0, i as u32 % size.0);
-        let value = if x.abs_diff((n * size.0 / 9) % size.0) < size.0 / 30 {
-            220
-        } else {
-            40 + ((y / 16 + x / 16) % 2 * 40) as u8
-        };
-        pixel[..3].fill(value);
-        pixel[3] = 255;
+    let mut costs = Stream::estimate(&runtime, size, generation, Content::Game, pace)?;
+    if !(costs.pair_ms.is_finite() && costs.mid_ms.is_finite()) {
+        let mut stream = Stream::paced(runtime, size, generation, Content::Game, pace)?;
+        stream.warm_up()?;
+        let measured = stream.measure_costs()?;
+        (costs.pair_ms, costs.mid_ms) = (measured.pair_ms, measured.mid_ms);
     }
-    pixels
+    let cost = (costs.pair_ms.is_finite() && costs.mid_ms.is_finite()).then_some(Cost {
+        pair_ms: costs.pair_ms as f32,
+        mid_ms: costs.mid_ms as f32,
+    });
+    Ok(Estimate {
+        cost,
+        bytes: costs.bytes,
+    })
 }
 
 pub(crate) fn main_refresh() -> u32 {
@@ -340,68 +269,6 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU and the FlyHigh runtime"]
-    fn pair_and_in_between_by_priority() {
-        use crate::gpu_priority::{Class, set};
-        const SIZE: (u32, u32) = (1920, 1080);
-        let rounds: usize = std::env::var("FLYHIGHSCALING_PRIORITY_ROUNDS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(60);
-        let runtime = crate::test_support::runtime();
-        let generation = Generation {
-            quality: Quality::Normal,
-            ..Default::default()
-        };
-        let _gpu = crate::session::GENERATION.lock();
-        let mut stream = Stream::new(runtime.clone(), SIZE, &generation, Content::Game).unwrap();
-        let mut outputs = Outputs::new(&runtime, SIZE, None).unwrap();
-        let frames = [0, 1, 2, 3].map(|n| moving_bar(SIZE, n));
-        let modes: [(&str, &dyn Fn()); 3] = [
-            ("normal", &|| set(Class::Normal).unwrap()),
-            ("high", &|| set(Class::High).unwrap()),
-            ("realtime (FlyHigh)", &|| {
-                assert!(runtime.set_gpu_priority(true).unwrap());
-            }),
-        ];
-        let mut round = 0;
-        for (name, apply) in modes {
-            apply();
-            let mut times = Vec::new();
-            println!("{name} from {:?}", std::time::SystemTime::now());
-            for warm in 0..rounds + 5 {
-                let slot = stream.write_rgba(&frames[round % frames.len()]).unwrap();
-                round += 1;
-                outputs.finish().unwrap();
-                let started = Instant::now();
-                stream.push(slot, round as f64 * 16.7, false).unwrap();
-                if round == 1 {
-                    continue;
-                }
-                let Some((out, _texture)) = outputs.take(&mut stream).unwrap() else {
-                    continue;
-                };
-                stream.generate_into(0.5, out).unwrap();
-                outputs.finish().unwrap();
-                if warm >= 5 {
-                    times.push(started.elapsed().as_secs_f32() * 1000.);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(8));
-            }
-            times.sort_by(f32::total_cmp);
-            let at = |share: f32| times[((times.len() - 1) as f32 * share) as usize];
-            println!(
-                "{name}: median {:.1} ms, p90 {:.1}, max {:.1} ({} rounds)",
-                at(0.5),
-                at(0.9),
-                at(1.),
-                times.len()
-            );
-        }
-        set(Class::Normal).unwrap();
-    }
-
-    #[test]
-    #[ignore = "needs a GPU and the FlyHigh runtime"]
     fn measures_this_gpu() {
         let root = crate::test_support::engine().root.canonicalize().unwrap();
         let keep_static = std::env::var("FLYHIGHSCALING_BENCH_STATIC").as_deref() != Ok("0");
@@ -417,7 +284,7 @@ mod tests {
                 repair,
                 ..Default::default()
             };
-            let started = Instant::now();
+            let started = std::time::Instant::now();
             let size = std::env::var("FLYHIGHSCALING_BENCH_SIZE")
                 .ok()
                 .and_then(|size| {
@@ -425,11 +292,13 @@ mod tests {
                     Some((w.parse().ok()?, h.parse().ok()?))
                 })
                 .unwrap_or((1920, 1080));
-            let cost = measure(&root, &generation, size).unwrap();
+            let estimate = measure(&root, &generation, size).unwrap();
+            let cost = estimate.cost.unwrap();
             println!(
-                "{quality:?}: pair {:.2} ms, in-between {:.2} ms, x{} of x8 at 60 fps, Auto {}%; took {:?}",
+                "{quality:?}: pair {:.2} ms, in-between {:.2} ms, {} MB, x{} of x8 at 60 fps, Auto {}%; took {:?}",
                 cost.pair_ms,
                 cost.mid_ms,
+                estimate.bytes >> 20,
                 fit(cost, 8, 60.).fits,
                 auto_scale(cost, 60.),
                 started.elapsed()

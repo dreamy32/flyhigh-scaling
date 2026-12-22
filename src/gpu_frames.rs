@@ -114,18 +114,14 @@ impl GpuFrame {
     }
 
     pub(crate) fn read(&self) -> Result<Arc<[u8]>> {
-        struct Reader(ID3D11Device1, ID3D11DeviceContext);
-        unsafe impl Send for Reader {}
-        static READER: OnceLock<Mutex<Option<Reader>>> = OnceLock::new();
-        let mut reader = READER.get_or_init(Mutex::default).lock().unwrap();
-        if reader.is_none() {
-            let (device, context) = hardware_device()?;
-            *reader = Some(Reader(device.cast()?, context));
-        }
-        let Reader(device, context) = reader.as_ref().unwrap();
+        // Only a capture's device has its immediate context guarded for several threads.
+        static READING: Mutex<()> = Mutex::new(());
+        let _reading = READING.lock().unwrap();
         let (width, height) = self.size;
         unsafe {
-            let source: ID3D11Texture2D = self.open(device)?;
+            let device = &self.device;
+            let context = device.GetImmediateContext()?;
+            let source = &self.texture;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             source.GetDesc(&mut desc);
             let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -138,7 +134,7 @@ impl GpuFrame {
             let mut staging = None;
             device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
             let staging = staging.context("No readback texture")?;
-            context.CopyResource(&staging, &source);
+            context.CopyResource(&staging, source);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let stride = width as usize * 4;
@@ -234,6 +230,7 @@ impl FramePool {
 
 pub(crate) struct Frames {
     device: ID3D11Device,
+    view: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     input: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, (u32, u32))>,
     previous: Option<Arc<GpuFrame>>,
     shader: ID3D11ComputeShader,
@@ -304,6 +301,7 @@ impl Frames {
             )?;
             Ok(Self {
                 device: device.clone(),
+                view: None,
                 input: None,
                 previous: None,
                 shader: shader.context("No comparison shader")?,
@@ -331,10 +329,17 @@ impl Frames {
                 desc.Format
             );
             if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
+                if let Some((texture, view)) = &self.view
+                    && texture.as_raw() == source.as_raw()
+                {
+                    return Ok(view.clone());
+                }
                 let mut view = None;
                 self.device
                     .CreateShaderResourceView(source, None, Some(&mut view))?;
-                return view.context("No capture view");
+                let view = view.context("No capture view")?;
+                self.view = Some((source.clone(), view.clone()));
+                return Ok(view);
             }
             if self.input.as_ref().is_none_or(|input| input.2 != size) {
                 crate::diagnostics::event(

@@ -38,3 +38,44 @@ fn counter_timings() {
     }
     println!("first adapter figure from the sampler {:?}", at.elapsed());
 }
+
+#[test]
+fn an_old_sample_is_not_a_reading() {
+    let measured = Measured::default();
+    assert!(measured.latest().is_none());
+    let sample = Sample {
+        gpu: 0.5,
+        vram: 7,
+        gpu_all: 0.75,
+        vram_all: 9,
+    };
+    let reading = |at| Reading {
+        at,
+        sample,
+        adapters: vec![("luid_0x00000000_0x0000d1a5_phys_0".to_owned(), 5)],
+    };
+    let old = Instant::now().checked_sub(STALE * 2).unwrap();
+    *measured.latest.lock().unwrap() = Some(reading(old));
+    assert!(measured.latest().is_none());
+    assert_eq!(measured.adapter_used("luid_0x00000000_0x0000d1a5"), None);
+    *measured.latest.lock().unwrap() = Some(reading(Instant::now()));
+    assert_eq!(measured.latest().map(|sample| sample.vram), Some(7));
+    assert_eq!(measured.adapter_used("luid_0x00000000_0x0000d1a5"), Some(5));
+}
+
+#[test]
+fn the_sampler_waits_for_a_reader() {
+    let measured = std::sync::Arc::new(Measured::default());
+    let (woken, wake) = std::sync::mpsc::channel();
+    let sampler = {
+        let measured = measured.clone();
+        thread::spawn(move || {
+            measured.wait_for_reader();
+            woken.send(()).unwrap();
+        })
+    };
+    assert!(wake.recv_timeout(Duration::from_millis(100)).is_err());
+    measured.latest();
+    assert!(wake.recv_timeout(Duration::from_secs(5)).is_ok());
+    sampler.join().unwrap();
+}

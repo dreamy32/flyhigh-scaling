@@ -1,7 +1,7 @@
 use std::{
-    sync::{Mutex, OnceLock},
+    sync::{Condvar, Mutex, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows::{
@@ -13,6 +13,8 @@ use windows::{
 };
 
 const PERIOD: Duration = Duration::from_millis(250);
+const STALE: Duration = PERIOD.saturating_mul(3);
+const UNREAD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Sample {
@@ -22,10 +24,63 @@ pub(crate) struct Sample {
     pub vram_all: u64,
 }
 
+struct Reading {
+    at: Instant,
+    sample: Sample,
+    adapters: Vec<(String, u64)>,
+}
+
 #[derive(Default)]
 struct Measured {
-    latest: Mutex<Option<Sample>>,
-    adapters: Mutex<Vec<(String, u64)>>,
+    latest: Mutex<Option<Reading>>,
+    read: Mutex<Option<Instant>>,
+    reader: Condvar,
+}
+
+impl Measured {
+    fn fresh<T>(&self, take: impl FnOnce(&Reading) -> Option<T>) -> Option<T> {
+        self.reading();
+        let latest = self.latest.lock().unwrap();
+        latest
+            .as_ref()
+            .filter(|reading| reading.at.elapsed() < STALE)
+            .and_then(take)
+    }
+
+    fn latest(&self) -> Option<Sample> {
+        self.fresh(|reading| Some(reading.sample))
+    }
+
+    fn adapter_used(&self, luid: &str) -> Option<u64> {
+        self.fresh(|reading| {
+            let mut found = reading
+                .adapters
+                .iter()
+                .filter(|(name, _)| name.to_ascii_lowercase().starts_with(luid))
+                .peekable();
+            found.peek()?;
+            Some(found.map(|(_, bytes)| bytes).sum())
+        })
+    }
+
+    fn reading(&self) {
+        *self.read.lock().unwrap() = Some(Instant::now());
+        self.reader.notify_one();
+    }
+
+    fn read_lately(&self) -> bool {
+        self.read
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < UNREAD)
+    }
+
+    fn wait_for_reader(&self) {
+        let mut read = self.read.lock().unwrap();
+        while read.is_none_or(|at| at.elapsed() >= UNREAD) {
+            read = self.reader.wait(read).unwrap();
+        }
+    }
 }
 
 fn measured() -> &'static Measured {
@@ -45,39 +100,42 @@ pub(crate) fn start() {
 }
 
 pub(crate) fn latest() -> Option<Sample> {
-    *measured().latest.lock().unwrap()
+    measured().latest()
 }
 
 pub(crate) fn adapter_used(luid: &str) -> Option<u64> {
-    let adapters = measured().adapters.lock().unwrap();
-    let mut found = adapters
-        .iter()
-        .filter(|(name, _)| name.to_ascii_lowercase().starts_with(luid))
-        .peekable();
-    found.peek()?;
-    Some(found.map(|(_, bytes)| bytes).sum())
+    measured().adapter_used(luid)
 }
 
 fn sample_forever(measured: &Measured) {
     let Some(gpu) = Gpu::open() else {
         return;
     };
-    gpu.collect();
     loop {
-        thread::sleep(PERIOD);
+        measured.wait_for_reader();
+        // A rate counter averages over the time since the collection before.
         gpu.collect();
-        let (gpu_all, vram_all) = gpu.adapter();
-        *measured.latest.lock().unwrap() = Some(Sample {
-            gpu: gpu.engines(),
-            vram: gpu.memory(),
-            gpu_all,
-            vram_all,
-        });
-        *measured.adapters.lock().unwrap() = gpu
-            .values(gpu.adapters)
-            .into_iter()
-            .map(|(name, bytes)| (name, bytes as u64))
-            .collect();
+        while measured.read_lately() {
+            thread::sleep(PERIOD);
+            gpu.collect();
+            let (gpu_all, vram_all) = gpu.adapter();
+            let sample = Sample {
+                gpu: gpu.engines(),
+                vram: gpu.memory(),
+                gpu_all,
+                vram_all,
+            };
+            let adapters = gpu
+                .values(gpu.adapters)
+                .into_iter()
+                .map(|(name, bytes)| (name, bytes as u64))
+                .collect();
+            *measured.latest.lock().unwrap() = Some(Reading {
+                at: Instant::now(),
+                sample,
+                adapters,
+            });
+        }
     }
 }
 

@@ -4,8 +4,6 @@
 mod adapters;
 mod app;
 #[cfg(windows)]
-mod cadence;
-#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod crosshair;
@@ -19,10 +17,6 @@ mod gpu_cost;
 #[cfg(windows)]
 mod gpu_frames;
 mod gpu_outputs;
-#[cfg(windows)]
-mod gpu_priority;
-#[cfg(windows)]
-mod half_rate;
 #[cfg(windows)]
 mod hotkeys;
 #[cfg(windows)]

@@ -11,11 +11,11 @@ use std::{
 use crate::{
     capture::Target,
     diagnostics,
-    framegen::{EngineInstallation, Held, PacerOptions, Request, Runtime, Stream, Warm},
+    framegen::{Classification, EngineInstallation, Held, PacerOptions, Request, Runtime, Stream},
     gpu_frames::{FramePool, GpuFrame},
-    gpu_outputs::Outputs,
+    gpu_outputs::{Outputs, Waiter},
     pacing::{Playback, host_ms},
-    preferences::{Content, Generation, GpuPriority, OutputRate},
+    preferences::{Content, Generation, GpuPriority, Model, OutputRate, Quality},
     present,
     recording::{Moment, Recorder},
     zones::Observer,
@@ -23,11 +23,19 @@ use crate::{
 
 pub(crate) static GENERATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+static GPU_PRIORITY_WISHES: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+
+// The priority belongs to the whole process: one session asking for realtime keeps it for all.
+fn process_gpu_priority(wishes: &[(u64, bool)]) -> Option<bool> {
+    (!wishes.is_empty()).then(|| wishes.iter().any(|&(_, realtime)| realtime))
+}
+
 pub(crate) fn preload(engine: &EngineInstallation) -> anyhow::Result<()> {
     let started = Instant::now();
     let _gpu = GENERATION.lock();
-    let fresh = !Runtime::is_loaded(&engine.root);
-    Runtime::shared(&engine.root)?;
+    let capture = crate::adapters::capture();
+    let fresh = !Runtime::is_loaded(&engine.root, capture.clone());
+    Runtime::shared(&engine.root, capture)?;
     if fresh {
         diagnostics::event(
             "info",
@@ -47,12 +55,6 @@ const INCOMING: usize = 2;
 
 const GAME_FRAMES: (usize, usize) = (5, 12);
 const VIDEO_FRAMES: (usize, usize) = (6, 24);
-
-struct Incoming {
-    picture: Picture,
-    release: Instant,
-    pts: Instant,
-}
 
 #[derive(Clone)]
 pub(crate) struct Picture {
@@ -158,7 +160,6 @@ struct Metrics {
     synthesized: Rate,
     completed: Rate,
     pairs: Rate,
-    pair: Duration,
     copy: Duration,
     synthesis: Duration,
     draw: Duration,
@@ -168,7 +169,6 @@ struct Metrics {
     screen: [u64; 3],
     polled: u64,
     busy: u64,
-    hold: Smoothed,
     late: u64,
     warped: Rate,
     warp: Smoothed,
@@ -213,9 +213,8 @@ pub(crate) struct WarpHud {
 struct State {
     metrics: Metrics,
     latest: Option<Picture>,
-    incoming: VecDeque<Incoming>,
+    incoming: VecDeque<Picture>,
     dropped: u32,
-    cadence: Option<crate::cadence::Cadence>,
     playback: Option<Playback>,
     anchor: Option<Instant>,
     pacing: Generation,
@@ -257,10 +256,11 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     work: Condvar,
     side: Mutex<Side>,
+    streams_dropped: AtomicU64,
     warp_failed: AtomicBool,
     pub(crate) generated_signal: Signal,
     polling: AtomicBool,
-    runtime: std::sync::OnceLock<Arc<Runtime>>,
+    lost: AtomicBool,
     crosshair: Mutex<Option<crate::crosshair::Shape>>,
     crosshair_changed: AtomicBool,
     through_memory: AtomicBool,
@@ -306,8 +306,16 @@ struct Side {
     imported: HashMap<u64, u32>,
     no_import: bool,
     outputs: Option<Outputs>,
-    mouse_read: u64,
+    mouse_read: Option<u64>,
     captured: Option<bool>,
+}
+
+type MouseSince = fn(u64) -> (Vec<crate::mouse::Motion>, u64);
+
+fn read_mouse(read: &mut Option<u64>, since: MouseSince) -> Vec<crate::mouse::Motion> {
+    let (motion, last) = since(read.unwrap_or(u64::MAX));
+    *read = Some(last);
+    motion
 }
 
 impl Side {
@@ -315,9 +323,7 @@ impl Side {
         let Some(stream) = self.stream.as_mut() else {
             return Ok(());
         };
-        let (motion, read) = crate::mouse::since(self.mouse_read);
-        self.mouse_read = read;
-        for motion in motion {
+        for motion in read_mouse(&mut self.mouse_read, crate::mouse::since) {
             stream.mouse(
                 host_ms(motion.at),
                 f64::from(motion.dx),
@@ -355,6 +361,13 @@ fn tests_warp_sample(mouse_read: Instant, pixels: &Pixels) {
 }
 
 const WARP_WAIT: Duration = Duration::from_millis(4);
+
+struct SentWarp {
+    texture: Arc<GpuFrame>,
+    waiter: Waiter,
+    mark: u64,
+    streams_dropped: u64,
+}
 const WARP_LEAD_MAX: Duration = Duration::from_millis(6);
 const WARP_RECENT: usize = 120;
 const WARP_MARGIN_MS: f64 = 0.25;
@@ -375,10 +388,9 @@ impl Shared {
 
     fn new_playback(&self, runtime: &Arc<Runtime>) -> anyhow::Result<()> {
         let content = self.content();
-        let generation = self.generation();
         let mut state = self.state.lock().unwrap();
         let polling = self.polling.load(Ordering::Relaxed);
-        let options = pacer_options(runtime.pacer_defaults(), &state.pacing, content, polling);
+        let options = pacer_options(runtime.pacer_defaults()?, &state.pacing, content, polling);
         let mut pacer = crate::framegen::Pacer::new(runtime.clone(), &options)?;
         if self.trace_folder.is_some() {
             pacer.record("FlyHighScaling")?;
@@ -386,7 +398,6 @@ impl Shared {
         let mut playback = Playback::new(pacer, content != Content::Game);
         playback.recorder = self.recorder.clone();
         state.playback = Some(playback);
-        state.cadence = (generation.even_pacing && content == Content::Game).then(Default::default);
         Ok(())
     }
 
@@ -488,7 +499,7 @@ impl Shared {
             return None;
         };
         let mut mouse_read = started;
-        let turned = (|| -> anyhow::Result<Option<Pixels>> {
+        let sent = (|| -> anyhow::Result<Option<SentWarp>> {
             let mut side = self.side.lock().unwrap();
             let side = &mut *side;
             let held = match (frame.held, &frame.pixels) {
@@ -514,15 +525,28 @@ impl Shared {
             if !stream.warp_into(held, host_ms(mouse_read), out)? {
                 return Ok(None);
             }
-            outputs.finish()?;
-            let delivered = Some(Pixels::Gpu(texture));
-            #[cfg(test)]
-            if let Some(pixels) = &delivered {
-                tests_warp_sample(mouse_read, pixels);
-            }
-            Ok(delivered)
+            Ok(Some(SentWarp {
+                texture,
+                waiter: outputs.waiter()?,
+                mark: outputs.mark()?,
+                streams_dropped: self.streams_dropped.load(Ordering::Relaxed),
+            }))
         })();
         drop(gpu);
+        let turned = sent.and_then(|sent| {
+            let Some(sent) = sent else {
+                return Ok(None);
+            };
+            sent.waiter.wait(sent.mark)?;
+            if self.streams_dropped.load(Ordering::Acquire) != sent.streams_dropped {
+                self.state.lock().unwrap().metrics.warp_missed += 1;
+                return Ok(None);
+            }
+            let pixels = Pixels::Gpu(sent.texture);
+            #[cfg(test)]
+            tests_warp_sample(mouse_read, &pixels);
+            Ok(Some(pixels))
+        });
         match turned {
             Ok(Some(pixels)) => {
                 let took = started.elapsed();
@@ -606,7 +630,7 @@ impl Shared {
         self.work.notify_all();
     }
 
-    pub(crate) fn capture(&self, width: u32, height: u32, arrived: Instant, pixels: Pixels) {
+    pub(crate) fn capture(&self, width: u32, height: u32, arrived: Instant, pixels: Pixels) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.metrics.distinct.record(Instant::now());
         let sequence = state.latest.as_ref().map_or(1, |frame| frame.sequence + 1);
@@ -623,21 +647,10 @@ impl Shared {
             state.dropped += 1;
             state.metrics.busy += 1;
         }
-        let hold = match state.cadence.as_mut() {
-            Some(cadence) => {
-                let hold = Duration::from_secs_f64(cadence.hold(host_ms(arrived)) / 1000.0);
-                state.metrics.hold.record(hold);
-                hold
-            }
-            None => Duration::ZERO,
-        };
-        state.incoming.push_back(Incoming {
-            picture: picture.clone(),
-            release: Instant::now() + hold,
-            pts: arrived + hold,
-        });
+        state.incoming.push_back(picture.clone());
         state.latest = Some(picture);
         self.work.notify_all();
+        sequence
     }
 
     pub(crate) fn output(&self, now: Instant, preview: bool) -> Option<(Picture, bool)> {
@@ -745,6 +758,7 @@ impl Shared {
         fresh: bool,
         captured: Instant,
         started: Instant,
+        sequence: u64,
     ) {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
@@ -789,6 +803,7 @@ impl Shared {
                 late_ms: tick.late_ms as f32,
                 age_ms: now.saturating_duration_since(captured).as_secs_f32() * 1000.,
                 draw_ms: draw.as_secs_f32() * 1000.,
+                sequence,
             });
         }
     }
@@ -799,6 +814,18 @@ impl Shared {
 
     pub(crate) fn playback_status(&self) -> &'static str {
         self.state.lock().unwrap().status()
+    }
+
+    fn pace(&self) -> crate::framegen::Pace {
+        let source_fps = self
+            .pacer_report()
+            .and_then(|report| serde_json::from_str::<serde_json::Value>(&report).ok())
+            .and_then(|report| report["source_hz"].as_f64())
+            .unwrap_or_default();
+        crate::framegen::Pace {
+            refresh_hz: self.refresh_hz.load(Ordering::Relaxed),
+            source_fps,
+        }
     }
 
     pub(crate) fn pacer_report(&self) -> Option<String> {
@@ -927,7 +954,7 @@ impl Shared {
                 metrics.synthesized.per_second(now)
             ),
             format!(
-                "Copy {:.1} ms @ {:.0} FPS · FG {} / {:.1} ms · Draw {:.1} · Age {:.1} ms{} · Display {:.1} ms | Late {} · Busy {}{}",
+                "Copy {:.1} ms @ {:.0} FPS · FG {} / {:.1} ms · Draw {:.1} · Age {:.1} ms · Display {:.1} ms | Late {} · Busy {}{}",
                 ms(metrics.copy),
                 metrics.copied.per_second(now),
                 metrics
@@ -936,11 +963,6 @@ impl Shared {
                 ms(metrics.synthesis),
                 ms(metrics.draw),
                 metrics.age.ms(),
-                if state.cadence.is_some() {
-                    format!(" · Hold {:.1}", metrics.hold.ms())
-                } else {
-                    String::new()
-                },
                 metrics.display.ms(),
                 metrics.late,
                 metrics.busy,
@@ -972,14 +994,7 @@ impl Shared {
         (since.elapsed() >= OVERLOADED_FOR).then_some(load)
     }
 
-    pub(crate) fn live_cost(
-        &self,
-    ) -> Option<(
-        crate::gpu_cost::Cost,
-        f32,
-        (u32, u32),
-        crate::gpu_cost::Kind,
-    )> {
+    pub(crate) fn live_cost(&self) -> Option<(crate::gpu_cost::Cost, f32)> {
         let report: serde_json::Value = serde_json::from_str(&self.pacer_report()?).ok()?;
         let ms = |key: &str| {
             report[key]
@@ -991,13 +1006,7 @@ impl Shared {
             pair_ms: ms("pair_cost_ms")?,
             mid_ms: ms("mid_cost_ms")?,
         };
-        let size = self.state.lock().unwrap().metrics.render_size?;
-        Some((
-            cost,
-            report["source_hz"].as_f64().unwrap_or(60.) as f32,
-            size,
-            self.generation().into(),
-        ))
+        Some((cost, report["source_hz"].as_f64().unwrap_or(60.) as f32))
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -1020,93 +1029,49 @@ impl Shared {
 
     fn release_stream(&self) {
         let _gpu = GENERATION.lock();
-        *self.side.lock().unwrap() = Side::default();
+        let mut side = self.side.lock().unwrap();
+        *side = Side::default();
+        self.streams_dropped.fetch_add(1, Ordering::Release);
     }
 
-    fn set_gpu_priority(&self, runtime: &Arc<Runtime>) {
-        let _ = self.runtime.set(runtime.clone());
+    fn set_gpu_priority(&self, runtime: &Runtime) {
         let generation = self.generation();
-        let realtime = generation.warp_only()
-            || match generation.gpu_priority {
-                GpuPriority::Realtime => true,
-                GpuPriority::High => false,
-                GpuPriority::Auto => {
-                    let mut auto = crate::gpu_priority::AUTO.lock().unwrap();
-                    if crate::gpu_priority::slow_gpu() {
-                        auto.hold_realtime();
-                    }
-                    auto.realtime()
-                }
-            };
-        self.apply_gpu_priority(realtime, "");
+        let realtime = generation.warp_only() || generation.gpu_priority == GpuPriority::Realtime;
+        self.apply_gpu_priority(runtime, Some(realtime));
     }
 
-    fn apply_gpu_priority(&self, realtime: bool, why: &str) {
-        use crate::gpu_priority::Class;
-        if realtime && let Some(runtime) = self.runtime.get() {
-            match runtime.set_gpu_priority(true) {
-                Ok(true) => {
-                    self.log("info", "gpu.priority", format!("Realtime (FlyHigh){why}"));
-                    return;
-                }
-                Ok(false) => self.log("warn", "gpu.priority_failed", "FlyHigh: not here"),
-                Err(error) => self.log("warn", "gpu.priority_failed", format!("{error:#}")),
-            }
-        }
-        let class = if realtime {
-            Class::Realtime
-        } else {
-            Class::High
-        };
-        match crate::gpu_priority::set(class) {
-            Ok(()) => self.log("info", "gpu.priority", format!("{class:?}{why}")),
-            Err(error) => self.log("warn", "gpu.priority_failed", format!("{class:?}: {error}")),
-        }
+    fn release_gpu_priority(&self, runtime: &Runtime) {
+        self.apply_gpu_priority(runtime, None);
     }
 
-    pub(crate) fn adapt_gpu_priority(&self) {
-        let generation = self.generation();
-        if generation.gpu_priority != GpuPriority::Auto || generation.warp_only() {
-            return;
-        }
-        if crate::gpu_priority::slow_gpu() {
-            if crate::gpu_priority::AUTO.lock().unwrap().hold_realtime() {
-                self.apply_gpu_priority(true, ", Auto: a slow GPU");
-            }
-            return;
-        }
-        let Some(sample) = crate::resources::latest() else {
-            return;
+    fn apply_gpu_priority(&self, runtime: &Runtime, wish: Option<bool>) {
+        let applied = {
+            let mut wishes = GPU_PRIORITY_WISHES.lock().unwrap();
+            wishes.retain(|&(id, _)| id != self.id);
+            wishes.extend(wish.map(|realtime| (self.id, realtime)));
+            process_gpu_priority(&wishes)
+                .map(|realtime| (realtime, runtime.set_gpu_priority(realtime)))
         };
-        let others = (sample.gpu_all - sample.gpu).max(0.);
-        let changed = crate::gpu_priority::AUTO
-            .lock()
-            .unwrap()
-            .update(others, Instant::now());
-        if let Some(realtime) = changed {
-            let why = format!(", Auto: other programs {:.0}% of the GPU", others * 100.);
-            self.apply_gpu_priority(realtime, &why);
+        match applied {
+            Some((realtime, Ok(true))) => self.log(
+                "info",
+                "gpu.priority",
+                if realtime { "Realtime" } else { "Normal" },
+            ),
+            Some((_, Ok(false))) => self.log("warn", "gpu.priority_failed", "not on this system"),
+            Some((_, Err(error))) => {
+                self.log("warn", "gpu.priority_failed", format!("{error:#}"));
+            }
+            None => {}
         }
     }
 
     fn interpolate(&self, engine: &EngineInstallation) -> anyhow::Result<()> {
         let runtime = {
             let _gpu = GENERATION.lock();
-            Runtime::shared(&engine.root)?
+            Runtime::shared(&engine.root, crate::adapters::capture())?
         };
         self.log("info", "engine.ready", &runtime.info);
-        self.set_gpu_priority(&runtime);
-        if self.generation().warp_only() {
-            self.state.lock().unwrap().warp_only = true;
-        } else {
-            self.new_playback(&runtime)?;
-        }
-
-        if self.generation().camera_warp
-            && let Err(error) = crate::mouse::listen()
-        {
-            self.log("warn", "warp.no_mouse", format!("{error:#}"));
-        }
         let mut worker = Worker {
             shared: self,
             runtime,
@@ -1115,7 +1080,21 @@ impl Shared {
             held: VecDeque::new(),
             outputs_failed: false,
             calibration_read: Instant::now(),
+            classifying: None,
+            gpu_seen: (0, 0),
         };
+        self.set_gpu_priority(&worker.runtime);
+        if self.generation().warp_only() {
+            self.state.lock().unwrap().warp_only = true;
+        } else {
+            self.new_playback(&worker.runtime)?;
+        }
+
+        if self.generation().camera_warp
+            && let Err(error) = crate::mouse::listen()
+        {
+            self.log("warn", "warp.no_mouse", format!("{error:#}"));
+        }
         while !self.stopped() {
             let (frame, requests, skipped) = {
                 let mut state = self.state.lock().unwrap();
@@ -1123,23 +1102,18 @@ impl Shared {
                     if self.stopped() {
                         return Ok(());
                     }
-                    let now = Instant::now();
-                    let release = state.incoming.front().map(|frame| frame.release);
-                    let due = release.is_some_and(|at| at <= now) || state.incoming.len() > 1;
+                    let due = worker.classifying.is_none() && !state.incoming.is_empty();
                     if due
                         || state.playback.as_ref().is_some_and(Playback::has_requests)
                         || self.frame_pool.asked()
                     {
                         break due;
                     }
-                    state = match release {
-                        Some(at) => {
-                            drop(state);
-                            thread::sleep((at - now).min(Duration::from_millis(1)));
-                            self.state.lock().unwrap()
-                        }
-                        None => self.work.wait(state).unwrap(),
-                    };
+                    if worker.classifying.is_some() {
+                        state = self.work.wait_timeout(state, CLASSIFY_POLL).unwrap().0;
+                        break false;
+                    }
+                    state = self.work.wait(state).unwrap();
                 };
                 let requests = state
                     .playback
@@ -1154,11 +1128,17 @@ impl Shared {
                 };
                 (frame, requests, skipped)
             };
-            worker.supply_frames()?;
-            worker.serve(requests)?;
-            if let Some(frame) = frame {
-                worker.source(frame.picture, frame.pts, skipped)?;
+            let step = worker.step(frame, requests, skipped);
+            if step.is_err() && worker.runtime.lost() {
+                Runtime::forget(&worker.runtime);
+                self.lost.store(true, Ordering::Release);
+                self.log(
+                    "warn",
+                    "engine.lost",
+                    "the GPU device is lost: the session starts again",
+                );
             }
+            step?;
         }
         Ok(())
     }
@@ -1172,14 +1152,45 @@ struct Worker<'a> {
     held: VecDeque<Pixels>,
     outputs_failed: bool,
     calibration_read: Instant,
+    classifying: Option<Arrival>,
+    gpu_seen: (u64, u64),
 }
 
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        self.shared.release_gpu_priority(&self.runtime);
+    }
+}
+
+struct Arrival {
+    frame: Picture,
+    skipped: u32,
+    slot: u32,
+}
+
+const CLASSIFY_POLL: Duration = Duration::from_millis(1);
+
 pub(crate) fn supported((width, height): (u32, u32)) -> bool {
-    width >= 64 && height >= 64 && u64::from(width) * u64::from(height) <= 3840 * 2160
+    width >= 64 && height >= 64
 }
 
 impl Worker<'_> {
-    fn source(&mut self, frame: Picture, pts: Instant, skipped: u32) -> anyhow::Result<()> {
+    fn step(
+        &mut self,
+        frame: Option<Picture>,
+        requests: Vec<Request>,
+        skipped: u32,
+    ) -> anyhow::Result<()> {
+        self.supply_frames()?;
+        self.classified()?;
+        self.serve(requests)?;
+        match frame {
+            Some(frame) => self.source(frame, skipped),
+            None => Ok(()),
+        }
+    }
+
+    fn source(&mut self, frame: Picture, skipped: u32) -> anyhow::Result<()> {
         let size = (frame.width, frame.height);
         if !supported(size) {
             return Ok(());
@@ -1187,7 +1198,7 @@ impl Worker<'_> {
         if self.shared.rebuild.swap(false, Ordering::AcqRel) {
             self.rebuild(&frame)?;
         }
-        let (slot, class) = {
+        let (slot, classifying) = {
             let _gpu = GENERATION.lock();
             let mut side = self.shared.side.lock().unwrap();
             if side
@@ -1208,40 +1219,69 @@ impl Worker<'_> {
                 return self.push_for_warp(&mut side, slot, frame);
             }
             let stream = side.stream.as_mut().unwrap();
-            let class = match self.previous_slot {
-                Some(previous) => stream.classify(previous, slot)?,
-                None => None,
+            let classifying = match self.previous_slot {
+                Some(previous) => stream.classify_begin(previous, slot)?,
+                None => false,
             };
-            (slot, class)
+            (slot, classifying)
         };
+        let arrival = Arrival {
+            frame,
+            skipped,
+            slot,
+        };
+        if classifying {
+            self.classifying = Some(arrival);
+            return Ok(());
+        }
+        self.announce(arrival, None)
+    }
 
+    fn classified(&mut self) -> anyhow::Result<()> {
+        if self.classifying.is_none() {
+            return Ok(());
+        }
+        let class = {
+            let _gpu = GENERATION.lock();
+            let mut side = self.shared.side.lock().unwrap();
+            let Some(stream) = side.stream.as_mut() else {
+                return Ok(());
+            };
+            stream.classified()?
+        };
+        match (class, self.classifying.take()) {
+            (Some(class), Some(arrival)) => self.announce(arrival, Some(class)),
+            (_, arrival) => {
+                self.classifying = arrival;
+                Ok(())
+            }
+        }
+    }
+
+    fn announce(&mut self, arrival: Arrival, class: Option<Classification>) -> anyhow::Result<()> {
+        let Arrival {
+            frame,
+            skipped,
+            slot,
+        } = arrival;
         let arrived = frame.arrived;
         let (id, requests, wants_pair) = {
             let mut state = self.shared.state.lock().unwrap();
             let Some(playback) = state.playback.as_mut() else {
                 return Ok(());
             };
-            let held = playback.x2_held;
-            let announced = playback.source(
+            playback.source(
                 Instant::now(),
                 frame,
-                pts,
+                arrived,
                 class.map_or(0, |class| class.kind),
                 class.map(|class| class.motion),
                 skipped,
-                self.shared.refresh_hz.load(Ordering::Relaxed),
-            )?;
-            let held = (playback.x2_held != held).then_some(playback.x2_held);
-            drop(state);
-            if let Some(held) = held {
-                self.shared
-                    .log("info", "pacer.x2_held", if held { "on" } else { "off" });
-            }
-            announced
+            )?
         };
         self.serve(requests)?;
 
-        let cost = {
+        let costs = {
             let _gpu = GENERATION.lock();
             let mut side = self.shared.side.lock().unwrap();
             if self.shared.generation().camera_warp
@@ -1249,19 +1289,9 @@ impl Worker<'_> {
             {
                 side.feed_mouse(target)?;
             }
-            let started = Instant::now();
-            side.stream
-                .as_mut()
-                .unwrap()
-                .push(slot, host_ms(arrived), !wants_pair)?;
-            if wants_pair
-                && let Some(outputs) = side.outputs.as_mut()
-                && let Err(error) = outputs.finish()
-            {
-                self.shared
-                    .log("warn", "pair.wait_failed", format!("{error:#}"));
-            }
-            let cost = started.elapsed();
+            let stream = side.stream.as_mut().unwrap();
+            stream.push(slot, host_ms(arrived), !wants_pair)?;
+            let costs = self.gpu_costs(stream)?;
             if self.shared.generation().camera_warp
                 && self.calibration_read.elapsed() >= Duration::from_millis(250)
             {
@@ -1273,12 +1303,12 @@ impl Worker<'_> {
                 drop(side);
                 self.shared.state.lock().unwrap().metrics.calibration = calibration;
             }
-            cost
+            costs
         };
+        self.note_costs(costs)?;
         let mut state = self.shared.state.lock().unwrap();
         if wants_pair {
             state.metrics.pairs.record(Instant::now());
-            state.metrics.pair = cost;
         }
         if let Some(recorder) = &self.shared.recorder {
             recorder.note(Moment::Source {
@@ -1286,13 +1316,12 @@ impl Worker<'_> {
                 kind: class.map_or(0, |class| class.kind),
                 motion: class.map(|class| class.motion),
                 skipped,
-                pair_ms: wants_pair.then(|| cost.as_secs_f32() * 1000.),
+                pair_ms: costs.0.map(|ms| ms as f32),
             });
         }
         if let Some(playback) = state.playback.as_mut() {
             playback.pushed(id);
             if wants_pair {
-                playback.pair_cost(Instant::now(), cost)?;
                 playback.pair_ready(Instant::now())?;
             }
         }
@@ -1302,6 +1331,29 @@ impl Worker<'_> {
             self.times.pop_front();
         }
         Ok(())
+    }
+
+    fn gpu_costs(&mut self, stream: &mut Stream) -> anyhow::Result<(Option<f64>, Option<f64>)> {
+        let times = stream.gpu_times()?;
+        let (pairs, mids) = std::mem::replace(&mut self.gpu_seen, (times.pairs, times.mids));
+        Ok((
+            (times.pairs > pairs).then_some(times.pair_ms),
+            (times.mids > mids).then_some(times.mid_ms),
+        ))
+    }
+
+    fn note_costs(&self, (pair_ms, mid_ms): (Option<f64>, Option<f64>)) -> anyhow::Result<()> {
+        if pair_ms.is_none() && mid_ms.is_none() {
+            return Ok(());
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        if let Some(ms) = mid_ms {
+            state.metrics.synthesis = Duration::from_secs_f64(ms / 1000.0);
+        }
+        match state.playback.as_mut() {
+            Some(playback) => playback.gpu_costs(Instant::now(), pair_ms, mid_ms),
+            None => Ok(()),
+        }
     }
 
     fn rebuild(&mut self, frame: &Picture) -> anyhow::Result<()> {
@@ -1335,12 +1387,10 @@ impl Worker<'_> {
         if let Some(target) = self.shared.target {
             side.feed_mouse(target)?;
         }
-        let started = Instant::now();
         side.stream
             .as_mut()
             .unwrap()
             .push(slot, host_ms(frame.arrived), true)?;
-        let cost = started.elapsed();
         let calibration =
             (self.calibration_read.elapsed() >= Duration::from_millis(250)).then(|| {
                 self.calibration_read = Instant::now();
@@ -1350,7 +1400,6 @@ impl Worker<'_> {
             });
         let mut state = self.shared.state.lock().unwrap();
         state.metrics.pairs.record(Instant::now());
-        state.metrics.pair = cost;
         if let Some(calibration) = calibration {
             state.metrics.calibration = calibration;
         }
@@ -1361,6 +1410,9 @@ impl Worker<'_> {
 
     fn drop_stream(&mut self, side: &mut Side) {
         *side = Side::default();
+        self.shared.streams_dropped.fetch_add(1, Ordering::Release);
+        self.classifying = None;
+        self.gpu_seen = (0, 0);
         self.previous_slot = None;
         self.times.clear();
         self.held.clear();
@@ -1374,21 +1426,48 @@ impl Worker<'_> {
         warm: bool,
     ) -> anyhow::Result<()> {
         self.drop_stream(side);
-        let make = if warm { Stream::new } else { Stream::cold };
-        let stream = make(
-            self.runtime.clone(),
-            size,
-            &self.shared.generation(),
+        let (generation, content, pace) = (
+            self.shared.generation(),
             self.shared.content(),
-        )?;
+            self.shared.pace(),
+        );
+        let make = |generation: &Generation| -> anyhow::Result<Stream> {
+            let mut stream = Stream::paced(self.runtime.clone(), size, generation, content, pace)?;
+            if warm {
+                stream.warm_up()?;
+            }
+            Ok(stream)
+        };
+        let stream = match make(&generation) {
+            Ok(stream) => stream,
+            Err(refused) => {
+                let lighter = Generation {
+                    quality: Quality::Fast,
+                    model: Model::Auto,
+                    ..generation
+                };
+                if lighter == generation {
+                    return Err(refused);
+                }
+                self.shared
+                    .log("warn", "stream.lighter", format!("{refused:#}"));
+                make(&lighter).map_err(|_| refused)?
+            }
+        };
         self.shared.mask_crosshair(&stream)?;
         if warm {
             self.note_stream(&stream);
         }
         side.stream = Some(stream);
+        self.shared.warp_failed.store(false, Ordering::Release);
         if !self.outputs_failed && std::env::var_os("FLYHIGHSCALING_DOWNLOAD_FRAMES").is_none() {
             match Outputs::new(&self.runtime, size, device) {
-                Ok(outputs) => side.outputs = Some(outputs),
+                Ok(outputs) => {
+                    side.outputs = Some(outputs);
+                    if warm {
+                        self.fill_outputs(side);
+                    }
+                }
                 Err(error) => {
                     self.shared.log(
                         "warn",
@@ -1405,6 +1484,16 @@ impl Worker<'_> {
         }
         state.metrics.render_size = Some(size);
         Ok(())
+    }
+
+    fn fill_outputs(&self, side: &mut Side) {
+        let (Some(stream), Some(outputs)) = (side.stream.as_mut(), side.outputs.as_mut()) else {
+            return;
+        };
+        if let Err(error) = outputs.fill(stream, outputs_at_start(&self.shared.generation())) {
+            self.shared
+                .log("warn", "generation.outputs_short", format!("{error:#}"));
+        }
     }
 
     fn note_stream(&self, stream: &Stream) {
@@ -1456,6 +1545,18 @@ impl Worker<'_> {
             .frame_pool
             .keep_only(&wanted.device, wanted.size);
         let fresh = have == 0;
+        if fresh {
+            let capture = crate::adapters::of_device(&wanted.device);
+            let runtime = Runtime::shared(self.runtime.root(), capture)?;
+            if !Arc::ptr_eq(&runtime, &self.runtime) {
+                self.shared.log(
+                    "info",
+                    "engine.moved",
+                    format!("to the capture's GPU: {}", runtime.info),
+                );
+                self.runtime = runtime;
+            }
+        }
         let count = if fresh {
             self.new_stream(side, wanted.size, Some(&wanted.device), false)?;
             first
@@ -1471,14 +1572,9 @@ impl Worker<'_> {
             made.push(frame);
         }
         if fresh {
-            if side.stream.as_mut().unwrap().warm_up()? == Warm::Outgrown {
-                self.new_stream(side, wanted.size, Some(&wanted.device), false)?;
-                for frame in &made {
-                    self.import(side, frame);
-                }
-                let _ = side.stream.as_mut().unwrap().warm_up()?;
-            }
+            side.stream.as_mut().unwrap().warm_up()?;
             self.note_stream(side.stream.as_ref().unwrap());
+            self.fill_outputs(side);
         }
         for frame in made {
             self.shared.frame_pool.add(frame);
@@ -1525,7 +1621,7 @@ impl Worker<'_> {
             return Ok(Queued::NoTexture);
         };
         let Some((out, frame)) = outputs.take(stream)? else {
-            return Ok(Queued::NoTexture);
+            return Ok(Queued::NotWritten);
         };
         if !stream.generate_into(t, out)? {
             return Ok(Queued::NotWritten);
@@ -1567,11 +1663,15 @@ impl Worker<'_> {
                 .and_then(|index| self.times.get(index).copied())
         };
         let pair = (at(2), at(1));
-        let started = Instant::now();
-        let (made, waiter, (width, height)) = {
+        let mut failed = None;
+        let (made, waiter, (width, height), costs) = {
             let _gpu = GENERATION.lock();
             let mut side = self.shared.side.lock().unwrap();
             let Some(size) = side.stream.as_ref().map(|stream| stream.size) else {
+                let mut state = self.shared.state.lock().unwrap();
+                if let Some(playback) = state.playback.as_mut() {
+                    wanted.iter().for_each(|request| playback.dismiss(request));
+                }
                 return Ok(());
             };
             let mut made = Vec::with_capacity(wanted.len());
@@ -1587,12 +1687,11 @@ impl Worker<'_> {
                     }
                 };
                 made.push(match queued {
-                    Queued::NoTexture => {
-                        let at = Instant::now();
-                        let generated = self.download(&mut side, request.t)?;
-                        Made::Done(generated, at.elapsed())
-                    }
-                    Queued::NotWritten => Made::Done(None, Duration::ZERO),
+                    Queued::NoTexture => Made::Done(
+                        keep_first_error(&mut failed, self.download(&mut side, request.t))
+                            .flatten(),
+                    ),
+                    Queued::NotWritten => Made::Done(None),
                     queued => Made::Queued(queued),
                 });
             }
@@ -1604,29 +1703,28 @@ impl Worker<'_> {
                     None
                 }
             };
-            (made, waiter, size)
+            let costs = self.gpu_costs(side.stream.as_mut().unwrap());
+            let costs = keep_first_error(&mut failed, costs).unwrap_or_default();
+            (made, waiter, size, costs)
         };
-        let mut last = started;
+        // The fence passes marks in order: after a failed wait the later ones cannot be ready.
+        let mut fence_dead = false;
         for (request, made) in wanted.iter().zip(made) {
-            let (generated, cost) = match made {
-                Made::Queued(Queued::Sent { frame, held, mark }) => {
+            let generated = match made {
+                Made::Queued(Queued::Sent { frame, held, mark }) if !fence_dead => {
                     match waiter.as_ref().map(|waiter| waiter.wait(mark)) {
-                        Some(Ok(())) => {
-                            let now = Instant::now();
-                            let cost = now.saturating_duration_since(last);
-                            last = now;
-                            (Some((Pixels::Gpu(frame), held)), cost)
-                        }
+                        Some(Ok(())) => Some((Pixels::Gpu(frame), held)),
                         Some(Err(error)) => {
                             self.shared
                                 .log("warn", "generation.wait_failed", format!("{error:#}"));
-                            (None, Duration::ZERO)
+                            fence_dead = true;
+                            None
                         }
-                        None => (None, Duration::ZERO),
+                        None => None,
                     }
                 }
-                Made::Queued(_) => (None, Duration::ZERO),
-                Made::Done(generated, cost) => (generated, cost),
+                Made::Queued(_) => None,
+                Made::Done(generated) => generated,
             };
             let arrived = match pair {
                 (Some(before), Some(after)) => {
@@ -1638,11 +1736,10 @@ impl Worker<'_> {
             let mut state = self.shared.state.lock().unwrap();
             let sequence = state.latest.as_ref().map_or(0, |frame| frame.sequence);
             if generated.is_some() {
-                state.metrics.synthesis = cost;
                 state.metrics.completed.record(now);
             }
             if let Some(playback) = state.playback.as_mut() {
-                playback.answer(
+                let answered = playback.answer(
                     now,
                     request,
                     generated.map(|(pixels, held)| Picture {
@@ -1653,14 +1750,30 @@ impl Worker<'_> {
                         pixels,
                         held,
                     }),
-                    cost,
-                )?;
+                );
+                keep_first_error(&mut failed, answered);
             }
             drop(state);
             self.shared.generated_signal.set();
         }
-        Ok(())
+        keep_first_error(&mut failed, self.note_costs(costs));
+        failed.map_or(Ok(()), Err)
     }
+}
+
+fn outputs_at_start(generation: &Generation) -> usize {
+    if generation.warp_only() {
+        return 2;
+    }
+    generation.factor_ceiling() as usize + 4 + if generation.camera_warp { 2 } else { 0 }
+}
+
+fn keep_first_error<T>(failed: &mut Option<anyhow::Error>, result: anyhow::Result<T>) -> Option<T> {
+    result
+        .map_err(|error| {
+            failed.get_or_insert(error);
+        })
+        .ok()
 }
 
 enum Queued {
@@ -1675,7 +1788,7 @@ enum Queued {
 
 enum Made {
     Queued(Queued),
-    Done(Option<(Pixels, Option<Held>)>, Duration),
+    Done(Option<(Pixels, Option<Held>)>),
 }
 
 fn calibration(report: &str) -> Option<WarpCalibration> {
@@ -1698,6 +1811,8 @@ fn pacer_options(
     polling: bool,
 ) -> PacerOptions {
     options.low_latency = u32::from(content == Content::Game);
+    options.uneven_source = u32::from(content == Content::Game && generation.even_pacing);
+    options.timestamps = options.uneven_source;
     options.spread = if content == Content::Game {
         generation.spread(polling)
     } else {
@@ -1713,7 +1828,6 @@ fn pacer_options(
     };
     options.max_factor = generation.max_factor;
     options.factor = generation.factor;
-    options.queue_capacity = (3 * generation.factor_ceiling()).max(24);
     options.target_fps = f64::from(generation.fps);
     options.limit_to_display = u32::from(generation.limit_to_display);
     options.compute_budget = match generation.gpu_limit {
@@ -1727,6 +1841,7 @@ const FLYHIGH_COMPUTE_BUDGET: f64 = 0.9;
 
 pub(crate) struct Session {
     shared: Arc<Shared>,
+    supervisor: thread::JoinHandle<()>,
 }
 
 impl Session {
@@ -1776,6 +1891,7 @@ impl Session {
         );
         crate::recording::write(
             shared.clone(),
+            engine.version.clone(),
             serde_json::json!({
                 "generation": generation,
                 "preview": preview,
@@ -1785,7 +1901,7 @@ impl Session {
         );
         let supervisor = shared.clone();
 
-        thread::spawn(move || {
+        let supervisor = thread::spawn(move || {
             let capture = match target.start(supervisor.clone()) {
                 Ok(capture) => capture,
                 Err(error) => {
@@ -1828,7 +1944,31 @@ impl Session {
             supervisor.log("info", "session.stopped", "Session ended");
         });
 
-        Self { shared }
+        Self { shared, supervisor }
+    }
+
+    pub(crate) fn lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.shared.stopped() || self.shared.failed()
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.supervisor.is_finished()
+    }
+
+    pub(crate) fn stop(&self) {
+        self.shared.stop();
+    }
+
+    pub(crate) fn showing_for(&self) -> Option<Duration> {
+        let showing = !self.ended() && self.shared.state.lock().unwrap().latest.is_some();
+        self.shared
+            .started
+            .filter(|_| showing)
+            .map(|started| started.elapsed())
     }
 
     pub(crate) fn rebuild(&self, generation: Generation) {
@@ -1848,12 +1988,12 @@ impl Session {
         let generation = generation.for_session();
         let content = self.shared.content();
         let mut state = self.shared.state.lock().unwrap();
-        state.pacing = generation;
         if let Some(playback) = state.playback.as_mut() {
             let polling = self.shared.polling.load(Ordering::Relaxed);
             let options = pacer_options(playback.pacer_options(), &generation, content, polling);
             playback.set_pacer_options(Instant::now(), &options)?;
         }
+        state.pacing = generation;
         drop(state);
         self.shared.log(
             "info",
@@ -1870,14 +2010,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn live_cost(
-        &self,
-    ) -> Option<(
-        crate::gpu_cost::Cost,
-        f32,
-        (u32, u32),
-        crate::gpu_cost::Kind,
-    )> {
+    pub(crate) fn live_cost(&self) -> Option<(crate::gpu_cost::Cost, f32)> {
         self.shared.live_cost()
     }
 

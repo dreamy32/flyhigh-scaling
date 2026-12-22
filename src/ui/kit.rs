@@ -1,6 +1,9 @@
+use std::cell::Cell;
+
 use gpui::{
-    AnyElement, App, ClickEvent, Component, Corner, Div, ElementId, FontWeight, SharedString,
-    Stateful, Window, anchored, div, prelude::*, px, relative,
+    AnyElement, App, BoxShadow, ClickEvent, Component, Corner, Div, ElementId, FocusHandle,
+    FontWeight, KeyDownEvent, SharedString, Stateful, Window, anchored, div, point, prelude::*, px,
+    relative,
 };
 
 use super::{
@@ -9,6 +12,69 @@ use super::{
 };
 
 pub(crate) type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+thread_local! {
+    // A click focuses a control too: only focus moved by Tab shows the ring.
+    static KEYBOARD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn tab_moves_focus(
+    event: &KeyDownEvent,
+    within: Option<&FocusHandle>,
+    window: &mut Window,
+    cx: &App,
+) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    if event.keystroke.key != "tab"
+        || modifiers.control
+        || modifiers.alt
+        || modifiers.platform
+        || modifiers.function
+    {
+        return false;
+    }
+    KEYBOARD.set(true);
+    let mut first = None;
+    loop {
+        if modifiers.shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        let Some(within) = within else {
+            break;
+        };
+        let focused = window.focused(cx);
+        if focused.is_none() || focused == first || within.contains_focused(window, cx) {
+            break;
+        }
+        first = first.or(focused);
+    }
+    true
+}
+
+pub(crate) fn pointer_used(window: &mut Window) {
+    if KEYBOARD.replace(false) {
+        window.refresh();
+    }
+}
+
+// Enter and Space on a focused element click it.
+pub(crate) fn tabbable(element: Stateful<Div>, t: &Theme) -> Stateful<Div> {
+    let element = element.tab_index(0);
+    if !KEYBOARD.get() {
+        return element;
+    }
+    let ring = color(t.accent);
+    element.focus(move |style| {
+        style.shadow(vec![BoxShadow {
+            color: ring,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(2.),
+        }])
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Glyph {
@@ -124,13 +190,16 @@ impl RenderOnce for Lit {
             window,
             cx,
         );
-        self.frame
+        let frame = self
+            .frame
             .id(self.id)
             .on_hover(motion::report(&hover))
-            .child(self.content.opacity(strength))
-            .when_some(self.on_click, |frame, handler| {
-                frame.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            .child(self.content.opacity(strength));
+        match self.on_click {
+            Some(handler) => tabbable(frame, &theme(cx))
+                .on_click(move |event, window, cx| handler(event, window, cx)),
+            None => frame,
+        }
     }
 }
 
@@ -456,7 +525,7 @@ impl RenderOnce for Row {
             a: strength,
             ..color(t.hover)
         };
-        div()
+        let row = div()
             .id(self.id.clone())
             .on_hover(motion::report(&hover))
             .w_full()
@@ -497,6 +566,7 @@ impl RenderOnce for Row {
                                 title.child(
                                     div()
                                         .id("hint")
+                                        .on_click(|_, _, cx| cx.stop_propagation())
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
@@ -551,10 +621,13 @@ impl RenderOnce for Row {
             .children(self.end)
             .when(self.selected, |row| {
                 row.child(end_glyph(Glyph::Check, t.accent))
-            })
-            .when_some(self.on_click, |row, handler| {
-                row.on_click(move |event, window, cx| handler(event, window, cx))
-            })
+            });
+        match self.on_click {
+            Some(handler) => {
+                tabbable(row, &t).on_click(move |event, window, cx| handler(event, window, cx))
+            }
+            None => row,
+        }
     }
 }
 
@@ -779,6 +852,7 @@ impl Render for Legend {
 pub(crate) struct Segmented {
     options: Vec<(ElementId, SharedString, bool, OnClick)>,
     inset: bool,
+    compact: bool,
 }
 
 impl Segmented {
@@ -786,11 +860,17 @@ impl Segmented {
         Self {
             options: Vec::new(),
             inset: false,
+            compact: false,
         }
     }
 
     pub(crate) fn inset(mut self) -> Self {
         self.inset = true;
+        self
+    }
+
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
@@ -811,6 +891,7 @@ impl RenderOnce for Segmented {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = theme(cx);
         let inset = self.inset;
+        let padding = if self.compact { 7. } else { 14. };
         let (well, chosen, on_chosen) = if inset {
             (t.background, t.accent, t.on_accent)
         } else {
@@ -828,7 +909,7 @@ impl RenderOnce for Segmented {
                     .map(|(id, label, selected, handler)| {
                         let frame = div()
                             .h(px(OPTION_HEIGHT))
-                            .px(px(14.))
+                            .px(px(padding))
                             .flex()
                             .items_center()
                             .rounded_full()
@@ -1024,7 +1105,7 @@ pub(crate) fn choice_item(
 ) -> impl IntoElement {
     let enabled = handler.is_some();
     let t = *t;
-    div()
+    let item = div()
         .id(id.into())
         .h(px(MENU_ITEM_HEIGHT))
         .px(px(MENU_ITEM_INSET))
@@ -1048,12 +1129,14 @@ pub(crate) fn choice_item(
         .when(current, |item| {
             item.bg(color(t.menu_hover))
                 .child(Icon::new(Glyph::Check).color(t.text).size(14.))
-        })
-        .when_some(handler, |item, handler| {
-            item.cursor_pointer()
-                .hover(move |style| style.bg(color(t.menu_hover)))
-                .on_click(move |event, window, cx| handler(event, window, cx))
-        })
+        });
+    match handler {
+        Some(handler) => tabbable(item, &t)
+            .cursor_pointer()
+            .hover(move |style| style.bg(color(t.menu_hover)))
+            .on_click(move |event, window, cx| handler(event, window, cx)),
+        None => item,
+    }
 }
 
 pub(crate) fn menu_divider(t: &Theme) -> Div {
@@ -1182,6 +1265,8 @@ pub(crate) fn disclosure(
             .pl(px(1. + CARD_PADDING + ROW_INSET))
             .flex()
             .items_center()
+            // Shapes the focus ring.
+            .rounded(px(10.))
             .cursor_pointer(),
         div()
             .flex()

@@ -53,6 +53,9 @@ struct SessionOptions {
     blend: u32,
     skip_pin: u32,
     contrail: u32,
+    factor: u32,
+    reserved: u32,
+    source_fps: f64,
 }
 
 #[repr(C)]
@@ -95,6 +98,23 @@ pub(crate) struct Classification {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Costs {
+    pub pair_ms: f64,
+    pub mid_ms: f64,
+    pub bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GpuTimes {
+    pub pair_ms: f64,
+    pub mid_ms: f64,
+    pub pairs: u64,
+    pub mids: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Push {
     ready: u32,
     base_slot: i32,
@@ -104,7 +124,7 @@ struct Push {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PacerOptions {
     size: u32,
     pub mode: u32,
@@ -138,6 +158,10 @@ pub(crate) struct PacerOptions {
     pub gpu_timestamps: u32,
     pub low_latency: u32,
     pub spread: f64,
+    pub slice_pair: u32,
+    pub uneven_source: u32,
+    pub half_rate: u32,
+    pub timestamps: u32,
 }
 
 #[repr(C)]
@@ -183,10 +207,14 @@ pub(crate) const STAGE_MID: u32 = 1;
 pub(crate) const STAGE_PRESENT: u32 = 2;
 
 struct Api {
+    version: unsafe extern "C" fn() -> *const c_char,
     last_error: unsafe extern "C" fn() -> *const c_char,
+    last_error_code: unsafe extern "C" fn() -> i32,
     set_gpu_priority: unsafe extern "C" fn(u32) -> i32,
     engine_options: unsafe extern "C" fn(*mut EngineOptions, usize) -> i32,
+    adapters_json: unsafe extern "C" fn(*const EngineOptions, *mut c_char, usize) -> i32,
     create_engine: unsafe extern "C" fn(*const EngineOptions) -> Handle,
+    engine_lost: unsafe extern "C" fn(Handle) -> i32,
     drop_engine: DropHandle,
     engine_info: unsafe extern "C" fn(Handle, *mut c_char, usize) -> i32,
     model_from_bytes:
@@ -197,13 +225,39 @@ struct Api {
     stream_options: unsafe extern "C" fn(*mut StreamOptions, usize) -> i32,
     stream_create:
         unsafe extern "C" fn(Handle, Handle, *const SessionOptions, *const StreamOptions) -> Handle,
+    stream_create_ladder: unsafe extern "C" fn(
+        Handle,
+        *const Handle,
+        usize,
+        *const SessionOptions,
+        *const StreamOptions,
+    ) -> Handle,
     stream_destroy: DropHandle,
     stream_add_output: unsafe extern "C" fn(Handle, Handle) -> i32,
     stream_add_input: unsafe extern "C" fn(Handle, Handle) -> i32,
     stream_next_input: unsafe extern "C" fn(Handle, *const u32, usize) -> i32,
     stream_write: unsafe extern "C" fn(Handle, Handle, u32, *const u8, usize) -> i32,
     stream_write_mask: unsafe extern "C" fn(Handle, Handle, *const u8, usize) -> i32,
-    stream_classify: unsafe extern "C" fn(Handle, Handle, u32, u32, *mut Classification) -> i32,
+    stream_classify_begin: unsafe extern "C" fn(Handle, Handle, u32, u32) -> i32,
+    stream_classified: unsafe extern "C" fn(Handle, Handle, *mut Classification) -> i32,
+    stream_set_gpu_timing: unsafe extern "C" fn(Handle, u32) -> i32,
+    stream_measure_costs: unsafe extern "C" fn(Handle, Handle, *mut Costs) -> i32,
+    engine_estimate: unsafe extern "C" fn(
+        Handle,
+        Handle,
+        *const SessionOptions,
+        *const StreamOptions,
+        *mut Costs,
+    ) -> i32,
+    engine_estimate_ladder: unsafe extern "C" fn(
+        Handle,
+        *const Handle,
+        usize,
+        *const SessionOptions,
+        *const StreamOptions,
+        *mut Costs,
+    ) -> i32,
+    stream_gpu_times: unsafe extern "C" fn(Handle, Handle, *mut GpuTimes) -> i32,
     stream_push: unsafe extern "C" fn(Handle, Handle, u32, f64, *mut Push) -> i32,
     stream_push_idle: unsafe extern "C" fn(Handle, Handle, u32, f64, *mut Push) -> i32,
     stream_resolve_stats: unsafe extern "C" fn(Handle, Handle) -> i32,
@@ -251,15 +305,16 @@ impl Api {
     fn open(path: &Path) -> Result<Self> {
         let absolute = path.canonicalize().with_context(|| {
             format!(
-                "FlyHigh is missing at {}. Choose an extracted compatible release in Settings.",
+                "FlyHigh is missing at {}. Extract the whole FlyHighScaling archive again.",
                 path.display()
             )
         })?;
         unsafe {
             let dll = Library::load_with_flags(
-                absolute,
+                &absolute,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )?;
+            )
+            .with_context(|| format!("FlyHigh could not be loaded from {}", absolute.display()))?;
             let abi_version: unsafe extern "C" fn(*mut u32, *mut u32) = *dll
                 .get(b"fh_abi_version")
                 .context("This FlyHigh release has no C ABI version: it is older than 0.11.")?;
@@ -270,63 +325,74 @@ impl Api {
                 "This FlyHigh release speaks C ABI {major}.{minor}; FlyHighScaling needs {ABI_MAJOR}.{ABI_MINOR} or a later 1.x."
             );
             Ok(Self {
-                last_error: *dll.get(b"fh_last_error")?,
-                set_gpu_priority: *dll.get(b"fh_set_gpu_priority")?,
-                engine_options: *dll.get(b"fh_engine_options_init")?,
-                create_engine: *dll.get(b"fh_engine_create")?,
-                drop_engine: *dll.get(b"fh_engine_destroy")?,
-                engine_info: *dll.get(b"fh_engine_info")?,
-                model_from_bytes: *dll.get(b"fh_model_from_bytes")?,
-                drop_model: *dll.get(b"fh_model_destroy")?,
-                session_options: *dll.get(b"fh_session_options_init")?,
-                stream_options: *dll.get(b"fh_stream_options_init")?,
-                stream_create: *dll.get(b"fh_stream_create")?,
-                stream_destroy: *dll.get(b"fh_stream_destroy")?,
-                stream_add_output: *dll.get(b"fh_stream_add_output")?,
-                stream_add_input: *dll.get(b"fh_stream_add_input")?,
-                stream_next_input: *dll.get(b"fh_stream_next_input")?,
-                stream_write: *dll.get(b"fh_stream_write_rgba")?,
-                stream_write_mask: *dll.get(b"fh_stream_write_mask")?,
-                stream_classify: *dll.get(b"fh_stream_classify")?,
-                stream_push: *dll.get(b"fh_stream_push")?,
-                stream_push_idle: *dll.get(b"fh_stream_push_idle")?,
-                stream_resolve_stats: *dll.get(b"fh_stream_resolve_stats")?,
-                stream_generate: *dll.get(b"fh_stream_generate")?,
-                stream_read: *dll.get(b"fh_stream_read_rgba")?,
-                stream_import_d3d11: *dll.get(b"fh_stream_import_d3d11")?,
-                stream_import_output_d3d11: *dll.get(b"fh_stream_import_output_d3d11")?,
-                d3d11_fence_import: *dll.get(b"fh_d3d11_fence_import")?,
-                vk_signal: *dll.get(b"fh_vk_signal")?,
-                vk_semaphore_destroy: *dll.get(b"fh_vk_semaphore_destroy")?,
-                stream_warm_up: *dll.get(b"fh_stream_warm_up")?,
-                stream_mouse: *dll.get(b"fh_stream_mouse")?,
-                stream_set_mouse_captured: *dll.get(b"fh_stream_set_mouse_captured")?,
-                stream_warp: *dll.get(b"fh_stream_warp")?,
-                stream_report: *dll.get(b"fh_stream_report_json")?,
+                version: symbol(&dll, "fh_version")?,
+                last_error: symbol(&dll, "fh_last_error")?,
+                last_error_code: symbol(&dll, "fh_last_error_code")?,
+                set_gpu_priority: symbol(&dll, "fh_set_gpu_priority")?,
+                engine_options: symbol(&dll, "fh_engine_options_init")?,
+                adapters_json: symbol(&dll, "fh_adapters_json")?,
+                create_engine: symbol(&dll, "fh_engine_create")?,
+                engine_lost: symbol(&dll, "fh_engine_lost")?,
+                drop_engine: symbol(&dll, "fh_engine_destroy")?,
+                engine_info: symbol(&dll, "fh_engine_info")?,
+                model_from_bytes: symbol(&dll, "fh_model_from_bytes")?,
+                drop_model: symbol(&dll, "fh_model_destroy")?,
+                session_options: symbol(&dll, "fh_session_options_init")?,
+                stream_options: symbol(&dll, "fh_stream_options_init")?,
+                stream_create: symbol(&dll, "fh_stream_create")?,
+                stream_create_ladder: symbol(&dll, "fh_stream_create_ladder")?,
+                stream_destroy: symbol(&dll, "fh_stream_destroy")?,
+                stream_add_output: symbol(&dll, "fh_stream_add_output")?,
+                stream_add_input: symbol(&dll, "fh_stream_add_input")?,
+                stream_next_input: symbol(&dll, "fh_stream_next_input")?,
+                stream_write: symbol(&dll, "fh_stream_write_rgba")?,
+                stream_write_mask: symbol(&dll, "fh_stream_write_mask")?,
+                stream_classify_begin: symbol(&dll, "fh_stream_classify_begin")?,
+                stream_classified: symbol(&dll, "fh_stream_classified")?,
+                stream_set_gpu_timing: symbol(&dll, "fh_stream_set_gpu_timing")?,
+                stream_measure_costs: symbol(&dll, "fh_stream_measure_costs")?,
+                engine_estimate: symbol(&dll, "fh_engine_estimate")?,
+                engine_estimate_ladder: symbol(&dll, "fh_engine_estimate_ladder")?,
+                stream_gpu_times: symbol(&dll, "fh_stream_gpu_times")?,
+                stream_push: symbol(&dll, "fh_stream_push")?,
+                stream_push_idle: symbol(&dll, "fh_stream_push_idle")?,
+                stream_resolve_stats: symbol(&dll, "fh_stream_resolve_stats")?,
+                stream_generate: symbol(&dll, "fh_stream_generate")?,
+                stream_read: symbol(&dll, "fh_stream_read_rgba")?,
+                stream_import_d3d11: symbol(&dll, "fh_stream_import_d3d11")?,
+                stream_import_output_d3d11: symbol(&dll, "fh_stream_import_output_d3d11")?,
+                d3d11_fence_import: symbol(&dll, "fh_d3d11_fence_import")?,
+                vk_signal: symbol(&dll, "fh_vk_signal")?,
+                vk_semaphore_destroy: symbol(&dll, "fh_vk_semaphore_destroy")?,
+                stream_warm_up: symbol(&dll, "fh_stream_warm_up")?,
+                stream_mouse: symbol(&dll, "fh_stream_mouse")?,
+                stream_set_mouse_captured: symbol(&dll, "fh_stream_set_mouse_captured")?,
+                stream_warp: symbol(&dll, "fh_stream_warp")?,
+                stream_report: symbol(&dll, "fh_stream_report_json")?,
                 #[cfg(test)]
-                engine_report: *dll.get(b"fh_engine_report_json")?,
-                warp_options: *dll.get(b"fh_warp_options_init")?,
-                stream_set_warp_options: *dll.get(b"fh_stream_set_warp_options")?,
-                pacer_options: *dll.get(b"fh_pacer_options_init")?,
-                pacer_create: *dll.get(b"fh_pacer_create")?,
-                pacer_set_options: *dll.get(b"fh_pacer_set_options")?,
-                pacer_destroy: *dll.get(b"fh_pacer_destroy")?,
-                pacer_tick: *dll.get(b"fh_pacer_tick")?,
-                pacer_poll: *dll.get(b"fh_pacer_poll")?,
-                pacer_next_due: *dll.get(b"fh_pacer_next_due")?,
-                pacer_source_frame: *dll.get(b"fh_pacer_source_frame")?,
-                pacer_requests: *dll.get(b"fh_pacer_requests")?,
-                pacer_generated: *dll.get(b"fh_pacer_generated")?,
-                pacer_skipped: *dll.get(b"fh_pacer_skipped")?,
-                pacer_request_deadline: *dll.get(b"fh_pacer_request_deadline")?,
-                pacer_pair_ready: *dll.get(b"fh_pacer_pair_ready")?,
-                pacer_cost_sample: *dll.get(b"fh_pacer_cost_sample")?,
-                pacer_wants_pair: *dll.get(b"fh_pacer_wants_pair")?,
-                pacer_mode_change: *dll.get(b"fh_pacer_mode_change")?,
-                pacer_reset: *dll.get(b"fh_pacer_reset")?,
-                pacer_report: *dll.get(b"fh_pacer_report_json")?,
-                pacer_record: *dll.get(b"fh_pacer_record")?,
-                pacer_trace: *dll.get(b"fh_pacer_trace_json")?,
+                engine_report: symbol(&dll, "fh_engine_report_json")?,
+                warp_options: symbol(&dll, "fh_warp_options_init")?,
+                stream_set_warp_options: symbol(&dll, "fh_stream_set_warp_options")?,
+                pacer_options: symbol(&dll, "fh_pacer_options_init")?,
+                pacer_create: symbol(&dll, "fh_pacer_create")?,
+                pacer_set_options: symbol(&dll, "fh_pacer_set_options")?,
+                pacer_destroy: symbol(&dll, "fh_pacer_destroy")?,
+                pacer_tick: symbol(&dll, "fh_pacer_tick")?,
+                pacer_poll: symbol(&dll, "fh_pacer_poll")?,
+                pacer_next_due: symbol(&dll, "fh_pacer_next_due")?,
+                pacer_source_frame: symbol(&dll, "fh_pacer_source_frame")?,
+                pacer_requests: symbol(&dll, "fh_pacer_requests")?,
+                pacer_generated: symbol(&dll, "fh_pacer_generated")?,
+                pacer_skipped: symbol(&dll, "fh_pacer_skipped")?,
+                pacer_request_deadline: symbol(&dll, "fh_pacer_request_deadline")?,
+                pacer_pair_ready: symbol(&dll, "fh_pacer_pair_ready")?,
+                pacer_cost_sample: symbol(&dll, "fh_pacer_cost_sample")?,
+                pacer_wants_pair: symbol(&dll, "fh_pacer_wants_pair")?,
+                pacer_mode_change: symbol(&dll, "fh_pacer_mode_change")?,
+                pacer_reset: symbol(&dll, "fh_pacer_reset")?,
+                pacer_report: symbol(&dll, "fh_pacer_report_json")?,
+                pacer_record: symbol(&dll, "fh_pacer_record")?,
+                pacer_trace: symbol(&dll, "fh_pacer_trace_json")?,
                 _dll: dll,
             })
         }
@@ -345,25 +411,52 @@ impl Api {
         }
     }
 
-    fn json(&self, write: impl Fn(*mut c_char, usize) -> i32) -> String {
-        let mut size = 64 * 1024;
-        let (mut buffer, written) = loop {
-            let mut buffer = vec![0_u8; size];
-            let written = write(buffer.as_mut_ptr().cast(), buffer.len());
-            if written > 0 || size >= 512 * 1024 * 1024 {
-                break (buffer, written);
-            }
-            size *= 4;
+    fn engine_options(&self) -> Result<EngineOptions> {
+        let mut options: EngineOptions = unsafe { std::mem::zeroed() };
+        self.check(
+            unsafe { (self.engine_options)(&mut options, size_of::<EngineOptions>()) },
+            "engine options",
+        )?;
+        options.backend = match std::env::var("FLYHIGHSCALING_BACKEND").as_deref() {
+            Ok("vulkan") => 1,
+            Ok("dx12") => 2,
+            _ => 0,
         };
-        if written <= 0 {
-            return String::new();
+        Ok(options)
+    }
+
+    fn version(&self) -> String {
+        unsafe { CStr::from_ptr((self.version)()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn json(&self, write: impl Fn(*mut c_char, usize) -> i32) -> String {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let written = write(buffer.as_mut_ptr().cast(), buffer.len());
+            if let Ok(written) = usize::try_from(written) {
+                buffer.truncate(written.min(buffer.len()));
+                return String::from_utf8_lossy(&buffer).into_owned();
+            }
+            if unsafe { (self.last_error_code)() } != ERROR_BUFFER_TOO_SMALL
+                || buffer.len() >= JSON_MOST
+            {
+                return String::new();
+            }
+            buffer.resize(buffer.len() * 4, 0);
         }
-        buffer.truncate((written as usize).min(buffer.len()));
-        String::from_utf8_lossy(&buffer)
-            .trim_end_matches('\0')
-            .to_string()
     }
 }
+
+unsafe fn symbol<T: Copy>(dll: &Library, name: &str) -> Result<T> {
+    let symbol = unsafe { dll.get::<T>(name.as_bytes()) }
+        .with_context(|| format!("FlyHigh's library has no {name}"))?;
+    Ok(*symbol)
+}
+
+const ERROR_BUFFER_TOO_SMALL: i32 = 2;
+const JSON_MOST: usize = 512 * 1024 * 1024;
 
 struct Resource {
     raw: NonNull<c_void>,
@@ -445,8 +538,33 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn is_loaded(root: &Path) -> bool {
-        let adapter = ADAPTER.lock().unwrap().clone();
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn lost(&self) -> bool {
+        unsafe { (self.api.engine_lost)(self.engine.as_ptr()) == 1 }
+    }
+
+    pub(crate) fn forget(runtime: &Arc<Self>) {
+        let mut current = CURRENT_RUNTIME.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|known| Arc::ptr_eq(known, runtime))
+        {
+            *current = None;
+        }
+    }
+
+    fn ladder(&self, models: &[Network]) -> Vec<Handle> {
+        models
+            .iter()
+            .map(|&model| self.models[model as usize].as_ptr())
+            .collect()
+    }
+
+    pub(crate) fn is_loaded(root: &Path, capture: Option<String>) -> bool {
+        let adapter = ADAPTER.lock().unwrap().clone().or(capture);
         CURRENT_RUNTIME
             .lock()
             .unwrap()
@@ -454,8 +572,8 @@ impl Runtime {
             .is_some_and(|runtime| runtime.root == root && runtime.adapter == adapter)
     }
 
-    pub(crate) fn shared(root: &Path) -> Result<Arc<Self>> {
-        let adapter = ADAPTER.lock().unwrap().clone();
+    pub(crate) fn shared(root: &Path, capture: Option<String>) -> Result<Arc<Self>> {
+        let adapter = ADAPTER.lock().unwrap().clone().or(capture);
         let mut current = CURRENT_RUNTIME.lock().unwrap();
         if let Some(runtime) = current.as_ref()
             && runtime.root == root
@@ -477,16 +595,8 @@ impl Runtime {
             .and_then(|path| fs::create_dir_all(&path).ok().map(|()| path))
             .and_then(|path| std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok());
         let selector = adapter.as_deref().map(std::ffi::CString::new).transpose()?;
+        let mut options = api.engine_options()?;
         unsafe {
-            let mut options: EngineOptions = std::mem::zeroed();
-            api.check(
-                (api.engine_options)(&mut options, size_of::<EngineOptions>()),
-                "engine options",
-            )?;
-            options.backend = match std::env::var("FLYHIGHSCALING_BACKEND").as_deref() {
-                Ok("dx12") => 2,
-                _ => 1,
-            };
             if std::env::var("FLYHIGHSCALING_TENSOR_CORES").as_deref() == Ok("0") {
                 options.tensor_cores = 0;
             }
@@ -503,18 +613,7 @@ impl Runtime {
             } else {
                 options.autotune = 0;
             }
-            let mut raw = (api.create_engine)(&options);
-            if raw.is_null() && options.backend == 1 {
-                let vulkan = api.error("initialization");
-                crate::diagnostics::event(
-                    "warn",
-                    "engine.vulkan_failed",
-                    None,
-                    format!("{vulkan:#}; trying FlyHigh's own backend"),
-                );
-                options.backend = 0;
-                raw = (api.create_engine)(&options);
-            }
+            let raw = (api.create_engine)(&options);
             let engine = Resource::new(raw, api.drop_engine, &api, "initialization")?;
             let load = |folder: &str| -> Result<Resource> {
                 let folder = root.join(folder);
@@ -556,12 +655,13 @@ impl Runtime {
         self.api.check(set, "GPU priority").map(|set| set == 1)
     }
 
-    pub(crate) fn pacer_defaults(&self) -> PacerOptions {
-        unsafe {
-            let mut options: PacerOptions = std::mem::zeroed();
-            let _ = (self.api.pacer_options)(&mut options, size_of::<PacerOptions>());
-            options
-        }
+    pub(crate) fn pacer_defaults(&self) -> Result<PacerOptions> {
+        let mut options: PacerOptions = unsafe { std::mem::zeroed() };
+        self.api.check(
+            unsafe { (self.api.pacer_options)(&mut options, size_of::<PacerOptions>()) },
+            "pacer options",
+        )?;
+        Ok(options)
     }
 }
 
@@ -592,13 +692,22 @@ impl Network {
     }
 }
 
-static OUTGROWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-#[must_use]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Warm {
-    Ready,
-    Outgrown,
+pub(crate) fn adapters(root: &Path) -> Result<Vec<(String, String)>> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        selector: String,
+        name: String,
+        device_type: String,
+    }
+    let api = Api::open(&root.join("lib/flyhigh.dll"))?;
+    let options = api.engine_options()?;
+    let listed = api.json(|buffer, cap| unsafe { (api.adapters_json)(&options, buffer, cap) });
+    let entries: Vec<Entry> = serde_json::from_str(&listed).context("FlyHigh's GPU list")?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry.device_type != "cpu")
+        .map(|entry| (entry.selector, entry.name))
+        .collect())
 }
 
 pub(crate) fn internal_size(quality: crate::preferences::Quality, size: (u32, u32)) -> (u32, u32) {
@@ -630,37 +739,134 @@ pub(crate) fn internal_size(quality: crate::preferences::Quality, size: (u32, u3
 
 const NORMAL_LINES: u32 = 480;
 
-fn choose_model(
-    runtime: &Runtime,
-    size: (u32, u32),
-    generation: &crate::preferences::Generation,
-) -> (Network, Option<String>) {
+fn models(size: (u32, u32), generation: &crate::preferences::Generation) -> Vec<Network> {
     use crate::preferences::{Model, Quality};
     match generation.model {
-        _ if generation.warp_only() => (Network::Light, None),
-        Model::Light => (Network::Light, None),
-        Model::Full => (Network::Full, None),
-        Model::First => (Network::First, None),
-        Model::Auto if generation.quality == Quality::Fast => (Network::Light, None),
-        Model::Auto => {
+        _ if generation.warp_only() => vec![Network::Light],
+        Model::Light => vec![Network::Light],
+        Model::Full => vec![Network::Full],
+        Model::First => vec![Network::First],
+        Model::Auto if generation.quality == Quality::Fast => vec![Network::Light],
+        Model::Auto
             if internal_size(generation.quality, size) != (0, 0)
                 || size.0.max(size.1) <= 960
-                || size.1 <= NORMAL_LINES
-            {
-                return (Network::Full, None);
-            }
-            let key = format!(
-                "{:?} {size:?} {:?} {}",
-                runtime.adapter,
-                generation.quality,
-                generation.stage_budget_ms()
-            );
-            if OUTGROWN.lock().unwrap().contains(&key) {
-                (Network::Light, None)
-            } else {
-                (Network::Full, Some(key))
+                || size.1 <= NORMAL_LINES =>
+        {
+            vec![Network::Full]
+        }
+        Model::Auto => vec![Network::Full, Network::Light],
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Pace {
+    pub refresh_hz: u32,
+    pub source_fps: f64,
+}
+
+fn factor(generation: &crate::preferences::Generation, pace: Pace) -> u32 {
+    use crate::preferences::OutputRate;
+    let source = if pace.source_fps > 1.0 {
+        pace.source_fps
+    } else {
+        60.0
+    };
+    let per_source = |rate: f64| (rate / source).round().clamp(1.0, 32.0) as u32;
+    let display = (pace.refresh_hz > 0).then(|| per_source(f64::from(pace.refresh_hz)));
+    match generation.rate {
+        OutputRate::Multiplier => generation.factor,
+        OutputRate::Fps => per_source(f64::from(generation.fps)),
+        OutputRate::Display => display.unwrap_or(0),
+        OutputRate::Auto => match display {
+            Some(display) if generation.limit_to_display => display.min(generation.max_factor),
+            _ => generation.max_factor,
+        },
+        OutputRate::Warp => 0,
+    }
+}
+
+fn options(
+    api: &Api,
+    size: (u32, u32),
+    generation: &crate::preferences::Generation,
+    content: crate::preferences::Content,
+    pace: Pace,
+) -> Result<(Vec<Network>, SessionOptions, StreamOptions, bool)> {
+    use crate::preferences::Content;
+    unsafe {
+        let mut session: SessionOptions = std::mem::zeroed();
+        api.check(
+            (api.session_options)(&mut session, size_of::<SessionOptions>(), size.0, size.1),
+            "session options",
+        )?;
+        let models = models(size, generation);
+        let maximum = generation.quality == crate::preferences::Quality::Maximum
+            && models[0] != Network::Light;
+        session.fast_render = 1;
+        session.linear_t =
+            u32::from(std::env::var("FLYHIGHSCALING_LINEAR_T").as_deref() != Ok("0"));
+        session.precise_motion = if maximum { 2 } else { 0 };
+        session.precise_budget_ms = generation.stage_budget_ms();
+        session.factor = factor(generation, pace);
+        session.source_fps = pace.source_fps;
+        session.blend = match generation.blend {
+            crate::preferences::Blend::Regions => 0,
+            crate::preferences::Blend::Pixels => 1,
+            crate::preferences::Blend::Soft => 2,
+        };
+        session.skip_pin = u32::from(!generation.pin_hud);
+        session.contrail = match generation.motion_path {
+            crate::preferences::MotionPath::Auto => 0,
+            crate::preferences::MotionPath::Curved => 1,
+            crate::preferences::MotionPath::Straight => 2,
+        };
+        #[cfg(test)]
+        if let Some(budget) = std::env::var("FLYHIGHSCALING_TEST_PRECISE_BUDGET")
+            .ok()
+            .and_then(|budget| budget.parse().ok())
+        {
+            session.precise_budget_ms = budget;
+        }
+        let crosshair = generation.protect_crosshair && content == Content::Game;
+        session.protection_mask = u32::from(crosshair);
+        #[cfg(test)]
+        for (name, field) in [
+            ("FLYHIGHSCALING_TEST_FAST_RENDER", &mut session.fast_render),
+            (
+                "FLYHIGHSCALING_TEST_PRECISE_MOTION",
+                &mut session.precise_motion,
+            ),
+        ] {
+            if let Some(value) = std::env::var(name).ok().and_then(|v| v.parse().ok()) {
+                *field = value;
             }
         }
+        #[cfg(test)]
+        {
+            session.linear_t &= session.fast_render;
+        }
+        (session.internal_w, session.internal_h) = internal_size(generation.quality, size);
+        session.keep_static = u32::from(generation.keep_static);
+        session.static_frames = generation.static_frames;
+        session.k = 0;
+        session.repair = match generation.repair {
+            crate::preferences::Repair::Off => 0,
+            crate::preferences::Repair::Safe => 1,
+            crate::preferences::Repair::Strong => 2,
+        };
+        let mut options: StreamOptions = std::mem::zeroed();
+        api.check(
+            (api.stream_options)(&mut options, size_of::<StreamOptions>()),
+            "stream options",
+        )?;
+        if matches!(content, Content::Video | Content::Anime) {
+            options.mode = 1;
+            options.cadence = u32::from(content == Content::Anime);
+            options.held_frames = u32::from(content == Content::Anime);
+        }
+        options.inputs = 0;
+        options.outputs = 0;
+        Ok((models, session, options, crosshair))
     }
 }
 
@@ -700,46 +906,83 @@ pub(crate) struct Stream {
     written: u64,
     pushed: std::collections::HashMap<u32, f64>,
     warping: bool,
-    model: Network,
-    outgrows: Option<String>,
+    models: Vec<Network>,
 }
 
 unsafe impl Send for Stream {}
 
 impl Stream {
+    #[cfg(test)]
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         size: (u32, u32),
         generation: &crate::preferences::Generation,
         content: crate::preferences::Content,
     ) -> Result<Self> {
-        let mut stream = Self::cold(runtime.clone(), size, generation, content)?;
-        if stream.warm_up()? == Warm::Outgrown {
-            stream = Self::cold(runtime, size, generation, content)?;
-            let _ = stream.warm_up()?;
-        }
+        let mut stream = Self::cold(runtime, size, generation, content)?;
+        stream.warm_up()?;
         Ok(stream)
     }
 
-    pub(crate) fn warm_up(&mut self) -> Result<Warm> {
+    pub(crate) fn warm_up(&mut self) -> Result<()> {
         let api = self.api();
         api.check(
             unsafe { (api.stream_warm_up)(self.handle.as_ptr(), self.engine()) },
             "warm-up",
         )?;
-        let Some(key) = self.outgrows.take() else {
-            return Ok(Warm::Ready);
+        api.check(
+            unsafe { (api.stream_set_gpu_timing)(self.handle.as_ptr(), 1) },
+            "GPU timing",
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn estimate(
+        runtime: &Runtime,
+        size: (u32, u32),
+        generation: &crate::preferences::Generation,
+        content: crate::preferences::Content,
+        pace: Pace,
+    ) -> Result<Costs> {
+        let api = &runtime.api;
+        let (models, session, options, _) = options(api, size, generation, content, pace)?;
+        let ladder = runtime.ladder(&models);
+        let engine = runtime.engine.as_ptr();
+        let mut costs = Costs::default();
+        let estimated = unsafe {
+            match ladder[..] {
+                [model] => (api.engine_estimate)(engine, model, &session, &options, &mut costs),
+                _ => (api.engine_estimate_ladder)(
+                    engine,
+                    ladder.as_ptr(),
+                    ladder.len(),
+                    &session,
+                    &options,
+                    &mut costs,
+                ),
+            }
         };
-        let lines = self.network().map_or(NORMAL_LINES, |(_, lines)| lines);
-        if lines >= NORMAL_LINES {
-            return Ok(Warm::Ready);
-        }
-        OUTGROWN.lock().unwrap().push(key);
-        Ok(Warm::Outgrown)
+        api.check(estimated, "estimate")?;
+        Ok(costs)
+    }
+
+    pub(crate) fn measure_costs(&mut self) -> Result<Costs> {
+        let mut costs = Costs::default();
+        let api = self.api();
+        api.check(
+            unsafe { (api.stream_measure_costs)(self.handle.as_ptr(), self.engine(), &mut costs) },
+            "cost measurement",
+        )?;
+        Ok(costs)
     }
 
     pub(crate) fn model(&self) -> &'static str {
-        self.model.name()
+        let report: serde_json::Value = serde_json::from_str(&self.report()).unwrap_or_default();
+        let index = report["model_index"].as_u64().unwrap_or_default() as usize;
+        self.models
+            .get(index)
+            .or(self.models.first())
+            .map_or("", |model| model.name())
     }
 
     pub(crate) fn network(&self) -> Option<(u32, u32)> {
@@ -748,98 +991,38 @@ impl Stream {
         side("internal_width").zip(side("internal_height"))
     }
 
+    #[cfg(test)]
     pub(crate) fn cold(
         runtime: Arc<Runtime>,
         size: (u32, u32),
         generation: &crate::preferences::Generation,
         content: crate::preferences::Content,
     ) -> Result<Self> {
-        use crate::preferences::Content;
+        Self::paced(runtime, size, generation, content, Pace::default())
+    }
+
+    pub(crate) fn paced(
+        runtime: Arc<Runtime>,
+        size: (u32, u32),
+        generation: &crate::preferences::Generation,
+        content: crate::preferences::Content,
+        pace: Pace,
+    ) -> Result<Self> {
         let api = &runtime.api;
+        let (models, session, options, crosshair) = options(api, size, generation, content, pace)?;
+        let ladder = runtime.ladder(&models);
         unsafe {
-            let mut session: SessionOptions = std::mem::zeroed();
-            api.check(
-                (api.session_options)(&mut session, size_of::<SessionOptions>(), size.0, size.1),
-                "session options",
-            )?;
-            let (model, outgrows) = choose_model(&runtime, size, generation);
-            let maximum = generation.quality == crate::preferences::Quality::Maximum
-                && model != Network::Light;
-            session.fast_render = 1;
-            session.linear_t =
-                u32::from(std::env::var("FLYHIGHSCALING_LINEAR_T").as_deref() != Ok("0"));
-            session.precise_motion = if maximum { 2 } else { 0 };
-            session.precise_budget_ms = generation.stage_budget_ms();
-            if maximum && u64::from(size.0) * u64::from(size.1) > 5_000_000 {
-                session.precise_iterations = 3;
-            }
-            session.blend = match generation.blend {
-                crate::preferences::Blend::Regions => 0,
-                crate::preferences::Blend::Pixels => 1,
-                crate::preferences::Blend::Soft => 2,
-            };
-            session.skip_pin = u32::from(!generation.pin_hud);
-            session.contrail = match generation.motion_path {
-                crate::preferences::MotionPath::Auto => 0,
-                crate::preferences::MotionPath::Curved => 1,
-                crate::preferences::MotionPath::Straight => 2,
-            };
-            #[cfg(test)]
-            if let Some(budget) = std::env::var("FLYHIGHSCALING_TEST_PRECISE_BUDGET")
-                .ok()
-                .and_then(|budget| budget.parse().ok())
-            {
-                session.precise_budget_ms = budget;
-            }
-            let crosshair = generation.protect_crosshair && content == Content::Game;
-            session.protection_mask = u32::from(crosshair);
-            #[cfg(test)]
-            for (name, field) in [
-                ("FLYHIGHSCALING_TEST_FAST_RENDER", &mut session.fast_render),
-                (
-                    "FLYHIGHSCALING_TEST_PRECISE_MOTION",
-                    &mut session.precise_motion,
-                ),
-            ] {
-                if let Some(value) = std::env::var(name).ok().and_then(|v| v.parse().ok()) {
-                    *field = value;
-                }
-            }
-            #[cfg(test)]
-            {
-                session.linear_t &= session.fast_render;
-            }
-            (session.internal_w, session.internal_h) = internal_size(generation.quality, size);
-            session.keep_static = u32::from(generation.keep_static);
-            session.static_frames = generation.static_frames;
-            session.k = 0;
-            session.repair = match generation.repair {
-                crate::preferences::Repair::Off => 0,
-                crate::preferences::Repair::Safe => 1,
-                crate::preferences::Repair::Strong => 2,
-            };
-            let mut options: StreamOptions = std::mem::zeroed();
-            api.check(
-                (api.stream_options)(&mut options, size_of::<StreamOptions>()),
-                "stream options",
-            )?;
-            if matches!(content, Content::Video | Content::Anime) {
-                options.mode = 1;
-                options.cadence = u32::from(content == Content::Anime);
-            }
-            options.inputs = 0;
-            options.outputs = 0;
-            let handle = Resource::new(
-                (api.stream_create)(
+            let raw = match ladder[..] {
+                [model] => (api.stream_create)(runtime.engine.as_ptr(), model, &session, &options),
+                _ => (api.stream_create_ladder)(
                     runtime.engine.as_ptr(),
-                    runtime.models[model as usize].as_ptr(),
+                    ladder.as_ptr(),
+                    ladder.len(),
                     &session,
                     &options,
                 ),
-                api.stream_destroy,
-                api,
-                "stream creation",
-            )?;
+            };
+            let handle = Resource::new(raw, api.stream_destroy, api, "stream creation")?;
             let stream = Self {
                 handle,
                 runtime: runtime.clone(),
@@ -855,8 +1038,7 @@ impl Stream {
                 written: 0,
                 pushed: std::collections::HashMap::new(),
                 warping: false,
-                model,
-                outgrows,
+                models,
             };
             if crosshair {
                 stream.write_mask(&crosshair_mask(size))?;
@@ -916,19 +1098,30 @@ impl Stream {
         }
     }
 
-    pub(crate) fn classify(&mut self, previous: u32, slot: u32) -> Result<Option<Classification>> {
+    pub(crate) fn classify_begin(&mut self, previous: u32, slot: u32) -> Result<bool> {
+        let api = self.api();
+        let started = unsafe {
+            (api.stream_classify_begin)(self.handle.as_ptr(), self.engine(), previous, slot)
+        };
+        Ok(api.check(started, "classification")? == 1)
+    }
+
+    pub(crate) fn classified(&mut self) -> Result<Option<Classification>> {
         let mut out = Classification::default();
         let api = self.api();
-        let result = unsafe {
-            (api.stream_classify)(
-                self.handle.as_ptr(),
-                self.engine(),
-                previous,
-                slot,
-                &mut out,
-            )
-        };
-        Ok((api.check(result, "classification")? == 1).then_some(out))
+        let back =
+            unsafe { (api.stream_classified)(self.handle.as_ptr(), self.engine(), &mut out) };
+        Ok((api.check(back, "classification")? == 1).then_some(out))
+    }
+
+    pub(crate) fn gpu_times(&mut self) -> Result<GpuTimes> {
+        let mut times = GpuTimes::default();
+        let api = self.api();
+        api.check(
+            unsafe { (api.stream_gpu_times)(self.handle.as_ptr(), self.engine(), &mut times) },
+            "GPU times",
+        )?;
+        Ok(times)
     }
 
     pub(crate) fn write_mask(&self, mask: &[u8]) -> Result<()> {
@@ -1202,18 +1395,23 @@ impl Pacer {
     }
 
     pub(crate) fn requests(&mut self) -> Result<Vec<Request>> {
-        let api = &self.runtime.api;
-        let count = api.check(
-            unsafe {
-                (api.pacer_requests)(
-                    self.handle.as_ptr(),
-                    self.requests.as_mut_ptr(),
-                    self.requests.len(),
-                )
-            },
-            "requests",
-        )? as usize;
-        Ok(self.requests[..count.min(self.requests.len())].to_vec())
+        loop {
+            let api = &self.runtime.api;
+            let count = api.check(
+                unsafe {
+                    (api.pacer_requests)(
+                        self.handle.as_ptr(),
+                        self.requests.as_mut_ptr(),
+                        self.requests.len(),
+                    )
+                },
+                "requests",
+            )? as usize;
+            if count <= self.requests.len() {
+                return Ok(self.requests[..count].to_vec());
+            }
+            self.requests.resize(count, Request::default());
+        }
     }
 
     pub(crate) fn generated(&mut self, now_ms: f64, request: u64, output: u32) -> Result<()> {
@@ -1303,10 +1501,10 @@ impl Pacer {
     }
 }
 
-pub(crate) const FLYHIGH_VERSION: &str = "0.24.0";
+pub(crate) const FLYHIGH_VERSION: &str = "0.26.0";
 
 const ABI_MAJOR: u32 = 1;
-const ABI_MINOR: u32 = 11;
+const ABI_MINOR: u32 = 15;
 
 #[derive(Clone)]
 pub(crate) struct EngineInstallation {
@@ -1317,25 +1515,22 @@ pub(crate) struct EngineInstallation {
 impl EngineInstallation {
     pub(crate) fn find() -> Result<Self> {
         if let Some(root) = std::env::var_os("FLYHIGHSCALING_ENGINE") {
-            return Self::inspect(Path::new(&root), "custom");
+            return Self::inspect(Path::new(&root));
         }
         let executable = std::env::current_exe()?;
         let folder = executable
             .parent()
             .context("FlyHighScaling's folder is unknown")?;
-        let found = Self::inspect(&folder.join("flyhigh"), FLYHIGH_VERSION);
+        let found = Self::inspect(&folder.join("flyhigh"));
         match folder.parent().filter(|parent| parent.ends_with("target")) {
-            Some(target) => found.or_else(|_| {
-                Self::inspect(
-                    &target.with_file_name("runtime").join("flyhigh"),
-                    FLYHIGH_VERSION,
-                )
-            }),
+            Some(target) => {
+                found.or_else(|_| Self::inspect(&target.with_file_name("runtime").join("flyhigh")))
+            }
             None => found,
         }
     }
 
-    pub(crate) fn inspect(root: &Path, version: &str) -> Result<Self> {
+    pub(crate) fn inspect(root: &Path) -> Result<Self> {
         let models = Network::ALL.into_iter().flat_map(|network| {
             ["graph.json", "flyhighfg.json", "flyhighfg.bin"]
                 .map(|file| format!("{}/{file}", network.folder()))
@@ -1348,8 +1543,8 @@ impl EngineInstallation {
             );
         }
         Ok(Self {
+            version: Api::open(&root.join("lib/flyhigh.dll"))?.version(),
             root: std::path::absolute(root)?,
-            version: version.into(),
         })
     }
 

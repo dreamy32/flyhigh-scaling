@@ -105,3 +105,53 @@ fn prints_capture_features() {
         Api::is_secondary_windows_supported()
     );
 }
+
+#[test]
+fn a_rational_refresh_rate_keeps_its_fraction() {
+    use super::rational_period;
+    use std::time::Duration;
+    assert_eq!(
+        rational_period(60_000, 1001),
+        Some(Duration::from_nanos(16_683_333))
+    );
+    assert_eq!(
+        rational_period(120_000, 1001),
+        Some(Duration::from_nanos(8_341_666))
+    );
+    assert_eq!(
+        rational_period(240_000, 1001),
+        Some(Duration::from_nanos(4_170_833))
+    );
+    assert_eq!(
+        rational_period(24_000, 1001),
+        Some(Duration::from_nanos(41_708_333))
+    );
+    assert_eq!(
+        rational_period(144, 1),
+        Some(Duration::from_nanos(6_944_444))
+    );
+    assert_eq!(rational_period(0, 0), None);
+    assert_eq!(rational_period(0, 1), None);
+    assert_eq!(rational_period(60, 0), None);
+    assert_eq!(rational_period(1, 1), None);
+    assert_eq!(rational_period(u32::MAX, 1), None);
+    assert_eq!(rational_period(1, u32::MAX), None);
+}
+
+#[test]
+fn a_process_id_with_another_start_time_is_looked_up_again() {
+    use super::{application_path, known_path};
+    let id = std::process::id();
+    let mut known = std::collections::BTreeMap::new();
+    let path = known_path(&mut known, id);
+    assert!(path.is_some());
+    assert_eq!(path, application_path(id));
+    let started = known[&id].0;
+    known.insert(id, (started + 1, Some(r"c:\gone\before.exe".into())));
+    assert_eq!(known_path(&mut known, id), path);
+    known.insert(id, (started, Some(r"c:\known\already.exe".into())));
+    assert_eq!(
+        known_path(&mut known, id).as_deref(),
+        Some(r"c:\known\already.exe")
+    );
+}

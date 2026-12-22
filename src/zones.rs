@@ -11,6 +11,7 @@ use std::{
 pub(crate) const COLS: usize = 32;
 pub(crate) const ROWS: usize = 18;
 pub(crate) const SAMPLE_SIZE: (u32, u32) = (COLS as u32 * 4, ROWS as u32 * 4);
+pub(crate) const QUEUED: usize = 3;
 type Events = [u128; 4];
 const CELLS: usize = COLS * ROWS;
 const SECOND: i64 = 10_000_000;
@@ -86,7 +87,7 @@ enum Follows {
 
 impl Observer {
     pub fn new(enabled: Arc<AtomicBool>) -> std::io::Result<Self> {
-        let (tx, rx) = sync_channel::<Sample>(3);
+        let (tx, rx) = sync_channel::<Sample>(QUEUED);
         let cpu_in_flight = Arc::new(AtomicBool::new(false));
         let worker_cpu = cpu_in_flight.clone();
         let report = Arc::new(Mutex::new(None));

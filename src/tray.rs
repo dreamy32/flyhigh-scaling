@@ -299,3 +299,6 @@ fn open_menu() {
         let _ = SetForegroundWindow(menu);
     }
 }
+
+#[cfg(test)]
+mod tests;

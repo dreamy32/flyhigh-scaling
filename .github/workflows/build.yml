@@ -1,0 +1,63 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package:
+    name: tests + package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: ./scripts/package.ps1
+        shell: pwsh
+      - name: the packaged app starts
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath dist\FlyHighScaling\FlyHighScaling.exe -PassThru
+          Start-Sleep -Seconds 20
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Left, $screen.Top, 0, 0, $picture.Size)
+          New-Item -ItemType Directory -Force -Path start | Out-Null
+          $picture.Save((Join-Path (Resolve-Path start) 'screen.png'))
+          $exited = $app.HasExited
+          if (-not $exited) { Stop-Process -Id $app.Id }
+          $log = Join-Path $env:LOCALAPPDATA 'FlyHighScaling\logs\flyhighscaling.jsonl'
+          if (Test-Path -LiteralPath $log) {
+              Copy-Item -LiteralPath $log -Destination start
+              Get-Content -LiteralPath $log
+          }
+          if ($exited) { throw "FlyHighScaling exited on its own with code $($app.ExitCode)" }
+          if (-not (Test-Path -LiteralPath $log)) { throw 'FlyHighScaling wrote no log' }
+          if (Select-String -LiteralPath $log -SimpleMatch '"event":"panic"' -Quiet) { throw 'FlyHighScaling panicked' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start
+          path: start
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlyHighScaling
+          path: dist/FlyHighScaling.zip

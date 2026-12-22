@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -229,6 +229,69 @@ fn windows_above(window: HWND, area: RECT) -> Vec<String> {
 }
 
 const PRESENT_LEAD: Duration = Duration::from_millis(1);
+// WM_DISPLAYCHANGE is documented for a change of resolution, not of refresh rate alone.
+const REFRESH_READ: Duration = Duration::from_secs(1);
+// Frame statistics can name another presentation mode for a single present.
+const MODE_CHANGE: u32 = 3;
+
+#[derive(Default)]
+struct PastComposition {
+    past: bool,
+    against: u32,
+}
+
+impl PastComposition {
+    fn sample(&mut self, mode: Option<i32>) -> bool {
+        if matches!(mode, Some(1 | 2)) == self.past {
+            self.against = 0;
+        } else {
+            self.against += 1;
+            if self.against >= MODE_CHANGE {
+                self.past = !self.past;
+                self.against = 0;
+            }
+        }
+        self.past
+    }
+}
+
+type Refresh = (u32, Option<Duration>);
+
+// The display's mode is read on a thread of its own: the present thread cannot wait for the system.
+struct RefreshReader {
+    read: Arc<Mutex<Option<Refresh>>>,
+}
+
+impl RefreshReader {
+    fn start(target: Target) -> Self {
+        let read = Arc::new(Mutex::new(None));
+        let waiting = Arc::downgrade(&read);
+        let _ = std::thread::Builder::new()
+            .name("display-mode".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(REFRESH_READ);
+                    let Some(read) = waiting.upgrade() else {
+                        break;
+                    };
+                    let refresh = refresh_of(target);
+                    if refresh.is_some() {
+                        *read.lock().unwrap() = refresh;
+                    }
+                }
+            });
+        Self { read }
+    }
+
+    fn take(&self) -> Option<Refresh> {
+        self.read.lock().unwrap().take()
+    }
+}
+
+fn refresh_of(target: Target) -> Option<Refresh> {
+    let hz = target.refresh_hz();
+    (hz != 0).then(|| (hz, target.refresh_period()))
+}
 
 #[cfg(test)]
 pub(crate) static SHOW_TO_CAPTURE: std::sync::atomic::AtomicBool =
@@ -323,6 +386,8 @@ pub(crate) fn run(
     let mut vblank = VBlank::new(target.monitor());
     let timer = Timer::new();
     let mut hz = target.refresh_hz();
+    let mut exact_period = target.refresh_period();
+    let refresh = (!preview).then(|| RefreshReader::start(target));
     shared.refresh_hz.store(hz, Ordering::Relaxed);
     shared.log(
         "info",
@@ -338,7 +403,6 @@ pub(crate) fn run(
     let mut visible = preview;
     let mut message = MSG::default();
     let mut check_layout = Instant::now();
-    let mut next_priority = Instant::now();
     let mut next_hud = Instant::now();
     let mut hud: Option<OutputWindow> = None;
     let mut backdrop = hud::Backdrop::default();
@@ -360,6 +424,7 @@ pub(crate) fn run(
     };
     let mut painter: Option<hud::Painter> = None;
     let mut past_composition = false;
+    let mut composition = PastComposition::default();
     let poll_setting = std::env::var("FLYHIGHSCALING_POLL");
     let polls = poll_setting.as_deref() != Ok("0");
     let always_polls = tearing && poll_setting.as_deref() == Ok("always");
@@ -379,10 +444,6 @@ pub(crate) fn run(
                 return Ok(());
             }
         }
-        if Instant::now() >= next_priority {
-            shared.adapt_gpu_priority();
-            next_priority = Instant::now() + Duration::from_millis(500);
-        }
         if Instant::now() >= check_layout {
             if capture_finished() {
                 break;
@@ -391,10 +452,18 @@ pub(crate) fn run(
                 break;
             };
             if !preview {
-                position_overlay(handle, target, new_bounds, bounds != new_bounds)?;
-                if bounds != new_bounds {
-                    hz = target.refresh_hz();
+                let moved = bounds != new_bounds;
+                position_overlay(handle, target, new_bounds, moved)?;
+                let waiting = refresh.as_ref().and_then(RefreshReader::take);
+                let read = if moved { refresh_of(target) } else { waiting };
+                if let Some(read) = read
+                    && read != (hz, exact_period)
+                {
+                    (hz, exact_period) = read;
                     shared.refresh_hz.store(hz, Ordering::Relaxed);
+                    vblank = VBlank::new(target.monitor());
+                }
+                if moved {
                     let monitor = target.monitor();
                     if monitor != vblank.monitor {
                         vblank = VBlank::new(monitor);
@@ -406,7 +475,8 @@ pub(crate) fn run(
             check_layout = Instant::now() + Duration::from_millis(16);
         }
 
-        let period = Duration::from_secs_f64(1.0 / f64::from(hz.max(30)));
+        let period =
+            exact_period.unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(hz.max(30))));
         polled = false;
         let uncapped_tick = if uncapped && past_composition {
             shared.uncapped_tick()
@@ -512,15 +582,21 @@ pub(crate) fn run(
                     visible = true;
                 }
                 if !for_overlay {
-                    shared.presented(generated, fresh, frame.arrived, draw_started);
+                    shared.presented(
+                        generated,
+                        fresh,
+                        frame.arrived,
+                        draw_started,
+                        frame.sequence,
+                    );
                 }
-                if let Presenter::Flip(flip) = &presenter {
+                if let Presenter::Flip(flip) = &mut presenter {
                     if let Some(lag) = flip.display_lag() {
                         shared.displayed(lag);
                     }
                     let mode = flip.presentation_mode();
                     way.mode = mode.or(way.mode);
-                    past_composition = matches!(mode, Some(1 | 2));
+                    past_composition = composition.sample(mode);
                     if let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
                         *count += 1;
                         shared.shown_by(mode.unwrap_or_default() as usize);
@@ -532,71 +608,62 @@ pub(crate) fn run(
         }
 
         if now >= next_log {
-            let logging = Instant::now();
             let status = shared.playback_status();
             if status != last_status || now >= next_sample {
-                let (fps, timings, gaps) = shared.diagnostics();
+                let changed = status != last_status;
                 let [composed, plane, direct] = ways;
-                shared.log(
-                    "info",
-                    if status != last_status {
-                        "playback.changed"
-                    } else {
-                        "playback.sample"
-                    },
-                    format!(
-                        "{status}; {hz} Hz; {fps}; {timings}; {gaps}; \
-                         screen: composed {composed} · plane {plane} · direct {direct}"
-                    ),
-                );
-                if composed > plane + direct {
-                    let (window, id) = (handle.0 as isize, shared.id());
-                    let _ = std::thread::Builder::new()
-                        .name("windows-above".into())
-                        .spawn(move || {
+                let (shared, window) = (shared.clone(), handle.0 as isize);
+                let full = debug.load(Ordering::Relaxed);
+                let _ = std::thread::Builder::new()
+                    .name("present-log".into())
+                    .spawn(move || {
+                        let (fps, timings, gaps) = shared.diagnostics();
+                        shared.log(
+                            "info",
+                            if changed {
+                                "playback.changed"
+                            } else {
+                                "playback.sample"
+                            },
+                            format!(
+                                "{status}; {hz} Hz; {fps}; {timings}; {gaps}; \
+                                 screen: composed {composed} · plane {plane} · direct {direct}"
+                            ),
+                        );
+                        if composed > plane + direct {
                             let above = windows_above(HWND(window as _), bounds).join(", ");
-                            crate::diagnostics::event("info", "present.composed", Some(id), above);
-                        });
-                }
+                            shared.log("info", "present.composed", above);
+                        }
+                        let report = shared.pacer_report();
+                        if let Some(line) = report.as_deref().and_then(pacer_summary) {
+                            shared.log("info", "pacer.sample", line);
+                            shared.log("info", "latency.sample", shared.latency());
+                        }
+                        if full || shared.recorder().is_some() {
+                            if let Some(report) = report {
+                                shared.log("info", "pacer.report", report);
+                            }
+                            if let Some(observer) = &shared.zones
+                                && let Some(report) = observer.report()
+                            {
+                                let zones = report
+                                    .zones
+                                    .iter()
+                                    .map(|z| format!("{:?} @ {:.1}", z.rect, z.changes_hz))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                shared.log("info", "zones.sample", format!(
+                                    "grid={COLS}x{ROWS} samples_hz={:.1} gpu={} ring_full={} observer_missed={} missing_pts={} pts_behind={} zones=[{zones}]",
+                                    report.sampled_hz, report.gpu, observer.gpu_drops.load(Ordering::Relaxed), observer.missed.load(Ordering::Relaxed), observer.missing_pts.load(Ordering::Relaxed), observer.behind.load(Ordering::Relaxed)
+                                ));
+                            }
+                        }
+                    });
                 ways = [0; 3];
-                if let Some(line) = shared.pacer_report().as_deref().and_then(pacer_summary) {
-                    shared.log("info", "pacer.sample", line);
-                    let shared = shared.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("latency-log".into())
-                        .spawn(move || shared.log("info", "latency.sample", shared.latency()));
-                }
-                if debug.load(Ordering::Relaxed) || shared.recorder().is_some() {
-                    if let Some(report) = shared.pacer_report() {
-                        shared.log("info", "pacer.report", report);
-                    }
-                    if let Some(observer) = &shared.zones
-                        && let Some(report) = observer.report()
-                    {
-                        let zones = report
-                            .zones
-                            .iter()
-                            .map(|z| format!("{:?} @ {:.1}", z.rect, z.changes_hz))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        shared.log("info", "zones.sample", format!(
-                            "grid={COLS}x{ROWS} samples_hz={:.1} gpu={} ring_full={} observer_missed={} missing_pts={} pts_behind={} zones=[{zones}]",
-                            report.sampled_hz, report.gpu, observer.gpu_drops.load(Ordering::Relaxed), observer.missed.load(Ordering::Relaxed), observer.missing_pts.load(Ordering::Relaxed), observer.behind.load(Ordering::Relaxed)
-                        ));
-                    }
-                }
                 last_status = status;
                 next_sample = now + Duration::from_secs(10);
             }
             next_log = now + Duration::from_millis(750);
-            let spent = logging.elapsed();
-            if spent > Duration::from_millis(1) {
-                shared.log(
-                    "warn",
-                    "present.slow_log",
-                    format!("{:.1} ms", spent.as_secs_f64() * 1000.0),
-                );
-            }
         }
         let full = debug.load(Ordering::Relaxed);
         let in_frame = matches!(presenter, Presenter::Flip(_));

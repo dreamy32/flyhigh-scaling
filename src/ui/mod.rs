@@ -1,7 +1,7 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use gpui::{
-    App, Application, Bounds, Context, FontWeight, MouseButton, SharedString, Task,
+    App, Application, Bounds, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, Task,
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, deferred, div,
     prelude::*, px, size,
 };
@@ -108,10 +108,15 @@ pub(crate) struct Panel {
     recording: Option<crate::hotkeys::Action>,
     record_note: Option<&'static str>,
     recorder: gpui::FocusHandle,
+    root: gpui::FocusHandle,
+    dialog: gpui::FocusHandle,
     measuring: bool,
     live_cost: Option<(crate::gpu_cost::Cost, f32)>,
     auto_votes: Option<(u32, u32)>,
     measure_failed: Option<String>,
+    bundling: bool,
+    bundle: Option<std::path::PathBuf>,
+    bundle_error: Option<String>,
     reset_armed: Option<settings::SettingsTab>,
     add_dialog: bool,
     app_dialog: Option<String>,
@@ -129,6 +134,17 @@ impl Panel {
             cx.notify();
         })
         .detach();
+        cx.observe_window_activation(window, |panel, window, cx| {
+            if !window.is_window_active() && panel.recording.is_some() {
+                panel.stop_recording(cx);
+            }
+        })
+        .detach();
+        // Tab and Esc reach the panel only through a focused element inside it.
+        let root = cx.focus_handle();
+        window.focus(&root);
+        cx.on_focus_lost(window, |panel, window, _| window.focus(&panel.root))
+            .detach();
         Self::poll(cx);
         let tray = crate::window_chrome::hwnd(window)
             .ok()
@@ -162,6 +178,10 @@ impl Panel {
             true
         });
 
+        let gpus = app
+            .engine
+            .as_ref()
+            .map_or_else(Vec::new, |engine| crate::adapters::list(&engine.root));
         let page = app.prefs.page.unwrap_or(if app.engine.is_some() {
             Page::Sources
         } else {
@@ -181,7 +201,7 @@ impl Panel {
             gpu_menu: false,
             preset_menu: false,
             model_menu: false,
-            gpus: crate::adapters::list(),
+            gpus,
             tray,
             components_open: false,
             settings_tab: Default::default(),
@@ -189,10 +209,15 @@ impl Panel {
             recording: None,
             record_note: None,
             recorder: cx.focus_handle(),
+            root,
+            dialog: cx.focus_handle(),
             measuring: false,
             live_cost: None,
             auto_votes: None,
             measure_failed: None,
+            bundling: false,
+            bundle: crate::recording::newest_bundle(),
+            bundle_error: None,
             reset_armed: None,
         };
         panel
@@ -219,7 +244,6 @@ impl Panel {
                         }
                     }
                     if tick.is_multiple_of(13) {
-                        panel.learn_costs();
                         panel.measure_costs(cx);
                         panel.update_auto_scale();
                         panel.follow_auto_scale();
@@ -333,7 +357,11 @@ impl Panel {
         self.app.save_preferences();
         match page {
             Page::Sources => self.app.refresh(),
-            Page::Settings => self.gpus = crate::adapters::list(),
+            Page::Settings => {
+                if let Some(engine) = &self.app.engine {
+                    self.gpus = crate::adapters::list(&engine.root);
+                }
+            }
         }
         cx.notify();
     }
@@ -347,6 +375,44 @@ impl Panel {
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut App) {
         Theme::sync(self.app.prefs.appearance, window, cx);
+    }
+
+    fn menu_open(&self) -> bool {
+        self.gpu_menu
+            || self.preset_menu
+            || self.model_menu
+            || self.app_menu.is_some()
+            || self.app_dialog_menu.is_some()
+    }
+
+    fn close_menus(&mut self) {
+        self.gpu_menu = false;
+        self.preset_menu = false;
+        self.model_menu = false;
+        self.app_menu = None;
+        self.app_dialog_menu = None;
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = (self.add_dialog || self.app_dialog.is_some()).then_some(&self.dialog);
+        if kit::tab_moves_focus(event, dialog, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+            return;
+        }
+        if self.menu_open() {
+            self.close_menus();
+        } else if self.add_dialog {
+            self.close_add_dialog();
+        } else if self.app_dialog.is_some() {
+            self.close_app_dialog();
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn caption_buttons(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -528,11 +594,7 @@ impl Render for Panel {
             Page::Sources => "sources",
             Page::Settings => self.settings_tab.name(),
         };
-        let menu_open = self.gpu_menu
-            || self.preset_menu
-            || self.model_menu
-            || self.app_menu.is_some()
-            || self.app_dialog_menu.is_some();
+        let menu_open = self.menu_open();
         if self.menu_was_open && !menu_open {
             window.on_next_frame(|window, _| crate::window_chrome::report_pointer(window));
         }
@@ -549,11 +611,7 @@ impl Render for Panel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|panel, _, _, cx| {
-                            panel.gpu_menu = false;
-                            panel.preset_menu = false;
-                            panel.model_menu = false;
-                            panel.app_menu = None;
-                            panel.app_dialog_menu = None;
+                            panel.close_menus();
                             cx.notify();
                         }),
                     ),
@@ -566,6 +624,9 @@ impl Render for Panel {
             .relative()
             .flex()
             .flex_col()
+            .track_focus(&self.root)
+            .on_key_down(cx.listener(Self::key_down))
+            .capture_any_mouse_down(|_, window, _| kit::pointer_used(window))
             .font_family(theme::BODY)
             .text_size(px(14.))
             .text_color(color(t.text))
@@ -606,8 +667,11 @@ impl Render for Panel {
                     .flex_col()
                     .bg(color(t.background))
                     .children(self.add_dialog.then(|| {
-                        deferred(kit::Appear::new("add-scrim", self.add_dialog_view(cx)))
-                            .with_priority(3)
+                        deferred(kit::Appear::new(
+                            "add-scrim",
+                            self.add_dialog_view(cx).track_focus(&self.dialog),
+                        ))
+                        .with_priority(3)
                     }))
                     .child(
                         div()
@@ -636,7 +700,10 @@ impl Render for Panel {
                             .child(footer)
                     }))
                     .children(self.app_dialog.clone().map(|path| {
-                        kit::Appear::new("app-scrim", self.app_dialog_view(&path, cx))
+                        kit::Appear::new(
+                            "app-scrim",
+                            self.app_dialog_view(&path, cx).track_focus(&self.dialog),
+                        )
                     })),
             )
             .children(dismiss)

@@ -6,13 +6,13 @@
 Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream (Vulkan) ──► shared D3D11 texture
                                                          ▲            ▲                            │
                                          FhPacer: ticks from vblank   camera warp ◄── Raw Input   ▼
-                                                                                  DirectComposition overlay
+                                                                                  flip-model overlay window
 ```
 
 - **Capture.** Each frame is copied into a texture FlyHigh reads directly. Repeated frames are found by comparing the
   whole frame on the GPU.
-- **Generation.** FlyHigh writes new frames straight into the texture the overlay draws, and signals them with a shared
-  D3D11 fence. No copies.
+- **Generation.** FlyHigh writes new frames straight into textures the overlay copies to the screen, and signals them
+  with a shared D3D11 fence: no trip through the CPU. FlyHigh runs on the GPU the capture is on.
 - **Scheduling.** FlyHigh's pacer ticks from the monitor's vblank, picks the multiplier and lowers it when generation
   falls behind. A frame that is not ready for its tick is replaced by the source frame.
 - **Between ticks.** When the output skips DWM and tearing is allowed, frames go out as soon as they are ready rather
@@ -20,7 +20,8 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
 - **Delay.** Game mode adds about one source frame plus the generation time. Video and Anime keep one frame of
   lookahead for an even pace.
 
-Frames never leave the GPU, and a frame is queued 1 ms before the vblank it goes out on.
+Frames stay on the GPU; only when FlyHigh runs on another GPU than the capture (one picked by hand in
+**Settings → Engine**) do they go through the CPU. A frame is queued 1 ms before the vblank it goes out on.
 
 ## FlyHigh engine
 
@@ -29,10 +30,10 @@ Every FlyHighScaling build ships with the exact FlyHigh release it was tested wi
 new FlyHighScaling release. **Settings → Engine** shows the bundled version with a link to its release and lets you
 choose the GPU.
 
-Bundled now: **FlyHigh 0.24.0** (C ABI 1.11) with the models **FlyHighFG2**, **FlyHighFG2s** and **FlyHighFG**.
+Bundled now: **FlyHigh 0.26.0** (C ABI 1.15) with the models **FlyHighFG2**, **FlyHighFG2s** and **FlyHighFG**.
 
 [FlyHigh releases](https://github.com/getflyhigh/flyhigh-engine/releases) /
-[Model weights licence](https://github.com/getflyhigh/flyhigh-engine/blob/v0.24.0/models/WEIGHTS_LICENSE.md)
+[Model weights licence](https://github.com/getflyhigh/flyhigh-engine/blob/v0.26.0/models/WEIGHTS_LICENSE.md)
 
 Building the app yourself: [Build from source](building.md).
 

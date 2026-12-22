@@ -1,12 +1,12 @@
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{FILETIME, HANDLE, HWND, MAX_PATH, RECT},
     Graphics::{
         Direct3D11::{
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
@@ -16,8 +16,9 @@ use windows::Win32::{
         Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
     },
     System::Threading::{
-        GetCurrentThread, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetThreadPriority,
+        THREAD_PRIORITY_HIGHEST,
     },
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic, IsWindow},
 };
@@ -55,6 +56,58 @@ impl Target {
             .and_then(|raw| Monitor::from_raw_hmonitor(raw as _).refresh_rate().ok())
             .unwrap_or_default()
     }
+
+    pub(crate) fn refresh_period(self) -> Option<Duration> {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+            GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+        };
+        let name = Monitor::from_raw_hmonitor(self.monitor()? as _)
+            .device_name()
+            .ok()?;
+        let (mut path_count, mut mode_count) = (0, 0);
+        let sized = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if sized.is_err() {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let queried = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if queried.is_err() {
+            return None;
+        }
+        paths.truncate(path_count as usize);
+        paths.iter().find_map(|path| {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+                return None;
+            }
+            let gdi = &source.viewGdiDeviceName;
+            let end = gdi.iter().position(|&unit| unit == 0).unwrap_or(gdi.len());
+            if !gdi[..end].iter().copied().eq(name.encode_utf16()) {
+                return None;
+            }
+            let rate = path.targetInfo.refreshRate;
+            rational_period(rate.Numerator, rate.Denominator)
+        })
+    }
+
     pub(crate) fn monitor(self) -> Option<isize> {
         match self {
             Self::Window(raw) => Window::from_raw_hwnd(raw as _)
@@ -119,6 +172,14 @@ impl Target {
             Self::Monitor(raw) => start_capture(Monitor::from_raw_hmonitor(raw as _), shared),
         }
     }
+}
+
+fn rational_period(numerator: u32, denominator: u32) -> Option<Duration> {
+    let nanos = (u64::from(denominator) * 1_000_000_000).checked_div(u64::from(numerator))?;
+    let period = Duration::from_nanos(nanos);
+    (Duration::from_micros(500)..=Duration::from_millis(100))
+        .contains(&period)
+        .then_some(period)
 }
 
 pub(crate) struct Source {
@@ -252,6 +313,7 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
     let mut screens = HashSet::new();
     let mut applications = HashMap::new();
     let mut paths = HashMap::new();
+    let mut known = KNOWN_PATHS.lock().unwrap();
     for window in windows {
         let Some(monitor) = window.monitor() else {
             continue;
@@ -268,7 +330,7 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
         }
         let Some(path) = paths
             .entry(process_id)
-            .or_insert_with(|| application_path(process_id))
+            .or_insert_with(|| known_path(&mut known, process_id))
         else {
             continue;
         };
@@ -286,6 +348,7 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
             applications.insert(target, rule.key.clone());
         }
     }
+    known.retain(|process_id, _| paths.contains_key(process_id));
     applications
 }
 const PLAYERS: &[&str] = &[
@@ -344,26 +407,66 @@ fn is_player(path: &str) -> bool {
 }
 
 pub(crate) fn application_path(process_id: u32) -> Option<String> {
-    let mut path = vec![0_u16; 32_768];
-    let mut length = path.len() as u32;
-    unsafe {
-        let handle =
-            Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?);
-        QueryFullProcessImageNameW(
-            *handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut length,
-        )
-        .ok()?;
+    image_path(*open_process(process_id)?)
+}
+
+type KnownPaths = BTreeMap<u32, (u64, Option<String>)>;
+
+static KNOWN_PATHS: Mutex<KnownPaths> = Mutex::new(BTreeMap::new());
+
+fn known_path(known: &mut KnownPaths, process_id: u32) -> Option<String> {
+    let process = open_process(process_id)?;
+    let Some(created) = creation_time(*process) else {
+        return image_path(*process);
+    };
+    if let Some((at, path)) = known.get(&process_id)
+        && *at == created
+    {
+        return path.clone();
     }
-    Some(String::from_utf16_lossy(&path[..length as usize]).to_lowercase())
+    let path = image_path(*process);
+    known.insert(process_id, (created, path.clone()));
+    path
+}
+
+fn open_process(process_id: u32) -> Option<Owned<HANDLE>> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) };
+    process.ok().map(|process| unsafe { Owned::new(process) })
+}
+
+fn creation_time(process: HANDLE) -> Option<u64> {
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+fn image_path(process: HANDLE) -> Option<String> {
+    let query = |buffer: &mut [u16]| {
+        let mut length = buffer.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .ok()
+        .map(|()| String::from_utf16_lossy(&buffer[..length as usize]).to_lowercase())
+    };
+    query(&mut [0; MAX_PATH as usize]).or_else(|| query(&mut vec![0; 32_768]))
 }
 
 fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
     target: T,
     shared: Arc<Shared>,
 ) -> Result<CaptureControl<Receiver, anyhow::Error>> {
+    // By default Windows 11 24H2 delivers a capture at about 60 frames a second at most.
+    let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+        MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1))
+    } else {
+        MinimumUpdateIntervalSettings::Default
+    };
     if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
         crate::diagnostics::event(
             "info",
@@ -376,6 +479,7 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
             target.clone(),
             shared.clone(),
             DrawBorderSettings::WithoutBorder,
+            interval,
         ) {
             Ok(control) => return Ok(control),
             Err(error) => crate::diagnostics::event(
@@ -386,20 +490,21 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
             ),
         }
     }
-    start_capture_with(target, shared, DrawBorderSettings::Default)
+    start_capture_with(target, shared, DrawBorderSettings::Default, interval)
 }
 
 fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     target: T,
     shared: Arc<Shared>,
     border: DrawBorderSettings,
+    interval: MinimumUpdateIntervalSettings,
 ) -> Result<CaptureControl<Receiver, anyhow::Error>> {
     let settings = Settings::new(
         target,
         CursorCaptureSettings::WithoutCursor,
         border,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Default,
+        interval,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         shared,
@@ -419,6 +524,7 @@ pub(crate) struct Receiver {
     staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
     last_frame: Option<Instant>,
     previous: Arc<[u8]>,
+    sequence: u64,
 }
 
 impl GraphicsCaptureApiHandler for Receiver {
@@ -441,6 +547,7 @@ impl GraphicsCaptureApiHandler for Receiver {
             staging: None,
             last_frame: None,
             previous: Arc::from([]),
+            sequence: 0,
         })
     }
 
@@ -456,23 +563,24 @@ impl GraphicsCaptureApiHandler for Receiver {
         let now = Instant::now();
         self.shared.capture_arrival(now);
         let composed = composition_time(frame, now);
-        let observing = self.shared.zones.is_some();
+        let delivered = self.deliver(frame, composed, now);
+        self.observe_zones(frame, now);
+        delivered
+    }
+
+    fn on_closed(&mut self) -> Result<()> {
+        self.shared.stop();
+        Ok(())
+    }
+}
+
+impl Receiver {
+    fn deliver(&mut self, frame: &Frame<'_>, composed: Instant, now: Instant) -> Result<()> {
         let fall_back = self
             .shared
             .zones
             .as_ref()
             .is_some_and(|o| o.enabled.load(std::sync::atomic::Ordering::Relaxed));
-        if observing && !self.gpu_failed {
-            if let Err(e) = self.observe_gpu(frame, now) {
-                self.shared
-                    .log("warn", "zones.gpu_fallback", format!("{e:#}"));
-                self.gpu_failed = true;
-                self.sampler = None;
-            }
-        } else if !observing {
-            self.sampler = None;
-            self.gpu_failed = false;
-        }
         let (width, height) = (frame.width(), frame.height());
         if self.gpu_path {
             let size = self.shared.render_size((width, height));
@@ -482,26 +590,37 @@ impl GraphicsCaptureApiHandler for Receiver {
             match self.accept_gpu(frame, (width, height), size, composed) {
                 Ok(accepted) => {
                     self.shared.readback_completed(now);
-                    self.note(
-                        match &accepted {
-                            Accepted::New(_) => "new",
-                            Accepted::Repeat => "same",
-                            Accepted::Aside => "aside",
-                            Accepted::Busy => "busy",
-                            Accepted::Waiting => "waiting",
-                        },
-                        composed,
-                        now,
-                    );
-                    match accepted {
+                    let copied = Instant::now();
+                    let what = match &accepted {
+                        Accepted::New(_) => "new",
+                        Accepted::Repeat => "same",
+                        Accepted::Aside => "aside",
+                        Accepted::Busy => "busy",
+                        Accepted::Waiting => "waiting",
+                    };
+                    let new = match accepted {
                         Accepted::New(gpu) => {
-                            self.find_crosshair(frame, &gpu, now);
-                            self.shared
-                                .capture(size.0, size.1, composed, Pixels::Gpu(gpu));
+                            self.sequence = self.shared.capture(
+                                size.0,
+                                size.1,
+                                composed,
+                                Pixels::Gpu(gpu.clone()),
+                            );
+                            Some(gpu)
                         }
-                        Accepted::Repeat | Accepted::Aside => {}
-                        Accepted::Busy => self.shared.capture_busy(),
-                        Accepted::Waiting => self.shared.frames_wanted(),
+                        Accepted::Repeat | Accepted::Aside => None,
+                        Accepted::Busy => {
+                            self.shared.capture_busy();
+                            None
+                        }
+                        Accepted::Waiting => {
+                            self.shared.frames_wanted();
+                            None
+                        }
+                    };
+                    self.note(what, composed, now, copied);
+                    if let Some(gpu) = new {
+                        self.find_crosshair(frame, &gpu, now);
                     }
                     if !(fall_back && self.gpu_failed) {
                         return Ok(());
@@ -550,13 +669,20 @@ impl GraphicsCaptureApiHandler for Receiver {
         Ok(())
     }
 
-    fn on_closed(&mut self) -> Result<()> {
-        self.shared.stop();
-        Ok(())
+    fn observe_zones(&mut self, frame: &Frame<'_>, now: Instant) {
+        if self.shared.zones.is_none() {
+            self.sampler = None;
+            self.gpu_failed = false;
+        } else if !self.gpu_failed
+            && let Err(e) = self.observe_gpu(frame, now)
+        {
+            self.shared
+                .log("warn", "zones.gpu_fallback", format!("{e:#}"));
+            self.gpu_failed = true;
+            self.sampler = None;
+        }
     }
-}
 
-impl Receiver {
     fn accept_gpu(
         &mut self,
         frame: &Frame<'_>,
@@ -577,14 +703,18 @@ impl Receiver {
         )
     }
 
-    fn note(&self, what: &'static str, composed: Instant, now: Instant) {
+    fn note(&self, what: &'static str, composed: Instant, now: Instant, copied: Instant) {
         if let Some(recorder) = self.shared.recorder() {
             let ms = |time: Duration| time.as_secs_f32() * 1000.;
-            recorder.note(crate::recording::Moment::Captured {
-                what,
-                behind_ms: ms(now.saturating_duration_since(composed)),
-                copy_ms: ms(now.elapsed()),
-            });
+            recorder.note_at(
+                copied,
+                crate::recording::Moment::Captured {
+                    what,
+                    behind_ms: ms(now.saturating_duration_since(composed)),
+                    copy_ms: ms(copied.saturating_duration_since(now)),
+                    sequence: self.sequence,
+                },
+            );
         }
     }
 
@@ -676,17 +806,28 @@ impl Receiver {
     }
 }
 
+pub(crate) fn qpc_frequency() -> Option<i64> {
+    use windows::Win32::System::Performance::QueryPerformanceFrequency;
+    // The frequency is fixed at boot.
+    static FREQUENCY: OnceLock<i64> = OnceLock::new();
+    let frequency = *FREQUENCY.get_or_init(|| {
+        let mut frequency = 0;
+        let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+        frequency
+    });
+    (frequency > 0).then_some(frequency)
+}
+
 fn composition_time(frame: &Frame<'_>, now: Instant) -> Instant {
-    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use windows::Win32::System::Performance::QueryPerformanceCounter;
     let Ok(composed) = frame.timestamp() else {
         return now;
     };
-    let (mut counter, mut frequency) = (0_i64, 0_i64);
-    let counted = unsafe {
-        QueryPerformanceCounter(&mut counter).is_ok()
-            && QueryPerformanceFrequency(&mut frequency).is_ok()
+    let Some(frequency) = qpc_frequency() else {
+        return now;
     };
-    if !counted || frequency <= 0 {
+    let mut counter = 0_i64;
+    if unsafe { QueryPerformanceCounter(&mut counter) }.is_err() {
         return now;
     }
     let ticks = (i128::from(counter) * 10_000_000 / i128::from(frequency)) as i64;

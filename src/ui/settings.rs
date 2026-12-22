@@ -29,23 +29,25 @@ pub(super) enum SettingsTab {
     Engine,
     Generation,
     Output,
+    Diagnostics,
     Interface,
     Shortcut,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Engine,
         Self::Generation,
         Self::Output,
+        Self::Diagnostics,
         Self::Interface,
         Self::Shortcut,
         Self::About,
     ];
 
     fn resettable(self) -> bool {
-        !matches!(self, Self::Engine | Self::About)
+        !matches!(self, Self::Engine | Self::Diagnostics | Self::About)
     }
 
     pub(super) fn name(self) -> &'static str {
@@ -53,11 +55,32 @@ impl SettingsTab {
             Self::Engine => "Engine",
             Self::Generation => "Generation",
             Self::Output => "Output",
+            Self::Diagnostics => "Diagnostics",
             Self::Interface => "Interface",
             Self::Shortcut => "Shortcut",
             Self::About => "About",
         }
     }
+}
+
+pub(super) const GPU_LIMIT_HINT: &str = "The most of the GPU's time frame generation takes, 10 to 90%; the game and the rest of the computer keep the remainder. Fewer frames are generated, and below 36% each takes less work, rather than more time taken.\nAuto: FlyHigh's own, 90%.";
+
+pub(super) fn gpu_limit_stepper<F>(id: &'static str, limit: u32, step: impl Fn(u32) -> F) -> Stepper
+where
+    F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let (down, up) = match limit {
+        0 => (Some(90), None),
+        90 => (Some(85), Some(0)),
+        limit => ((limit > 10).then(|| limit - 5), Some(limit + 5)),
+    };
+    let label = match limit {
+        0 => "Auto".to_owned(),
+        limit => format!("{limit}%"),
+    };
+    Stepper::new(id, label)
+        .down(down.map(&step))
+        .up(up.map(&step))
 }
 
 impl Panel {
@@ -89,7 +112,7 @@ impl Panel {
             .child(
                 SettingsTab::ALL
                     .into_iter()
-                    .fold(Segmented::new(), |pill, tab| {
+                    .fold(Segmented::new().compact(), |pill, tab| {
                         pill.option(
                             SharedString::from(format!("settings-tab-{}", tab.name())),
                             tab.name(),
@@ -142,9 +165,6 @@ impl Panel {
                 if self.app.prefs.uncapped != defaults.uncapped {
                     self.app.set_uncapped(defaults.uncapped);
                 }
-                if self.app.prefs.record != defaults.record {
-                    self.app.set_record(defaults.record);
-                }
                 self.app.prefs.hide_fps = defaults.hide_fps;
                 self.app.prefs.debug = defaults.debug;
                 self.app.prefs.hud = defaults.hud;
@@ -159,7 +179,7 @@ impl Panel {
                 self.app.save_preferences();
                 self.app.hotkeys.apply(self.app.prefs.hotkeys);
             }
-            SettingsTab::Engine | SettingsTab::About => {}
+            SettingsTab::Engine | SettingsTab::Diagnostics | SettingsTab::About => {}
         }
         cx.notify();
     }
@@ -177,6 +197,7 @@ impl Panel {
                 SettingsTab::Engine => self.engines(cx),
                 SettingsTab::Generation => self.generation(cx),
                 SettingsTab::Output => self.output(cx),
+                SettingsTab::Diagnostics => self.diagnostics(cx),
                 SettingsTab::Interface => self.interface(cx),
                 SettingsTab::Shortcut => self.shortcut(cx),
                 SettingsTab::About => self.about(cx),
@@ -185,10 +206,13 @@ impl Panel {
 
     fn engines(&self, cx: &mut Context<Self>) -> Div {
         let t = theme(cx);
-        let release = format!(
-            "https://github.com/getflyhigh/flyhigh-engine/releases/tag/v{}",
-            crate::framegen::FLYHIGH_VERSION
-        );
+        let version = self
+            .app
+            .engine
+            .as_ref()
+            .map_or(crate::framegen::FLYHIGH_VERSION, |engine| &engine.version);
+        let release =
+            format!("https://github.com/getflyhigh/flyhigh-engine/releases/tag/v{version}");
         let hint = "The engine that makes the new frames: a small neural network that draws, on the GPU, the frames between the game's own.\nIt comes with FlyHighScaling, in the version this FlyHighScaling is tested with.";
         let row = match &self.app.engine {
             Some(engine) => Row::new("engine", format!("FlyHigh {}", engine.version))
@@ -552,22 +576,16 @@ impl Panel {
         ];
         let gpu_priority = [
             choice(
-                "priority-auto",
-                "Auto",
-                g.gpu_priority == GpuPriority::Auto,
-                |g| g.gpu_priority = GpuPriority::Auto,
-            ),
-            choice(
                 "priority-realtime",
                 "Realtime",
                 g.gpu_priority == GpuPriority::Realtime,
                 |g| g.gpu_priority = GpuPriority::Realtime,
             ),
             choice(
-                "priority-high",
-                "High",
-                g.gpu_priority == GpuPriority::High,
-                |g| g.gpu_priority = GpuPriority::High,
+                "priority-normal",
+                "Normal",
+                g.gpu_priority == GpuPriority::Normal,
+                |g| g.gpu_priority = GpuPriority::Normal,
             ),
         ];
         let spread = [
@@ -657,7 +675,11 @@ impl Panel {
                 )
                 .end(pills(&rate)),
         ];
+        let field_of_view = Row::new("warp-fov", "Game field of view")
+            .hint("The horizontal angle at 16:9. Some games give the vertical one: Minecraft's 90 is 120 here, its Normal (70) is 103.")
+            .end(pills(&warp_fov));
         if g.warp_only() {
+            rows.push(field_of_view);
             return stack().child(group(rows, &t));
         }
         rows.extend(amount);
@@ -725,11 +747,24 @@ impl Panel {
                 )
                 .end(pills(&repair)),
         );
+        let gpu_limit = gpu_limit_stepper("gpu-limit-step", g.gpu_limit, |next| {
+            cx.listener(move |panel: &mut Panel, _: &ClickEvent, _, cx| {
+                let mut generation = panel.app.prefs.generation;
+                generation.gpu_limit = next;
+                panel.app.set_generation(generation);
+                cx.notify();
+            })
+        });
         rows.push(
             Row::new("gpu-priority", "GPU priority")
-                .badge("Recommended: Auto")
-                .hint("Realtime: generation goes ahead of everything on the GPU, so frames stay on time when a game fills it, but with the GPU busy with ours Windows shows them a refresh later.\nHigh: ahead of ordinary programs.\nAuto: Realtime while another program keeps the GPU busy, High otherwise.")
+                .badge("Recommended: Realtime")
+                .hint("Realtime: generation goes ahead of the game's own work on the GPU, so new frames stay on time when the game fills it; the game keeps its GPU time, a little later.\nNormal: generation waits its turn like any program.")
                 .end(pills(&gpu_priority)),
+        );
+        rows.push(
+            Row::new("gpu-limit", "GPU limit")
+                .hint(GPU_LIMIT_HINT)
+                .end(gpu_limit),
         );
         rows.push(
             Row::new("limit", "Cap at refresh rate")
@@ -744,11 +779,9 @@ impl Panel {
                     .hint("In games, how much of a frame's time its in-betweens take. Lower shows the game's frame sooner.\nAuto: 50% when frames go out between refreshes (tearing, past composition), else 100%.\nA game under about 50 fps takes at least 75%: lower bunches them up.")
                     .end(pills(&spread)),
             );
-        }
-        if g.content != Content::Video {
             rows.push(
                 Row::new("even", "Even frame pacing")
-                    .hint("Frames wait up to one refresh so that they go out at an even rhythm. Smoother, a little later.")
+                    .hint("In games whose frame rate wanders, the frames go out at an even pace. Smoother, about one game frame later.")
                     .end(Switch::new(g.even_pacing))
                     .on_click(set(|g| g.even_pacing = !g.even_pacing)),
             );
@@ -787,11 +820,7 @@ impl Panel {
                 .on_click(set(|g| g.camera_warp = !g.camera_warp)),
         );
         if g.camera_warp {
-            rows.push(
-                Row::new("warp-fov", "Game field of view")
-                    .hint("The horizontal angle at 16:9. Some games give the vertical one: Minecraft's 90 is 120 here, its Normal (70) is 103.")
-                    .end(pills(&warp_fov)),
-            );
+            rows.push(field_of_view);
             if game {
                 rows.push(
                     Row::new("mouse-path", "New frames follow the mouse")
@@ -818,12 +847,14 @@ impl Panel {
             .unwrap_or(held)
             .saturating_sub(held);
         let (ours, what) = if self.app.sessions.is_empty() {
+            let engine = self.app.engine.as_ref()?;
             let (sizes, what) = self.estimated_sources();
-            let sources: u64 = sizes.iter().map(|&size| vram::per_source(g, size)).sum();
-            (
-                held + vram::RUNTIME + sources,
-                format!("Estimate for {what}"),
-            )
+            let sources = sizes.iter().try_fold(0, |sum, &size| {
+                let estimate =
+                    crate::gpu_cost::estimated(&gpu.selector, &engine.version, (*g).into(), size)?;
+                Some(sum + estimate.bytes)
+            })?;
+            (held + sources, format!("Estimate for {what}"))
         } else {
             (held, "In use now".to_owned())
         };
@@ -924,7 +955,9 @@ impl Panel {
     fn chosen_gpu(&self) -> Option<&crate::adapters::Gpu> {
         match &self.app.prefs.gpu {
             Some(selector) => self.gpus.iter().find(|gpu| gpu.selector == *selector),
-            None => self.gpus.first(),
+            None => crate::adapters::capture()
+                .and_then(|capture| self.gpus.iter().find(|gpu| gpu.selector == capture))
+                .or(self.gpus.first()),
         }
     }
 
@@ -947,7 +980,7 @@ impl Panel {
             .sessions
             .values()
             .find_map(|session| session.live_cost());
-        self.live_cost = live.map(|(cost, fps, _, _)| match self.live_cost {
+        self.live_cost = live.map(|(cost, fps)| match self.live_cost {
             None => (cost, fps),
             Some((was, was_fps)) => {
                 let ease = |from: f32, to: f32| from + (to - from) * EASE;
@@ -967,15 +1000,15 @@ impl Panel {
             return;
         };
         let g = &self.app.prefs.generation;
-        let Some(&size) = self.estimated_source_sizes().0.first() else {
+        let Some(&size) = self.estimated_sources().0.first() else {
             return;
         };
         let Some(cost) = crate::gpu_cost::known(&gpu.selector, &engine.version, (*g).into(), size)
         else {
             return;
         };
-        let scale = crate::gpu_cost::auto_scale(cost, 60.);
-        crate::gpu_priority::set_slow_gpu(scale < 100);
+        let full = crate::gpu_cost::from_scale(cost, g.render_percent());
+        let scale = crate::gpu_cost::auto_scale(full, 60.);
         if self.app.sessions.is_empty() {
             crate::gpu_cost::set_auto_scale(scale);
         }
@@ -1027,17 +1060,6 @@ impl Panel {
         }
     }
 
-    pub(super) fn learn_costs(&self) {
-        let (Some(gpu), Some(engine)) = (self.chosen_gpu(), self.app.engine.as_ref()) else {
-            return;
-        };
-        for session in self.app.sessions.values() {
-            if let Some((cost, _, size, kind)) = session.live_cost() {
-                crate::gpu_cost::learn(&gpu.selector, &engine.version, kind, size, cost);
-            }
-        }
-    }
-
     pub(super) fn measure_costs(&mut self, cx: &mut Context<Self>) {
         if self.measuring || !self.app.sessions.is_empty() || self.asked_factor().is_none() {
             return;
@@ -1046,16 +1068,19 @@ impl Panel {
             return;
         };
         let generation = self.app.prefs.generation;
-        let Some(&size) = self.estimated_source_sizes().0.first() else {
-            return;
-        };
         let gpu = gpu.selector.clone();
         let version = engine.version.clone();
         let kind = crate::gpu_cost::Kind::from(generation);
+        let Some(size) = self
+            .estimated_sources()
+            .0
+            .into_iter()
+            .find(|&size| crate::gpu_cost::estimated(&gpu, &version, kind, size).is_none())
+        else {
+            return;
+        };
         let key = format!("{gpu} {version} {kind:?} {size:?}");
-        if crate::gpu_cost::known(&gpu, &version, kind, size).is_some()
-            || self.measure_failed.as_ref() == Some(&key)
-        {
+        if self.measure_failed.as_ref() == Some(&key) {
             return;
         }
         if crate::resources::latest().is_some_and(|sample| sample.gpu_all - sample.gpu > 0.3) {
@@ -1071,7 +1096,7 @@ impl Panel {
             let _ = panel.update(cx, |panel, cx| {
                 panel.measuring = false;
                 match measured {
-                    Ok(cost) => crate::gpu_cost::learn(&gpu, &version, kind, size, cost),
+                    Ok(estimate) => crate::gpu_cost::remember(&gpu, &version, kind, size, estimate),
                     Err(error) => {
                         crate::diagnostics::event(
                             "warn",
@@ -1093,18 +1118,13 @@ impl Panel {
         let gpu = self.chosen_gpu()?;
         let engine = self.app.engine.as_ref()?;
         let g = &self.app.prefs.generation;
-        let size = self.estimated_source_sizes().0.first().copied()?;
-        let percent = g.render_percent();
+        let size = self.estimated_sources().0.first().copied()?;
         let running = !self.app.sessions.is_empty();
         let (cost, fps, what) = match self.live_cost.filter(|_| running) {
             Some((cost, fps)) => (Some(cost), fps, format!("Now at {fps:.0} fps")),
             None => match crate::gpu_cost::known(&gpu.selector, &engine.version, (*g).into(), size)
             {
-                Some(cost) => (
-                    Some(crate::gpu_cost::at_scale(cost, percent)),
-                    60.,
-                    "At 60 fps".to_owned(),
-                ),
+                Some(cost) => (Some(cost), 60., "At 60 fps".to_owned()),
                 None if self.measuring => (None, 60., "Measuring…".to_owned()),
                 None => (None, 60., "Not measured yet".to_owned()),
             },
@@ -1250,18 +1270,6 @@ impl Panel {
         let size = |size| HudStyle { size, ..hud };
         let color = |color| HudStyle { color, ..hud };
         let background = |background| HudStyle { background, ..hud };
-        let record = self.app.prefs.record;
-        let recorded = crate::recording::newest().map(|path| {
-            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            Row::new("recorded", "Last recording")
-                .meta(name.trim_start_matches("FlyHighScaling_").to_owned())
-                .end(
-                    Button::new("show-recording")
-                        .inset()
-                        .label("Show in folder")
-                        .on_click(move |_, _, _| crate::recording::reveal(&path)),
-                )
-        });
         let rows = [
                 Row::new("tearing", "G-Sync / FreeSync")
                     .hint("Frames go to the screen at once instead of waiting for the next refresh. Smooth with G-Sync or FreeSync; without them the picture tears.")
@@ -1328,15 +1336,116 @@ impl Panel {
                         ),
                         ("hud-back-solid", "Solid", background(HudBackground::Solid)),
                     ])),
-                Row::new("record", "Record diagnostics")
-                    .hint("To find out why a game lags. Writes down when each frame came from the game and went to the screen, the load, this computer's parts, the settings and FlyHighScaling's log: no picture, no sound, no keys.\nWhen the session stops, or this is turned off, it becomes one file to send.")
-                    .end(Switch::new(record))
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.app.set_record(!record);
-                        cx.notify();
-                    })),
             ];
-        stack().child(group(rows.into_iter().chain(recorded), &t))
+        stack().child(group(rows, &t))
+    }
+
+    fn diagnostics(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme(cx);
+        let record = self.app.prefs.record;
+        let recorded = crate::recording::newest().map(|path| {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            Row::new("recorded", "Last recording")
+                .meta(name.trim_start_matches("FlyHighScaling_").to_owned())
+                .end(
+                    Button::new("show-recording")
+                        .inset()
+                        .label("Show in folder")
+                        .on_click(move |_, _, _| crate::recording::reveal(&path)),
+                )
+        });
+        let recording = Row::new("record", "Record diagnostics")
+            .hint("To find out why a game lags. Writes down when each frame came from the game and went to the screen, the load, this computer's parts, the settings and FlyHighScaling's log: no picture, no sound, no keys.\nWhen the session stops, or this is turned off, it becomes one file to send.")
+            .end(Switch::new(record))
+            .on_click(cx.listener(move |panel, _, _, cx| {
+                panel.app.set_record(!record);
+                cx.notify();
+            }));
+        let report = Row::new("report", "Report an issue")
+            .hint("Opens a new issue on GitHub. Attach the diagnostic bundle to it.")
+            .end(
+                Button::new("report-issue")
+                    .inset()
+                    .icon(Glyph::GitHub)
+                    .label("Open GitHub")
+                    .on_click(|_, _, cx| {
+                        cx.open_url(&format!("{}/issues/new", super::about::REPOSITORY))
+                    }),
+            );
+        let logs = Row::new("logs", "Logs")
+            .hint("FlyHighScaling's own log: what it did and what went wrong.")
+            .end(
+                Button::new("open-logs")
+                    .inset()
+                    .label("Open folder")
+                    .on_click(|_, _, _| crate::diagnostics::reveal()),
+            );
+        stack()
+            .children(self.bundle_error.clone().map(|error| notice(error, &t)))
+            .child(group([recording].into_iter().chain(recorded), &t))
+            .child(group([self.bundle_row(cx), logs, report], &t))
+    }
+
+    fn bundle_row(&self, cx: &mut Context<Self>) -> Row {
+        let bundling = self.bundling;
+        Row::new("bundle", "Diagnostic bundle")
+            .hint("One file to attach to an issue: the settings, the log of this run and the one before, this computer's parts, the versions and the newest recording. No picture, no sound, no keys.\nA path in a user's folder starts with ~ instead of C:\\Users\\<name>; the folder and program names after it stay. A recording still being written is left out: stop the session first.")
+            .when_some(self.bundle.as_ref(), |row, path| {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                row.meta(name.trim_start_matches("FlyHighScaling_diagnostics_").to_owned())
+            })
+            .end(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .children(self.bundle.clone().map(|path| {
+                        Button::new("show-bundle")
+                            .inset()
+                            .label("Show in folder")
+                            .on_click(move |_, _, _| crate::recording::reveal(&path))
+                    }))
+                    .child(
+                        Button::new("make-bundle")
+                            .inset()
+                            .label(if bundling { "Making…" } else { "Make" })
+                            .disabled(bundling)
+                            .on_click(cx.listener(|panel, _, _, cx| panel.make_bundle(cx))),
+                    ),
+            )
+    }
+
+    fn make_bundle(&mut self, cx: &mut Context<Self>) {
+        let inputs = crate::recording::BundleInputs {
+            settings: serde_json::to_value(&self.app.prefs).unwrap_or_default(),
+            engine: self
+                .app
+                .engine
+                .as_ref()
+                .map(|engine| engine.version.clone()),
+            engine_error: self.app.engine_error.clone(),
+            gpu: self.chosen_gpu().map(|gpu| gpu.name.clone()),
+        };
+        self.bundling = true;
+        self.bundle_error = None;
+        cx.notify();
+        cx.spawn(async move |panel, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move { crate::recording::bundle(inputs) })
+                .await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.bundling = false;
+                match made {
+                    Ok(path) => panel.bundle = Some(path),
+                    Err(error) => {
+                        panel.bundle_error = Some(format!("Could not make the bundle: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn interface(&self, cx: &mut Context<Self>) -> Div {
