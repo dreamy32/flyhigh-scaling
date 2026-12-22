@@ -1533,3 +1533,13 @@ fn the_stage_budget_counts_the_frames_the_output_rate_asks_for() {
         "the engine's own default"
     );
 }
+
+#[test]
+#[ignore = "requires the extracted FlyHigh release"]
+fn the_engine_stays_loaded_while_its_windows_close() {
+    let root = crate::test_support::engine().root;
+    for _ in 0..20 {
+        assert!(!adapters(&root).unwrap().is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}

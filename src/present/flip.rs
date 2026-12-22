@@ -39,6 +39,9 @@ pub(super) struct Flip {
     overlay: Option<(std::sync::Arc<super::overlay::Image>, u64)>,
     painter: Option<super::overlay::Painter>,
     overlay_failed: bool,
+    cursor: Option<super::cursor::Drawn>,
+    cursor_painter: Option<super::overlay::Painter>,
+    pub(super) cursor_failed: bool,
 }
 
 const PRESENTS: usize = 16;
@@ -62,6 +65,9 @@ impl Flip {
                 overlay: None,
                 painter: None,
                 overlay_failed: false,
+                cursor: None,
+                cursor_painter: None,
+                cursor_failed: false,
             })
         }
     }
@@ -69,6 +75,10 @@ impl Flip {
     pub(super) fn set_overlay(&mut self, image: Option<super::overlay::Image>) {
         let version = self.overlay.as_ref().map_or(0, |(_, version)| version + 1);
         self.overlay = image.map(|image| (std::sync::Arc::new(image), version));
+    }
+
+    pub(super) fn set_cursor(&mut self, cursor: Option<super::cursor::Drawn>) {
+        self.cursor = cursor;
     }
 
     pub(super) fn tearing(&self) -> bool {
@@ -219,12 +229,36 @@ impl Flip {
                     self.painter = super::overlay::Painter::new(&device).ok();
                 }
                 let painted = match self.painter.as_mut() {
-                    Some(painter) => painter.paint(&context, &buffer, &image, version),
+                    Some(painter) => {
+                        let place = (image.left as i32, image.top as i32);
+                        painter.paint(&context, &buffer, &image, version, place)
+                    }
                     None => Err(anyhow::anyhow!("no overlay painter")),
                 };
                 if let Err(error) = painted {
                     crate::diagnostics::event("warn", "overlay.failed", None, format!("{error:#}"));
                     self.overlay_failed = true;
+                }
+            }
+            if let Some(cursor) = &self.cursor
+                && !self.cursor_failed
+            {
+                if self
+                    .cursor_painter
+                    .as_ref()
+                    .is_none_or(|p| p.device() != &device)
+                {
+                    self.cursor_painter = super::overlay::Painter::new(&device).ok();
+                }
+                let painted = match self.cursor_painter.as_mut() {
+                    Some(painter) => {
+                        painter.paint(&context, &buffer, &cursor.image, cursor.version, cursor.at)
+                    }
+                    None => Err(anyhow::anyhow!("no cursor painter")),
+                };
+                if let Err(error) = painted {
+                    crate::diagnostics::event("warn", "cursor.failed", None, format!("{error:#}"));
+                    self.cursor_failed = true;
                 }
             }
             let present = if self.tearing {

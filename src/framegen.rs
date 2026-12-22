@@ -298,7 +298,6 @@ struct Api {
     pacer_report: unsafe extern "C" fn(Handle, *mut c_char, usize) -> i32,
     pacer_record: unsafe extern "C" fn(Handle, *const c_char) -> i32,
     pacer_trace: unsafe extern "C" fn(Handle, *mut c_char, usize) -> i32,
-    _dll: Library,
 }
 
 impl Api {
@@ -310,11 +309,15 @@ impl Api {
             )
         })?;
         unsafe {
-            let dll = Library::load_with_flags(
-                &absolute,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-            .with_context(|| format!("FlyHigh could not be loaded from {}", absolute.display()))?;
+            let dll = std::mem::ManuallyDrop::new(
+                Library::load_with_flags(
+                    &absolute,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+                .with_context(|| {
+                    format!("FlyHigh could not be loaded from {}", absolute.display())
+                })?,
+            );
             let abi_version: unsafe extern "C" fn(*mut u32, *mut u32) = *dll
                 .get(b"fh_abi_version")
                 .context("This FlyHigh release has no C ABI version: it is older than 0.11.")?;
@@ -393,7 +396,6 @@ impl Api {
                 pacer_report: symbol(&dll, "fh_pacer_report_json")?,
                 pacer_record: symbol(&dll, "fh_pacer_record")?,
                 pacer_trace: symbol(&dll, "fh_pacer_trace_json")?,
-                _dll: dll,
             })
         }
     }

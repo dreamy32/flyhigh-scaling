@@ -903,7 +903,7 @@ impl Panel {
         let t = theme(cx);
         let (time, fits) = self
             .gpu_time(&t)
-            .map_or((None, None), |(time, fits)| (Some(time), fits));
+            .map_or((None, None), |(time, fits)| (Some(time), Some(fits)));
         let (memory, over) = self
             .memory(&t)
             .map_or((None, false), |(m, over)| (Some(m), over));
@@ -1113,7 +1113,7 @@ impl Panel {
         .detach();
     }
 
-    fn gpu_time(&self, t: &super::theme::Theme) -> Option<(Div, Option<u32>)> {
+    fn gpu_time(&self, t: &super::theme::Theme) -> Option<(Div, u32)> {
         let asked = self.asked_factor()?;
         let gpu = self.chosen_gpu()?;
         let engine = self.app.engine.as_ref()?;
@@ -1121,18 +1121,14 @@ impl Panel {
         let size = self.estimated_sources().0.first().copied()?;
         let running = !self.app.sessions.is_empty();
         let (cost, fps, what) = match self.live_cost.filter(|_| running) {
-            Some((cost, fps)) => (Some(cost), fps, format!("Now at {fps:.0} fps")),
-            None => match crate::gpu_cost::known(&gpu.selector, &engine.version, (*g).into(), size)
-            {
-                Some(cost) => (Some(cost), 60., "At 60 fps".to_owned()),
-                None if self.measuring => (None, 60., "Measuring…".to_owned()),
-                None => (None, 60., "Not measured yet".to_owned()),
-            },
+            Some((cost, fps)) => (cost, fps, format!("Now at {fps:.0} fps")),
+            None => (
+                crate::gpu_cost::known(&gpu.selector, &engine.version, (*g).into(), size)?,
+                60.,
+                "At 60 fps".to_owned(),
+            ),
         };
         let row = Row::new("gpu-time", "GPU time").meta(what);
-        let Some(cost) = cost else {
-            return Some((meter("gpu-time-meter", row, [], Vec::new(), t), None));
-        };
         let fit = crate::gpu_cost::fit(cost, asked, fps);
         let row = row.end(
             div()
@@ -1183,7 +1179,7 @@ impl Panel {
                 legend,
                 t,
             ),
-            Some(fit.fits),
+            fit.fits,
         ))
     }
 

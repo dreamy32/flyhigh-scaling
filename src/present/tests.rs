@@ -64,6 +64,17 @@ fn overlay_is_visible_scaled_and_click_through() {
         "the 100 px frame fills the 200 px window"
     );
     assert_ne!(under, window.0, "clicks pass through to the window below");
+    let mut center_at = |alpha: u8| unsafe {
+        SetLayeredWindowAttributes(window.0, COLORREF(0), alpha, LWA_ALPHA).unwrap();
+        presenter.draw(window.0, &frame).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let screen = GetDC(None);
+        let color = GetPixel(screen, 200, 200);
+        ReleaseDC(None, screen);
+        color.0
+    };
+    assert_ne!(center_at(0), 0x0000_00ff, "stepped aside");
+    assert_eq!(center_at(255), 0x0000_00ff, "and back");
 }
 
 #[test]
@@ -654,4 +665,140 @@ fn one_odd_presentation_mode_keeps_the_present_path() {
     assert!(!composition.sample(Some(3)));
     assert!(!composition.sample(Some(1)));
     assert!(!composition.sample(Some(0)));
+}
+
+#[test]
+#[ignore = "covers a monitor and moves the cursor for about ten seconds"]
+fn the_cursor_in_the_frame_keeps_the_output_off_composition() {
+    use windows_capture::{dxgi_duplication_api::DxgiDuplicationApi, monitor::Monitor};
+    let wanted = std::env::var("FLYHIGHSCALING_LAG_MONITOR").unwrap();
+    let source = crate::capture::monitors()
+        .unwrap()
+        .into_iter()
+        .find(|source| source.label.contains(&wanted))
+        .unwrap();
+    let target = source.target;
+    let Target::Monitor(raw) = target else {
+        panic!("a monitor")
+    };
+    let bounds = target.bounds().unwrap();
+    let size = (
+        (bounds.right - bounds.left) as u32,
+        (bounds.bottom - bounds.top) as u32,
+    );
+    let grey = vec![120_u8; (size.0 * size.1 * 4) as usize];
+    let frame = Picture {
+        sequence: 1,
+        width: size.0,
+        height: size.1,
+        arrived: Instant::now(),
+        pixels: crate::session::Pixels::Cpu(Arc::from(grey)),
+        held: None,
+    };
+    let _game = Game::start(bounds);
+    let (window, presenter) = open_output(target, bounds, false, true).unwrap();
+    let Presenter::Flip(mut flip) = presenter else {
+        panic!("no swap chain");
+    };
+    let mut vblank = VBlank::new(target.monitor());
+    let mut message = MSG::default();
+    let mut pointer = cursor::Cursor::new();
+    let mut visible = false;
+    let mut run = |own: bool, moving: bool, seconds: f64| {
+        let started = Instant::now();
+        let (mut lags, mut modes, mut drawn) = (Vec::new(), [0_u32; 4], 0);
+        while started.elapsed().as_secs_f64() < seconds {
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+                let shift = if moving {
+                    (started.elapsed().as_millis() / 4 % 200) as i32
+                } else {
+                    0
+                };
+                let _ = SetCursorPos(bounds.left + 500 + shift, bounds.top + 400);
+            }
+            assert!(vblank.wait());
+            let now = Instant::now();
+            let (image, _) = pointer.tick(
+                window.0,
+                target,
+                bounds,
+                Some(size).filter(|_| own && visible),
+                now,
+            );
+            drawn += u32::from(image.is_some());
+            flip.set_cursor(image);
+            flip.draw(window.0, &frame).unwrap();
+            unsafe {
+                let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            }
+            visible = true;
+            let late = started.elapsed().as_secs_f64() > 0.6;
+            if late {
+                lags.extend(flip.display_lag());
+            }
+            if let Some(mode) = flip.presentation_mode().filter(|m| (0..4).contains(m)) {
+                pointer.mode(mode, now);
+                modes[mode as usize] += u32::from(late);
+            }
+        }
+        lags.sort();
+        let at = |q: f64| lags[((lags.len() - 1) as f64 * q) as usize].as_secs_f64() * 1000.0;
+        println!(
+            "own cursor {own}: drawn {drawn}, modes {modes:?}, screen p10 {:.2} p50 {:.2} p90 {:.2} p99 {:.2} ms",
+            at(0.1),
+            at(0.5),
+            at(0.9),
+            at(0.99)
+        );
+        modes
+    };
+    let system_way = run(false, true, 3.0);
+    let own_way = run(true, true, 3.0);
+    unsafe { SetWindowDisplayAffinity(window.0, WDA_NONE) }.unwrap();
+    let mut look = |own: bool| {
+        let watcher = std::thread::spawn(move || {
+            let mut duplication =
+                DxgiDuplicationApi::new(Monitor::from_raw_hmonitor(raw as _)).unwrap();
+            let until = Instant::now() + Duration::from_millis(800);
+            let mut pixels = Vec::new();
+            while Instant::now() < until {
+                if let Ok(mut seen) = duplication.acquire_next_frame(20)
+                    && let Ok(mut part) = seen.buffer_crop(480, 380, 544, 444)
+                {
+                    pixels = part.as_raw_buffer().to_vec();
+                }
+            }
+            pixels
+        });
+        run(own, false, 0.95);
+        watcher.join().unwrap()
+    };
+    let own = look(true);
+    let system = look(false);
+    let marked = |pixels: &[u8]| {
+        pixels
+            .chunks_exact(4)
+            .filter(|pixel| pixel[..3].iter().any(|&v| v.abs_diff(120) > 8))
+            .count()
+    };
+    let different = own
+        .chunks_exact(4)
+        .zip(system.chunks_exact(4))
+        .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 8))
+        .count();
+    println!(
+        "cursor pixels: own {}, system {}, different {different}",
+        marked(&own),
+        marked(&system)
+    );
+    assert_eq!(
+        different, 0,
+        "the cursor in the frame differs from the system's"
+    );
+    if system_way[0] > system_way[1] {
+        assert!(own_way[1] > own_way[0], "still composed: {own_way:?}");
+    }
 }

@@ -492,3 +492,60 @@ fn the_uncapped_counter_fits_its_width() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn the_mark_alone_has_an_even_ground() -> Result<()> {
+    for scale in [0.75, 1., 1.25, 1.5, 2.] {
+        let hud = Hud {
+            hz: 240,
+            scale,
+            shade: 0.,
+            backing: 1.,
+            full: false,
+            numbers: None,
+            uncapped: false,
+            stats: Shared::default().hud_metrics(),
+            own: None,
+            pacer: None,
+            way: Way::default(),
+            overloaded: None,
+            zones: None,
+        };
+        let size = (
+            (WIDTH as f32 * scale).round() as i32,
+            (height(&hud.stats, None, false) as f32 * scale).round() as i32,
+        );
+        let (pixels, kept) = layer(&hud, size, |_, pixels, kept| {
+            (crop(pixels, size.0 as usize, kept), kept)
+        })?;
+        let tall = size.1 as usize;
+        assert_eq!(kept, tall, "a square at {scale}");
+        if let Some(folder) = std::env::var_os("FLYHIGHSCALING_TEST_PICTURES") {
+            let name = format!("mark-{scale}-{kept}x{tall}.bgra");
+            std::fs::write(std::path::Path::new(&folder).join(name), &pixels)?;
+        }
+        let bright = |x: usize, y: usize| pixels[(y * kept + x) * 4] > 60;
+        let columns: Vec<usize> = (0..kept)
+            .filter(|&x| (0..tall).any(|y| bright(x, y)))
+            .collect();
+        let rows: Vec<usize> = (0..tall)
+            .filter(|&y| (0..kept).any(|x| bright(x, y)))
+            .collect();
+        let margins = [
+            columns[0],
+            kept - 1 - columns[columns.len() - 1],
+            rows[0],
+            tall - 1 - rows[rows.len() - 1],
+        ];
+        let (least, most) = (margins.iter().min().unwrap(), margins.iter().max().unwrap());
+        assert!(most - least <= 2, "{margins:?} at {scale}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hidden_picture_has_no_delay_figure() {
+    assert_eq!(delay_text(14.4, 240.), "14");
+    assert_eq!(delay_text(f32::NAN, 240.), "—");
+    assert_eq!(delay_text(14.4, 0.), "—");
+}
