@@ -903,7 +903,7 @@ fn pipeline_lag_on_screen() {
         session.shared.frame_pool.len()
     );
     let root = crate::test_support::engine().root;
-    let runtime = crate::framegen::Runtime::shared(&root).unwrap();
+    let runtime = crate::framegen::Runtime::shared(&root, None).unwrap();
     let report: serde_json::Value = serde_json::from_str(&runtime.report()).unwrap();
     println!("FlyHigh memory: {}", report["memory"]);
     if let Some(report) = session.shared.pacer_report() {
@@ -1170,7 +1170,6 @@ fn live_path_costs_at_1080p() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(6);
     let uncapped = std::env::var_os("FLYHIGHSCALING_SMOKE_UNCAPPED").is_some();
-    crate::gpu_priority::set_slow_gpu(std::env::var_os("FLYHIGHSCALING_SMOKE_SLOW").is_some());
     crate::present::set_uncapped(uncapped);
     let factor = std::env::var("FLYHIGHSCALING_SMOKE_FACTOR")
         .ok()
@@ -1185,9 +1184,8 @@ fn live_path_costs_at_1080p() {
         factor,
         spread,
         gpu_priority: match std::env::var("FLYHIGHSCALING_SMOKE_PRIORITY").as_deref() {
-            Ok("realtime") => crate::preferences::GpuPriority::Realtime,
-            Ok("high") => crate::preferences::GpuPriority::High,
-            _ => crate::preferences::GpuPriority::Auto,
+            Ok("normal") => crate::preferences::GpuPriority::Normal,
+            _ => crate::preferences::GpuPriority::Realtime,
         },
         quality,
         content: if std::env::var("FLYHIGHSCALING_SMOKE_CONTENT").as_deref() == Ok("video") {
@@ -1583,21 +1581,13 @@ fn an_animation_beside_the_game_is_not_its_frame() {
                 hud.status,
             );
             println!(
-                "        {}; x2 held {:?}",
+                "        {}",
                 session
                     .shared
                     .pacer_report()
                     .as_deref()
                     .and_then(crate::present::tests_pacer_summary)
                     .unwrap_or_default(),
-                session
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap()
-                    .playback
-                    .as_ref()
-                    .map(|playback| playback.x2_held),
             );
             seconds.push(hud.unique);
         }
@@ -1662,4 +1652,91 @@ fn a_session_is_recorded() {
     std::fs::copy(&saved, &kept).unwrap();
     std::fs::remove_file(&saved).unwrap();
     println!("{}", kept.display());
+}
+
+#[test]
+fn a_new_stream_is_fed_no_mouse_motion_from_before_it() {
+    fn hub(after: u64) -> (Vec<crate::mouse::Motion>, u64) {
+        let motion = [(1, 5), (2, -3), (3, 8)]
+            .into_iter()
+            .filter(|&(sequence, _)| sequence > after)
+            .map(|(_, dx)| crate::mouse::Motion {
+                at: Instant::now(),
+                dx,
+                dy: 0,
+            })
+            .collect();
+        (motion, 3)
+    }
+    let mut fresh = None;
+    assert!(read_mouse(&mut fresh, hub).is_empty());
+    assert_eq!(fresh, Some(3));
+    let mut fed = Some(1);
+    let motion = read_mouse(&mut fed, hub);
+    assert_eq!(motion.iter().map(|m| m.dx).collect::<Vec<_>>(), [-3, 8]);
+    assert_eq!(fed, Some(3));
+}
+
+#[test]
+fn a_stream_starts_with_the_textures_of_its_highest_factor() {
+    let generation = |rate, max_factor, camera_warp| {
+        Generation {
+            rate,
+            max_factor,
+            factor: 2,
+            camera_warp,
+            ..Generation::default()
+        }
+        .for_session()
+    };
+    assert_eq!(
+        outputs_at_start(&generation(OutputRate::Auto, 8, false)),
+        12
+    );
+    assert_eq!(outputs_at_start(&generation(OutputRate::Auto, 8, true)), 14);
+    assert_eq!(
+        outputs_at_start(&generation(OutputRate::Multiplier, 2, false)),
+        6
+    );
+    assert_eq!(outputs_at_start(&generation(OutputRate::Warp, 8, false)), 2);
+}
+
+#[test]
+fn one_session_wanting_realtime_keeps_the_process_realtime() {
+    assert_eq!(process_gpu_priority(&[]), None);
+    assert_eq!(process_gpu_priority(&[(1, false)]), Some(false));
+    assert_eq!(process_gpu_priority(&[(1, false), (2, true)]), Some(true));
+    assert_eq!(process_gpu_priority(&[(2, true), (1, false)]), Some(true));
+}
+
+#[test]
+fn the_first_error_of_a_batch_is_the_one_kept() {
+    let mut failed = None;
+    assert_eq!(keep_first_error(&mut failed, Ok(3)), Some(3));
+    assert!(failed.is_none());
+    assert_eq!(
+        keep_first_error::<u32>(&mut failed, Err(anyhow::anyhow!("first"))),
+        None
+    );
+    assert_eq!(
+        keep_first_error::<u32>(&mut failed, Err(anyhow::anyhow!("second"))),
+        None
+    );
+    assert_eq!(keep_first_error(&mut failed, Ok(4)), Some(4));
+    assert_eq!(failed.unwrap().to_string(), "first");
+}
+
+#[test]
+fn even_pacing_takes_a_game_s_capture_times_as_arrivals() {
+    let even = Generation {
+        even_pacing: true,
+        ..Generation::default()
+    };
+    let paced = |generation: &Generation, content| {
+        let options = pacer_options(PacerOptions::default(), generation, content, false);
+        (options.uneven_source, options.timestamps)
+    };
+    assert_eq!(paced(&even, Content::Game), (1, 1));
+    assert_eq!(paced(&even, Content::Video), (0, 0));
+    assert_eq!(paced(&Generation::default(), Content::Game), (0, 0));
 }

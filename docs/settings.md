@@ -25,7 +25,8 @@ window instead.
 
 ## Generation
 
-**Settings → Generation** applies to every session. Running sessions restart when a setting changes.
+**Settings → Generation** applies to every session. Output rate, Spread, Cap at refresh rate and Even frame pacing
+change running sessions at once; the other settings make their streams anew.
 
 **Preset** sets the whole page at once:
 
@@ -41,17 +42,18 @@ Changing anything by hand turns the preset into **Custom**.
 | Setting | What it does |
 |---|---|
 | **Output rate** | **Auto**: as many frames as your GPU can make, up to **Up to** (x2–x32). **Fixed**: always the chosen multiplier. **Refresh rate**: the monitor's rate. **FPS**: a target frame rate. **Warp only**: no new frames, see [Camera warp](#camera-warp-experimental). |
-| **Quality** | **Fast**: the light FlyHighFG2s model on a third of the frame's lines. **Normal**: FlyHighFG2 on 480 lines. **Maximum**: motion is searched on a larger picture when the GPU has time for it. |
+| **Quality** | **Fast**: fewer lines (about a third of a 1080p frame's), with the light FlyHighFG2s model when Model is Auto. **Normal**: FlyHighFG2 on 480 lines. **Maximum**: motion is searched on a larger picture when the GPU has time for it. |
 | **Render scale** | The size new frames are made at: **Auto**, 100, 75 or 50 % of the source. Auto picks the largest size that fits and follows the real cost while you play. |
 | **Content** | **Game**: the lowest delay. **Video**: one frame of lookahead for an even pace. **Anime**: Video, plus re-timing of animation drawn on twos and threes. **Auto**: Video in browsers and video players, Game everywhere else. |
 | **Model** | **FlyHighFG2**: the best picture. **FlyHighFG2s**: three times smaller, for weaker GPUs. **FlyHighFG**: the previous model. **Auto**: FlyHighFG2, or FlyHighFG2s where FlyHighFG2 does not fit. |
 | **Blending** | Games: what a new frame shows where its two source frames disagree. **Regions**, **Pixels** or **Soft**. |
 | **Motion path** | Games: **Curved** keeps the acceleration of the previous frames, **Straight** moves at one speed, **Auto** goes straight in fast mouse turns while Camera warp is on. |
 | **Pattern repair** | Fixes repeating patterns such as fences and window grids. Off by default. |
-| **GPU priority** | **Realtime** puts generation ahead of everything on the GPU, **High** ahead of ordinary programs, **Auto** switches to Realtime while another program keeps the GPU busy. |
+| **GPU priority** | **Realtime** (the default) puts generation ahead of the game's work on the GPU, so new frames stay on time; the game keeps its GPU time, a little later. **Normal** lets generation wait its turn. |
+| **GPU limit** | The most of the GPU's time generation may take, 10–90 %; the rest is left to the game. **Auto**: FlyHigh's own, 90 %. |
 | **Spread** | Games: how much of a frame's time its new frames take. Lower shows the game's own frame sooner. |
 | **Cap at refresh rate** | No more frames than the monitor can show. |
-| **Even frame pacing** | Frames wait up to one refresh so they go out at an even rhythm. |
+| **Even frame pacing** | Games: a game whose frame rate wanders is shown at an even pace, for about one game frame more delay. |
 | **Protect static UI** | A HUD, logos and subtitles that stand still are not interpolated. |
 | **Pin new HUD** | Games: a panel or message that has just appeared stays put while the world moves behind it. |
 | **Protect crosshair** | Games: the crosshair is never interpolated. Its shape is found by itself after a few seconds of looking around. |
@@ -76,13 +78,13 @@ mouse almost at once, even though the picture itself comes with the interpolatio
   about 40 fps.
 
 **Warp only** (an Output rate) makes no new frames at all. On every refresh it shows the game's newest frame, turned by
-the mouse: the camera turns smoothly at the monitor's rate while the world moves at the game's. A camera turn reaches
-the screen in about 7 ms.
+the mouse: the camera turns smoothly at the monitor's rate while the world moves at the game's.
 
 ## Output and overlay
 
 **Settings → Output** holds the FPS counter and the debug overlay (corner, size, colour, background),
-**G-Sync / FreeSync**, **Uncapped**, **Preview window** and **Record diagnostics**.
+**G-Sync / FreeSync**, **Uncapped** and **Preview window**. **Record diagnostics** and the diagnostic bundle are in
+**Settings → Diagnostics**, see [Diagnostics](diagnostics.md).
 
 **Uncapped** sends every new frame to the screen as soon as it is ready, without waiting for a refresh. It works only
 where the output skips DWM composition (a hardware plane or direct flip). The picture tears, but the delay is lower.
@@ -100,3 +102,6 @@ time left, so cap the game's fps.
 
 More actions (debug overlay, more or fewer frames on the fly, show or hide the window) can be set in
 **Settings → Shortcut**: click a row and press the keys. Esc cancels, Backspace clears.
+
+In the window itself, Tab and Shift+Tab move between the controls, Enter or Space presses the one with the ring, and
+Esc closes an open menu or dialog.

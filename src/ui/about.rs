@@ -6,7 +6,7 @@ use super::{
     theme::theme,
 };
 
-const REPOSITORY: &str = "https://github.com/getflyhigh/FlyHigh-Scaling";
+pub(super) const REPOSITORY: &str = "https://github.com/getflyhigh/FlyHigh-Scaling";
 const KOFI: &str = "https://ko-fi.com/monzikxd";
 
 const COMPONENTS: &[(&str, &str, &str)] = &[

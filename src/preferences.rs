@@ -164,9 +164,10 @@ pub(crate) enum MotionPath {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum GpuPriority {
     #[default]
-    Auto,
+    #[serde(alias = "auto")]
     Realtime,
-    High,
+    #[serde(alias = "high")]
+    Normal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -260,10 +261,12 @@ impl Preset {
 
     pub(crate) fn apply(self, generation: &mut Generation) {
         let defaults = Generation::default();
+        let warp_only = generation.warp_only();
         *generation = Generation {
             max_factor: generation.max_factor,
             factor: generation.factor,
             fps: generation.fps,
+            camera_warp: generation.camera_warp,
             warp_fov: generation.warp_fov,
             mouse_path: generation.mouse_path,
             ..defaults
@@ -286,6 +289,9 @@ impl Preset {
                 generation.spread = 100;
                 generation.even_pacing = true;
             }
+        }
+        if warp_only {
+            generation.rate = OutputRate::Warp;
         }
     }
 
@@ -342,7 +348,7 @@ impl Default for Generation {
             camera_warp: false,
             warp_fov: 106,
             even_pacing: false,
-            gpu_priority: GpuPriority::Auto,
+            gpu_priority: GpuPriority::Realtime,
             protect_crosshair: true,
             render_scale: 100,
             spread: 0,
@@ -401,6 +407,7 @@ impl Generation {
             fps: to.fps,
             limit_to_display: to.limit_to_display,
             spread: to.spread,
+            even_pacing: to.even_pacing,
             gpu_limit: to.gpu_limit,
             ..*self
         };

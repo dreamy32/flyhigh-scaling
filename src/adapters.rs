@@ -1,8 +1,14 @@
-use std::collections::HashSet;
+use std::{collections::HashMap, path::Path, sync::OnceLock};
 
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-    IDXGIAdapter1, IDXGIFactory6,
+use windows::{
+    Win32::{
+        Foundation::LUID,
+        Graphics::{
+            Direct3D11::ID3D11Device,
+            Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1},
+        },
+    },
+    core::Interface,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,49 +19,68 @@ pub(crate) struct Gpu {
     pub luid: String,
 }
 
-pub(crate) fn list() -> Vec<Gpu> {
-    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory6>() }) else {
-        return Vec::new();
+pub(crate) fn list(root: &Path) -> Vec<Gpu> {
+    static LISTED: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let listed = LISTED.get_or_init(|| {
+        crate::framegen::adapters(root).unwrap_or_else(|error| {
+            crate::diagnostics::event("warn", "adapters.unlisted", None, format!("{error:#}"));
+            Vec::new()
+        })
+    });
+    let memory = dxgi_memory();
+    let mut gpus: Vec<Gpu> = Vec::new();
+    for (selector, name) in listed {
+        if gpus.iter().any(|gpu| &gpu.selector == selector) {
+            continue;
+        }
+        let (memory, luid) = memory.get(selector).cloned().unwrap_or_default();
+        gpus.push(Gpu {
+            name: name.clone(),
+            selector: selector.clone(),
+            memory,
+            luid,
+        });
+    }
+    gpus
+}
+
+pub(crate) fn selector(luid: LUID) -> String {
+    format!("luid:{:08x}{:08x}", luid.HighPart as u32, luid.LowPart)
+}
+
+pub(crate) fn of_device(device: &ID3D11Device) -> Option<String> {
+    let adapter = unsafe { device.cast::<IDXGIDevice>().ok()?.GetAdapter().ok()? };
+    Some(selector(unsafe { adapter.GetDesc() }.ok()?.AdapterLuid))
+}
+
+pub(crate) fn capture() -> Option<String> {
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+    let adapter = unsafe { factory.EnumAdapters1(0) }.ok()?;
+    Some(selector(unsafe { adapter.GetDesc1() }.ok()?.AdapterLuid))
+}
+
+fn dxgi_memory() -> HashMap<String, (u64, String)> {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return HashMap::new();
     };
-    let mut gpus = Vec::new();
-    let mut seen = HashSet::new();
+    let mut memory = HashMap::new();
     for index in 0.. {
-        let Ok(adapter) = (unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                index,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            )
-        }) else {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
             break;
         };
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
-        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || desc.VendorId == 0x1414 {
-            continue;
-        }
-        let selector = format!("{:04x}:{:04x}", desc.VendorId, desc.DeviceId);
-        if !seen.insert(selector.clone()) {
-            continue;
-        }
-        let end = desc
-            .Description
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(desc.Description.len());
-        gpus.push(Gpu {
-            name: String::from_utf16_lossy(&desc.Description[..end])
-                .trim()
-                .to_owned(),
-            selector,
-            memory: desc.DedicatedVideoMemory as u64,
-            luid: format!(
-                "luid_0x{:08x}_0x{:08x}",
-                desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
+        let luid = desc.AdapterLuid;
+        memory.insert(
+            selector(luid),
+            (
+                desc.DedicatedVideoMemory as u64,
+                format!("luid_0x{:08x}_0x{:08x}", luid.HighPart as u32, luid.LowPart),
             ),
-        });
+        );
     }
-    gpus
+    memory
 }
 
 #[cfg(test)]
@@ -96,16 +121,28 @@ mod tests {
     }
 
     #[test]
+    fn a_luid_reads_as_the_engine_selector() {
+        use windows::Win32::Foundation::LUID;
+        let luid = LUID {
+            LowPart: 0x0001_2a4c,
+            HighPart: 0,
+        };
+        assert_eq!(super::selector(luid), "luid:0000000000012a4c");
+        let high = LUID {
+            LowPart: 0xffff_fffe,
+            HighPart: -1,
+        };
+        assert_eq!(super::selector(high), "luid:fffffffffffffffe");
+    }
+
+    #[test]
+    #[ignore = "needs the FlyHigh runtime"]
     fn gpus_are_listed_with_flyhigh_selectors() {
-        let gpus = super::list();
+        let gpus = super::list(&crate::test_support::engine().root);
         println!("{gpus:?}");
         for gpu in &gpus {
             assert!(!gpu.name.is_empty());
-            let (vendor, device) = gpu.selector.split_once(':').unwrap();
-            assert!(
-                u16::from_str_radix(vendor, 16).is_ok() && u16::from_str_radix(device, 16).is_ok()
-            );
-            assert_ne!(vendor, "1414", "Microsoft's software renderer");
+            assert!(gpu.selector.starts_with("luid:"), "{}", gpu.selector);
         }
         let mut selectors: Vec<_> = gpus.iter().map(|gpu| &gpu.selector).collect();
         selectors.dedup();

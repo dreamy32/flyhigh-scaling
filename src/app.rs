@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -28,8 +29,51 @@ pub(crate) struct FlyHighScaling {
     pub(crate) engine_error: Option<String>,
     pub(crate) source_error: Option<String>,
     pub(crate) sessions: HashMap<Target, Session>,
+    dying: Vec<Dying>,
+    restarts: HashMap<Target, Backoff>,
     started: HashMap<Target, Generation>,
     active_apps: HashMap<Target, String>,
+}
+
+struct Dying {
+    target: Target,
+    session: Session,
+    since: Instant,
+}
+
+const DYING_FOR: Duration = Duration::from_secs(10);
+const SETTLED: Duration = Duration::from_secs(30);
+const RESTART_MOST: Duration = Duration::from_secs(60);
+
+fn still_dying(finished: bool, stopping_for: Duration) -> bool {
+    !finished && stopping_for < DYING_FOR
+}
+
+fn restart_delay(failures: u32) -> Duration {
+    Duration::from_secs(1 << failures.saturating_sub(1).min(6)).min(RESTART_MOST)
+}
+
+#[derive(Default)]
+struct Backoff {
+    failures: u32,
+    due: Option<Instant>,
+}
+
+impl Backoff {
+    fn due(&mut self, now: Instant) -> bool {
+        match self.due {
+            None => {
+                self.failures += 1;
+                self.due = Some(now + restart_delay(self.failures));
+                false
+            }
+            Some(due) if now < due => false,
+            Some(_) => {
+                self.due = None;
+                true
+            }
+        }
+    }
 }
 
 impl FlyHighScaling {
@@ -68,6 +112,8 @@ impl FlyHighScaling {
             engine_error,
             source_error: None,
             sessions: HashMap::new(),
+            dying: Vec::new(),
+            restarts: HashMap::new(),
             started: HashMap::new(),
             active_apps: HashMap::new(),
         };
@@ -108,12 +154,12 @@ impl FlyHighScaling {
         }
         self.prefs.generation = generation;
         self.save_preferences();
-        self.reconcile();
+        self.after_change();
     }
 
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
-        self.reconcile();
+        self.after_change();
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -123,7 +169,7 @@ impl FlyHighScaling {
     pub(crate) fn add_application(&mut self, path: &str, title: Option<&str>) {
         if self.prefs.add_application(path, title) {
             self.save_preferences();
-            self.reconcile();
+            self.after_change();
         }
     }
 
@@ -133,7 +179,7 @@ impl FlyHighScaling {
         self.prefs.matching.remove(path);
         self.prefs.app_settings.remove(path);
         self.save_preferences();
-        self.reconcile();
+        self.after_change();
     }
 
     pub(crate) fn set_match(&mut self, key: &str, by: MatchBy) {
@@ -151,7 +197,7 @@ impl FlyHighScaling {
             self.prefs.matching.insert(key.to_owned(), rule);
         }
         self.save_preferences();
-        self.reconcile();
+        self.after_change();
     }
 
     pub(crate) fn window_of(&self, key: &str) -> Option<&Source> {
@@ -167,7 +213,7 @@ impl FlyHighScaling {
             None => self.prefs.rates.remove(path),
         };
         self.save_preferences();
-        self.reconcile();
+        self.after_change();
     }
 
     pub(crate) fn set_app_settings(&mut self, path: &str, own: preferences::AppSettings) {
@@ -177,7 +223,7 @@ impl FlyHighScaling {
             self.prefs.app_settings.insert(path.to_owned(), own);
         }
         self.save_preferences();
-        self.reconcile();
+        self.after_change();
     }
 
     pub(crate) fn set_gpu(&mut self, selector: Option<String>) {
@@ -187,38 +233,38 @@ impl FlyHighScaling {
         self.prefs.gpu = selector.clone();
         self.save_preferences();
         crate::framegen::set_adapter(selector);
-        self.sessions.clear();
-        self.reconcile();
+        self.stop_sessions();
+        self.after_change();
     }
 
     pub(crate) fn set_preview(&mut self, preview: bool) {
         self.prefs.preview = preview;
         self.save_preferences();
-        self.sessions.clear();
-        self.reconcile();
+        self.stop_sessions();
+        self.after_change();
     }
 
     pub(crate) fn set_uncapped(&mut self, uncapped: bool) {
         self.prefs.uncapped = uncapped;
         crate::present::set_uncapped(uncapped);
         self.save_preferences();
-        self.sessions.clear();
-        self.reconcile();
+        self.stop_sessions();
+        self.after_change();
     }
 
     pub(crate) fn set_tearing(&mut self, tearing: bool) {
         self.prefs.tearing = tearing;
         self.save_preferences();
-        self.sessions.clear();
-        self.reconcile();
+        self.stop_sessions();
+        self.after_change();
     }
 
     pub(crate) fn set_record(&mut self, record: bool) {
         self.prefs.record = record;
         crate::recording::set(record);
         self.save_preferences();
-        self.sessions.clear();
-        self.reconcile();
+        self.stop_sessions();
+        self.after_change();
     }
 
     pub(crate) fn save_preferences(&mut self) {
@@ -265,13 +311,58 @@ impl FlyHighScaling {
             }
         }
         self.save_preferences();
+        self.after_change();
+    }
+
+    fn after_change(&mut self) {
+        self.restarts.clear();
+        let ended: Vec<Target> = (self.sessions.iter())
+            .filter(|(_, session)| session.ended())
+            .map(|(target, _)| *target)
+            .collect();
+        for target in ended {
+            self.end_session(target);
+        }
         self.reconcile();
     }
 
+    fn end_session(&mut self, target: Target) {
+        self.started.remove(&target);
+        if let Some(session) = self.sessions.remove(&target) {
+            session.stop();
+            self.dying.push(Dying {
+                target,
+                session,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    fn stop_sessions(&mut self) {
+        let targets: Vec<Target> = self.sessions.keys().copied().collect();
+        for target in targets {
+            self.end_session(target);
+        }
+    }
+
     pub(crate) fn reconcile(&mut self) {
+        let now = Instant::now();
+        self.dying.retain(|dying| {
+            let stopping_for = now.saturating_duration_since(dying.since);
+            let waits = still_dying(dying.session.finished(), stopping_for);
+            if !waits && !dying.session.finished() {
+                diagnostics::event(
+                    "warn",
+                    "session.stuck",
+                    None,
+                    format!("{:?} still stopping after {stopping_for:?}", dying.target),
+                );
+            }
+            waits
+        });
         let Some(engine) = self.engine.clone().filter(|_| self.active()) else {
-            self.sessions.clear();
-            self.started.clear();
+            self.stop_sessions();
+            self.restarts.clear();
             self.active_apps.clear();
             return;
         };
@@ -302,40 +393,66 @@ impl FlyHighScaling {
                     .collect()
             }
         };
-        let started = &mut self.started;
-        self.sessions.retain(|target, session| {
-            let keep = match (started.get(target), wanted.get(target)) {
-                (Some(had), Some(want)) if had == want => true,
-                (Some(had), Some(want)) if had.live_change(want) => {
-                    match session.set_pacing(*want) {
-                        Ok(()) => {
-                            started.insert(*target, *want);
+        let targets: Vec<Target> = self.sessions.keys().copied().collect();
+        for target in targets {
+            let session = &self.sessions[&target];
+            if session
+                .showing_for()
+                .is_some_and(|showing| showing >= SETTLED)
+            {
+                self.restarts.remove(&target);
+            }
+            let keep = wanted.contains_key(&target)
+                && !session.lost()
+                && if session.ended() {
+                    session.stop();
+                    !self.restarts.entry(target).or_default().due(now)
+                } else {
+                    match (self.started.get(&target), wanted.get(&target)) {
+                        (Some(had), Some(want)) if had == want => true,
+                        (Some(had), Some(want)) if had.live_change(want) => {
+                            match session.set_pacing(*want) {
+                                Ok(()) => {
+                                    self.started.insert(target, *want);
+                                    true
+                                }
+                                Err(error) => {
+                                    diagnostics::event(
+                                        "warn",
+                                        "pacer.options_failed",
+                                        None,
+                                        format!("{error:#}"),
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        (Some(had), Some(want)) if had.rebuild_change(want) => {
+                            session.rebuild(*want);
+                            self.started.insert(target, *want);
                             true
                         }
-                        Err(error) => {
-                            diagnostics::event(
-                                "warn",
-                                "pacer.options_failed",
-                                None,
-                                format!("{error:#}"),
-                            );
-                            false
-                        }
+                        _ => false,
                     }
-                }
-                (Some(had), Some(want)) if had.rebuild_change(want) => {
-                    session.rebuild(*want);
-                    started.insert(*target, *want);
-                    true
-                }
-                _ => false,
-            };
+                };
             if !keep {
-                started.remove(target);
+                self.end_session(target);
             }
-            keep
-        });
+        }
+        self.restarts
+            .retain(|target, _| wanted.contains_key(target));
+        let started = &mut self.started;
         for (target, generation) in wanted {
+            let dying = (self.dying.iter()).any(|dying| {
+                dying.target == target
+                    && still_dying(
+                        dying.session.finished(),
+                        now.saturating_duration_since(dying.since),
+                    )
+            });
+            if dying {
+                continue;
+            }
             self.sessions.entry(target).or_insert_with(|| {
                 started.insert(target, generation);
                 Session::start(

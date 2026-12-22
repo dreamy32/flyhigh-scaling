@@ -1,7 +1,7 @@
 use std::{
     fmt::Write as _,
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -24,6 +24,9 @@ const CHUNK: Duration = Duration::from_secs(60);
 const CHUNKS: usize = 15;
 const CHUNK_BYTES: usize = 2_500_000;
 const KEEP: usize = 10;
+const BUNDLES: usize = 5;
+const LOG_TAIL: usize = 64 * 1024;
+const SHARED_PROFILES: [&str; 4] = ["public", "default", "default user", "all users"];
 const SHORTEST: f64 = 10.;
 const WAITING: usize = 16_384;
 const DRAIN: Duration = Duration::from_millis(200);
@@ -44,6 +47,7 @@ pub(crate) enum Moment {
         what: &'static str,
         behind_ms: f32,
         copy_ms: f32,
+        sequence: u64,
     },
     Source {
         id: u32,
@@ -70,19 +74,22 @@ pub(crate) enum Moment {
         late_ms: f32,
         age_ms: f32,
         draw_ms: f32,
+        sequence: u64,
     },
 }
 
 const FRAMES_HEADER: &str = "\
 # ms since the start, then:
-# c,what,ms after Windows composed it,copy ms      a captured frame
+# c,what,ms after Windows composed it,copy ms,seq  a captured frame
 # s,id,kind,motion,dropped before it,pair ms       a frame given to the engine
 # m,before source id,t,ms to make,ms to spare      an in-between made
 # x,before source id,t                             an in-between asked for and not made
-# p,r|g|f|w,factor,late ms,age ms,draw ms,ms from an earlier present to the screen,way
+# p,r|g|f|w,factor,late ms,age ms,draw ms,ms from an earlier present to the screen,way,seq
 #   shown: r real, g generated, f a real one in place of a late in-between, w one shown before
 #   and turned by the camera warp;
-#   way: 0 through DWM, 1 past it on a hardware plane, 2 past it directly
+#   way: 0 through DWM, 1 past it on a hardware plane, 2 past it directly;
+#   seq: a captured frame's number, counted from 1 among new ones: in a c line the newest new one,
+#   in a p line the one shown or, for a generated frame, the newest when it was made
 ";
 
 const SECONDS_HEADER: &str = "s,captured,new,busy,sources,made,skipped,shown,generated,fallbacks,\
@@ -115,10 +122,13 @@ impl Recorder {
     }
 
     pub(crate) fn note(&self, moment: Moment) {
-        let now = Instant::now();
+        self.note_at(Instant::now(), moment);
+    }
+
+    pub(crate) fn note_at(&self, at: Instant, moment: Moment) {
         let mut waiting = self.waiting.lock().unwrap();
         if waiting.moments.len() < WAITING {
-            waiting.moments.push((now, moment));
+            waiting.moments.push((at, moment));
         } else {
             waiting.lost += 1;
         }
@@ -133,7 +143,7 @@ impl Recorder {
     }
 }
 
-pub(crate) fn write(shared: Arc<Shared>, settings: Value) {
+pub(crate) fn write(shared: Arc<Shared>, engine: String, settings: Value) {
     if shared.recorder().is_none() {
         return;
     }
@@ -142,7 +152,9 @@ pub(crate) fn write(shared: Arc<Shared>, settings: Value) {
         .name("recording".into())
         .spawn(move || {
             let id = shared.id();
-            match Writer::open(&shared, settings).and_then(|mut writer| writer.run(&shared)) {
+            match Writer::open(&shared, &engine, settings)
+                .and_then(|mut writer| writer.run(&shared))
+            {
                 Ok(Some(saved)) => {
                     let name = saved.file_name().unwrap_or_default().to_string_lossy();
                     diagnostics::event("info", "recording.saved", Some(id), name);
@@ -208,6 +220,456 @@ pub(crate) fn reveal(path: &Path) {
     let _ = std::process::Command::new("explorer.exe")
         .raw_arg(format!("/select,\"{}\"", path.display()))
         .spawn();
+}
+
+pub(crate) fn newest_bundle() -> Option<PathBuf> {
+    saved(&crate::preferences::folder().ok()?.join("diagnostics")).pop()
+}
+
+pub(crate) struct BundleInputs {
+    pub(crate) settings: Value,
+    pub(crate) engine: Option<String>,
+    pub(crate) engine_error: Option<String>,
+    pub(crate) gpu: Option<String>,
+}
+
+const BUNDLE_README: &str = "\
+FlyHighScaling diagnostic bundle
+
+Attach this file to an issue on GitHub. Inside:
+
+  manifest.json  this computer's parts, the versions of FlyHighScaling and FlyHigh, the GPU in use,
+                 and what is missing from the bundle and why
+  settings.json  FlyHighScaling's settings: programs by their file name only, no window titles,
+                 monitors only counted
+  logs/          FlyHighScaling's log: this run and the one before it
+  recording/     the newest diagnostics recording, when there is one
+
+No picture, no sound, no keys. A path in a user's folder starts with ~ instead of C:\\Users\\<name>, and
+a folder named like this account is written as ~ in any path; the folder and program names after it
+stay.
+";
+
+pub(crate) fn bundle(inputs: BundleInputs) -> Result<PathBuf> {
+    diagnostics::flush();
+    let made = crate::preferences::folder().and_then(|base| {
+        bundle_in(
+            &base,
+            &inputs,
+            computer::facts(),
+            &computer::local_time(),
+            &std::env::var("USERPROFILE").unwrap_or_default(),
+        )
+    });
+    match &made {
+        Ok(path) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            diagnostics::event("info", "bundle.saved", None, name);
+        }
+        Err(error) => diagnostics::event("warn", "bundle.failed", None, format!("{error:#}")),
+    }
+    made
+}
+
+fn bundle_in(
+    base: &Path,
+    inputs: &BundleInputs,
+    computer: Value,
+    stamp: &str,
+    home: &str,
+) -> Result<PathBuf> {
+    let mut files = vec![("README.txt".to_owned(), BUNDLE_README.as_bytes().to_vec())];
+    let mut notes = Vec::new();
+    let settings = serde_json::to_string_pretty(&sanitized_settings(&inputs.settings))?;
+    files.push(("settings.json".into(), redact(&settings, home).into_bytes()));
+
+    let log: String = ["previous.jsonl", "flyhighscaling.jsonl"]
+        .iter()
+        .filter_map(|name| fs::read(base.join("logs").join(name)).ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .collect();
+    if log.is_empty() {
+        notes.push("No log yet.".to_owned());
+    } else {
+        let log = redact(recent_runs(&log), home);
+        files.push(("logs/flyhighscaling.jsonl".into(), log.into_bytes()));
+    }
+
+    let recordings = base.join("recordings");
+    let mut writing: Vec<String> = fs::read_dir(&recordings)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.path().is_dir() && entry.path().extension().is_some_and(|end| end == OPEN)
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    writing.sort();
+    for name in writing {
+        notes.push(format!(
+            "{name} was still being written and is not in here: stop the session, then make the \
+             bundle again."
+        ));
+    }
+    match saved(&recordings).pop() {
+        Some(path) => {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            match redacted_recording(&path, home) {
+                Ok(bytes) => files.push((format!("recording/{name}"), bytes)),
+                Err(error) => notes.push(format!("{name} could not be read: {error:#}")),
+            }
+        }
+        None => notes.push(
+            "No diagnostics recording: turn on Record diagnostics, play until it lags, stop the \
+             session, then make the bundle again."
+                .to_owned(),
+        ),
+    }
+
+    let manifest = json!({
+        "version": 1,
+        "created": stamp,
+        "app": env!("CARGO_PKG_VERSION"),
+        "engine": {
+            "wanted": crate::framegen::FLYHIGH_VERSION,
+            "found": inputs.engine,
+            "error": inputs.engine_error,
+        },
+        "gpu": inputs.gpu,
+        "computer": computer,
+        "notes": notes,
+    });
+    let manifest = redact(&serde_json::to_string_pretty(&manifest)?, home);
+    files.insert(1, ("manifest.json".into(), manifest.into_bytes()));
+
+    let folder = base.join("diagnostics");
+    fs::create_dir_all(&folder)?;
+    let stem = format!("FlyHighScaling_diagnostics_{stamp}");
+    let into = (1..)
+        .map(|count| match count {
+            1 => folder.join(format!("{stem}.zip")),
+            count => folder.join(format!("{stem}_{count}.zip")),
+        })
+        .find(|path| !path.exists())
+        .context("no free name")?;
+    let partial = into.with_extension("part");
+    let written = zipped(&partial, &files).and_then(|()| Ok(fs::rename(&partial, &into)?));
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written?;
+    let mut old = saved(&folder);
+    old.truncate(old.len().saturating_sub(BUNDLES));
+    for old in old {
+        let _ = fs::remove_file(old);
+    }
+    Ok(into)
+}
+
+fn zipped(path: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
+    let mut archive = zip::ZipWriter::new(BufWriter::new(File::create(path)?));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in files {
+        archive.start_file(name.as_str(), options)?;
+        archive.write_all(bytes)?;
+    }
+    archive.finish()?.flush()?;
+    Ok(())
+}
+
+fn redacted_recording(path: &Path, home: &str) -> Result<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(File::open(path)?)?;
+    let mut copy = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name().to_owned();
+        let text = name == "session.json" || name == "log.jsonl";
+        let numbers =
+            name == "seconds.csv" || (name.starts_with("frames-") && name.ends_with(".csv"));
+        if !text && !numbers {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        if text {
+            bytes = redact(&String::from_utf8_lossy(&bytes), home).into_bytes();
+        }
+        copy.start_file(name, options)?;
+        copy.write_all(&bytes)?;
+    }
+    Ok(copy.finish()?.into_inner())
+}
+
+fn sanitized_settings(settings: &Value) -> Value {
+    let mut settings = settings.clone();
+    if let Some(monitors) = settings.get_mut("monitors") {
+        *monitors = Value::from(monitors.as_array().map_or(0, Vec::len));
+    }
+    if let Some(rates) = settings.get_mut("rates").and_then(Value::as_object_mut) {
+        let mut monitors: Vec<String> = rates
+            .keys()
+            .filter(|key| key.starts_with("monitor:"))
+            .cloned()
+            .collect();
+        monitors.sort();
+        for (index, key) in monitors.into_iter().enumerate() {
+            if let Some(rate) = rates.remove(&key) {
+                rates.insert(format!("monitor {}", index + 1), rate);
+            }
+        }
+    }
+    if let Some(matching) = settings.get_mut("matching").and_then(Value::as_object_mut) {
+        for rule in matching.values_mut().filter_map(Value::as_object_mut) {
+            rule.remove("title");
+        }
+    }
+    file_names(&settings)
+}
+
+fn file_names(value: &Value) -> Value {
+    let name = |text: &str| -> String {
+        text.rsplit(['\\', '/'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(text)
+            .to_owned()
+    };
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (name(key), file_names(value)))
+                .collect(),
+        ),
+        Value::Array(items) => {
+            let mut kept = Vec::new();
+            for item in items.iter().map(file_names) {
+                if !item.is_string() || !kept.contains(&item) {
+                    kept.push(item);
+                }
+            }
+            Value::Array(kept)
+        }
+        Value::String(text) => Value::String(name(text)),
+        other => other.clone(),
+    }
+}
+
+fn recent_runs(log: &str) -> &str {
+    let starts: Vec<usize> = log
+        .match_indices("\"event\":\"app.started\"")
+        .map(|(at, _)| log[..at].rfind('\n').map_or(0, |line| line + 1))
+        .collect();
+    if let Some(&from) = starts.get(starts.len().saturating_sub(2)) {
+        return &log[from..];
+    }
+    let mut from = log.len().saturating_sub(LOG_TAIL);
+    while !log.is_char_boundary(from) {
+        from += 1;
+    }
+    if from > 0 && !log[..from].ends_with('\n') {
+        match log[from..].find('\n') {
+            Some(end) if from + end + 1 < log.len() => from += end + 1,
+            _ => {}
+        }
+    }
+    &log[from..]
+}
+
+fn redact(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches(separator);
+    let text = if home.contains(separator) {
+        replaced(text, |text, at, _| Some((at, home_at(text, at, home)?)))
+    } else {
+        text.to_owned()
+    };
+    let text = replaced(&text, profile_at);
+    match home.rsplit(separator).next() {
+        Some(account) if home.contains(separator) && !account.ends_with(':') => {
+            replaced(&text, |text, at, _| {
+                Some((at, account_at(text, at, account)?))
+            })
+        }
+        _ => text,
+    }
+}
+
+fn replaced(text: &str, found: impl Fn(&str, usize, usize) -> Option<(usize, usize)>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut done, mut at) = (0, 0);
+    while let Some(next) = text[at..].chars().next() {
+        match found(text, at, done) {
+            Some((start, end)) => {
+                out.push_str(&text[done..start]);
+                out.push('~');
+                (done, at) = (end, end);
+            }
+            None => at += next.len_utf8(),
+        }
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+fn separator(c: char) -> bool {
+    c == '\\' || c == '/'
+}
+
+// Windows allows none of these in a user name, so an account's folder name ends at one.
+fn ends_name(c: char) -> bool {
+    separator(c) || c.is_control() || "\"[]:;|=,+*?<>".contains(c)
+}
+
+fn opens_path(before: Option<char>) -> bool {
+    before.is_none_or(|c| {
+        !c.is_alphanumeric() && !separator(c) && !matches!(c, '.' | '_' | '-' | '~' | '$' | '%')
+    })
+}
+
+fn name_end(text: &str, from: usize) -> usize {
+    text[from..]
+        .find(ends_name)
+        .map_or(text.len(), |end| from + end)
+}
+
+fn past_separators(text: &str, from: usize) -> usize {
+    let mut at = from;
+    loop {
+        let rest = &text[at..];
+        if rest.starts_with(separator)
+            || (at > from && rest.starts_with('.') && rest[1..].starts_with(separator))
+        {
+            at += 1;
+        } else {
+            return at;
+        }
+    }
+}
+
+fn starts_with_ci(text: &str, word: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    for wanted in word.chars() {
+        let (_, found) = chars.next()?;
+        if !found.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(chars.next().map_or(text.len(), |(end, _)| end))
+}
+
+// A space ends the name too, unless the words after it run on to a separator: then they belong
+// to a longer folder name.
+fn account_ends(text: &str, start: usize, end: usize) -> bool {
+    match text[end..].chars().next() {
+        None => true,
+        Some(next) if next.is_whitespace() => !text[name_end(text, start)..].starts_with(separator),
+        Some(next) => ends_name(next) || next == '\'',
+    }
+}
+
+fn home_at(text: &str, at: usize, home: &str) -> Option<usize> {
+    let parts = home.trim_start_matches(separator);
+    let lead = home.len() - parts.len();
+    let mut end = at;
+    if lead > 0 {
+        end = past_separators(text, at);
+        if end - at < lead {
+            return None;
+        }
+    }
+    let mut parts = parts
+        .split(separator)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .peekable();
+    let mut start = end;
+    while let Some(part) = parts.next() {
+        start = end;
+        end += starts_with_ci(&text[end..], part)?;
+        if parts.peek().is_some() {
+            let next = past_separators(text, end);
+            if next == end {
+                return None;
+            }
+            end = next;
+        }
+    }
+    let before = text[..at].chars().next_back();
+    (!before.is_some_and(char::is_alphanumeric) && account_ends(text, start, end)).then_some(end)
+}
+
+fn profile_at(text: &str, at: usize, done: usize) -> Option<(usize, usize)> {
+    let users = at + starts_with_ci(&text[at..], "users")?;
+    let starts = match text[..at].chars().next_back() {
+        Some(before) if separator(before) => true,
+        // After a word, as in "All Users", it ends a folder's name.
+        Some(before) if before.is_whitespace() => {
+            !text[..at].trim_end().ends_with(char::is_alphanumeric)
+        }
+        before => opens_path(before),
+    };
+    if !starts {
+        return None;
+    }
+    let start = past_separators(text, users);
+    if start == users {
+        return None;
+    }
+    let run = &text[start..name_end(text, start)];
+    let account = run.trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '\'');
+    if account.is_empty() || SHARED_PROFILES.contains(&account.to_lowercase().as_str()) {
+        return None;
+    }
+    Some((profile_root(text, at, done), start + account.len()))
+}
+
+fn profile_root(text: &str, users: usize, done: usize) -> usize {
+    let bytes = text.as_bytes();
+    let in_name = |byte: u8| {
+        !byte.is_ascii() || (!byte.is_ascii_whitespace() && !ends_name(char::from(byte)))
+    };
+    let back = |mut at: usize, over: &dyn Fn(u8) -> bool| {
+        while at > done && over(bytes[at - 1]) {
+            at -= 1;
+        }
+        at
+    };
+    let slash = |byte: u8| separator(char::from(byte));
+    let root = back(users, &slash);
+    if root == users {
+        return users;
+    }
+    if root >= done + 2
+        && bytes[root - 1] == b':'
+        && bytes[root - 2].is_ascii_alphabetic()
+        && opens_path(text[..root - 2].chars().next_back())
+    {
+        return root - 2;
+    }
+    let share = back(root, &in_name);
+    let host_end = back(share, &slash);
+    let host = back(host_end, &in_name);
+    let lead = back(host, &slash);
+    if share < root
+        && host_end < share
+        && host < host_end
+        && host - lead >= 2
+        && opens_path(text[..lead].chars().next_back())
+    {
+        return lead;
+    }
+    users
+}
+
+fn account_at(text: &str, at: usize, account: &str) -> Option<usize> {
+    let end = at + starts_with_ci(&text[at..], account)?;
+    let before = text[..at].chars().next_back();
+    let component =
+        before.is_some_and(separator) || (opens_path(before) && text[end..].starts_with(separator));
+    (component && account_ends(text, at, end)).then_some(end)
 }
 
 fn folder() -> Result<PathBuf> {
@@ -313,6 +775,7 @@ impl Second {
                 what,
                 behind_ms,
                 copy_ms,
+                sequence,
             } => {
                 self.captured += 1;
                 self.busy += u32::from(what == "busy");
@@ -321,7 +784,7 @@ impl Second {
                     self.longest_new = self.longest_new.max(since(last.new, at));
                     last.new = Some(at);
                 }
-                writeln!(line, "c,{what},{behind_ms:.1},{copy_ms:.2}")
+                writeln!(line, "c,{what},{behind_ms:.1},{copy_ms:.2},{sequence}")
             }
             Moment::Source {
                 id,
@@ -358,6 +821,7 @@ impl Second {
                 late_ms,
                 age_ms,
                 draw_ms,
+                sequence,
             } => {
                 self.shown += 1;
                 self.generated += u32::from(generated);
@@ -373,7 +837,7 @@ impl Second {
                 };
                 writeln!(
                     line,
-                    "p,{kind},{factor},{late_ms:.1},{age_ms:.1},{draw_ms:.2},{:.1},{}",
+                    "p,{kind},{factor},{late_ms:.1},{age_ms:.1},{draw_ms:.2},{:.1},{},{sequence}",
                     last.lag_ms,
                     way_number(last.way)
                 )
@@ -390,19 +854,19 @@ struct Writer {
 }
 
 impl Writer {
-    fn open(shared: &Shared, settings: Value) -> Result<Self> {
+    fn open(shared: &Shared, engine: &str, settings: Value) -> Result<Self> {
         let target = shared.target().context("no source")?;
         let name = computer::application(target);
-        let open = folder()?.join(format!(
-            "FlyHighScaling_{}_{}.{OPEN}",
+        let stem = format!(
+            "FlyHighScaling_{}_{}",
             name.trim_end_matches(".exe"),
             computer::local_time()
-        ));
-        fs::create_dir_all(&open)?;
+        );
+        let open = fresh_folder(&folder()?, &stem)?;
         let facts = json!({
-            "version": 1,
+            "version": 2,
             "app": env!("CARGO_PKG_VERSION"),
-            "engine": crate::framegen::FLYHIGH_VERSION,
+            "engine": engine,
             "session": shared.id(),
             "started_unix_ms": SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -513,6 +977,27 @@ impl Writer {
     }
 }
 
+fn fresh_folder(folder: &Path, stem: &str) -> Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    let mut count = 1;
+    loop {
+        let open = match count {
+            1 => folder.join(format!("{stem}.{OPEN}")),
+            count => folder.join(format!("{stem}_{count}.{OPEN}")),
+        };
+        if !open.with_extension("zip").exists() {
+            match fs::create_dir(&open) {
+                Ok(()) => return Ok(open),
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error.into());
+                }
+                Err(_) => {}
+            }
+        }
+        count += 1;
+    }
+}
+
 fn pack(open: &Path, keep: bool) -> Result<Option<PathBuf>> {
     let facts: Option<Value> = fs::read(open.join("session.json"))
         .ok()
@@ -552,6 +1037,7 @@ fn log(facts: &Value) -> String {
     let Ok(folder) = crate::preferences::folder() else {
         return String::new();
     };
+    diagnostics::flush();
     let lines: String = ["previous.jsonl", "flyhighscaling.jsonl"]
         .iter()
         .filter_map(|name| fs::read_to_string(folder.join("logs").join(name)).ok())
@@ -565,7 +1051,6 @@ fn log(facts: &Value) -> String {
 }
 
 fn session_lines(log: &str, session: u64, started: u64, home: &str) -> String {
-    let home = home.replace('\\', "\\\\");
     let mut lines = String::new();
     for line in log.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -578,11 +1063,7 @@ fn session_lines(log: &str, session: u64, started: u64, home: &str) -> String {
             lines.clear();
         }
         if entry["session"].is_null() || entry["session"] == session {
-            if home.is_empty() {
-                lines += line;
-            } else {
-                lines += &line.replace(&home, "~");
-            }
+            lines += &redact(line, home);
             lines.push('\n');
         }
     }

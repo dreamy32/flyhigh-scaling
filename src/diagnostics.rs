@@ -3,14 +3,19 @@ use std::{
     io::{self, Write},
     sync::{
         OnceLock,
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Sender, SyncSender, channel, sync_channel},
     },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const LIMIT: u64 = 1024 * 1024;
-static LOG: OnceLock<SyncSender<String>> = OnceLock::new();
+static LOG: OnceLock<SyncSender<Entry>> = OnceLock::new();
+
+enum Entry {
+    Line(String),
+    Flush(Sender<()>),
+}
 
 pub(crate) fn init() {
     let Ok(folder) = crate::preferences::folder().map(|folder| folder.join("logs")) else {
@@ -24,12 +29,19 @@ pub(crate) fn init() {
         return;
     };
     let mut bytes = file.metadata().map_or(0, |info| info.len());
-    let (sender, receiver) = sync_channel::<String>(128);
+    let (sender, receiver) = sync_channel::<Entry>(128);
     let worker =
         thread::Builder::new()
             .name("diagnostics".into())
             .spawn(move || -> io::Result<()> {
-                while let Ok(line) = receiver.recv() {
+                while let Ok(entry) = receiver.recv() {
+                    let line = match entry {
+                        Entry::Line(line) => line,
+                        Entry::Flush(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
                     if bytes.saturating_add(line.len() as u64) > LIMIT {
                         drop(file);
                         fs::copy(&path, path.with_file_name("previous.jsonl"))?;
@@ -66,5 +78,21 @@ pub(crate) fn event(level: &str, name: &str, session: Option<u64>, detail: impl 
     })
     .to_string()
         + "\n";
-    let _ = log.try_send(line);
+    let _ = log.try_send(Entry::Line(line));
+}
+
+pub(crate) fn reveal() {
+    if let Ok(folder) = crate::preferences::folder() {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(folder.join("logs"))
+            .spawn();
+    }
+}
+
+pub(crate) fn flush() {
+    let Some(log) = LOG.get() else { return };
+    let (done, flushed) = channel();
+    if log.send(Entry::Flush(done)).is_ok() {
+        let _ = flushed.recv();
+    }
 }

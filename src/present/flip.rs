@@ -35,6 +35,7 @@ pub(super) struct Flip {
     opened: Option<HashMap<u64, ID3D11Texture2D>>,
     recent: VecDeque<Picture>,
     presents: VecDeque<(u32, std::time::Instant)>,
+    lag_told: Option<u32>,
     overlay: Option<(std::sync::Arc<super::overlay::Image>, u64)>,
     painter: Option<super::overlay::Painter>,
     overlay_failed: bool,
@@ -57,6 +58,7 @@ impl Flip {
                 opened: Some(HashMap::new()),
                 recent: VecDeque::new(),
                 presents: VecDeque::new(),
+                lag_told: None,
                 overlay: None,
                 painter: None,
                 overlay_failed: false,
@@ -73,17 +75,26 @@ impl Flip {
         self.tearing
     }
 
-    pub(super) fn display_lag(&self) -> Option<std::time::Duration> {
+    pub(super) fn display_lag(&mut self) -> Option<std::time::Duration> {
         let (swapchain, _) = self.swapchain.as_ref()?;
         let mut stats = DXGI_FRAME_STATISTICS::default();
         unsafe { swapchain.GetFrameStatistics(&mut stats) }.ok()?;
+        if self.lag_told == Some(stats.PresentCount) {
+            return None;
+        }
         let presented = self
             .presents
             .iter()
             .find(|(count, _)| *count == stats.PresentCount)?
             .1;
         let shown = instant_from_qpc(stats.SyncQPCTime)?;
+        self.lag_told = Some(stats.PresentCount);
         Some(shown.saturating_duration_since(presented))
+    }
+
+    fn forget_presents(&mut self) {
+        self.presents.clear();
+        self.lag_told = None;
     }
 
     pub(super) fn presentation_mode(&self) -> Option<i32> {
@@ -154,6 +165,7 @@ impl Flip {
                         flags,
                     )?;
                     self.swapchain = Some((swapchain.clone(), size));
+                    self.forget_presents();
                 }
                 Some(_) => {}
                 None => {
@@ -181,6 +193,7 @@ impl Flip {
                         .factory
                         .MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
                     self.swapchain = Some((swapchain, size));
+                    self.forget_presents();
                 }
             }
             let swapchain = self.swapchain.as_ref().unwrap().0.clone();
@@ -288,15 +301,13 @@ fn allows_tearing(factory: &IDXGIFactory2) -> bool {
 }
 
 fn instant_from_qpc(counter: i64) -> Option<std::time::Instant> {
-    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    use windows::Win32::System::Performance::QueryPerformanceCounter;
     let now = std::time::Instant::now();
-    let (mut current, mut frequency) = (0_i64, 0_i64);
-    unsafe {
-        QueryPerformanceCounter(&mut current).ok()?;
-        QueryPerformanceFrequency(&mut frequency).ok()?;
-    }
+    let frequency = crate::capture::qpc_frequency()?;
+    let mut current = 0_i64;
+    unsafe { QueryPerformanceCounter(&mut current) }.ok()?;
     let ago = current.checked_sub(counter)?;
-    if frequency <= 0 || !(0..=frequency).contains(&ago) {
+    if !(0..=frequency).contains(&ago) {
         return None;
     }
     now.checked_sub(std::time::Duration::from_nanos(

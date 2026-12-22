@@ -10,6 +10,7 @@ use windows::{
     core::{PCSTR, s},
 };
 
+#[derive(Clone, PartialEq)]
 pub(super) struct Image {
     pub(super) pixels: Vec<u8>,
     pub(super) width: u32,

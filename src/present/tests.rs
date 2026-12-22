@@ -640,3 +640,18 @@ fn displays_hardware_composition() {
         }
     }
 }
+
+#[test]
+fn one_odd_presentation_mode_keeps_the_present_path() {
+    let mut composition = PastComposition::default();
+    assert!(!composition.sample(Some(1)));
+    assert!(!composition.sample(Some(2)));
+    assert!(composition.sample(Some(1)));
+    assert!(composition.sample(Some(0)));
+    assert!(composition.sample(Some(2)));
+    assert!(composition.sample(Some(0)));
+    assert!(composition.sample(None));
+    assert!(!composition.sample(Some(3)));
+    assert!(!composition.sample(Some(1)));
+    assert!(!composition.sample(Some(0)));
+}

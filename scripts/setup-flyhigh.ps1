@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $root 'runtime'
 $destination = Join-Path $runtime 'flyhigh'
-$version = '0.24.0'
+$version = '0.26.0'
 $marker = Join-Path $destination 'flyhighscaling-version.txt'
 if ((Test-Path -LiteralPath $marker) -and (Get-Content -LiteralPath $marker -Raw).Trim() -eq $version) {
     Write-Output "FlyHigh $version is already installed in $destination"
@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 try {
     $download = Join-Path $work $archive
     Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/getflyhigh/flyhigh-engine/releases/download/v$version/$archive" -OutFile $download
-    $expected = '916D7ADDD4F1CA761B7B94FA2D6E3257B9E0427AE26902B58E42BD660763594D'
+    $expected = '29AED0D93D928F75CCE78EDF98135892A1E291E224E3DCCC47291F12F2442B05'
     if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $expected) {
         throw 'FlyHigh release archive SHA-256 does not match the pinned build.'
     }

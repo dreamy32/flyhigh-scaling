@@ -11,6 +11,24 @@ impl GenerateInMemory for Stream {
     }
 }
 
+trait ClassifyNow {
+    fn classify(&mut self, previous: u32, slot: u32) -> Result<Option<Classification>>;
+}
+
+impl ClassifyNow for Stream {
+    fn classify(&mut self, previous: u32, slot: u32) -> Result<Option<Classification>> {
+        if !self.classify_begin(previous, slot)? {
+            return Ok(None);
+        }
+        loop {
+            if let Some(class) = self.classified()? {
+                return Ok(Some(class));
+            }
+            std::thread::yield_now();
+        }
+    }
+}
+
 #[test]
 fn the_bundled_engine_is_the_one_the_tests_pin() {
     let script = include_str!("../../scripts/setup-flyhigh.ps1");
@@ -23,7 +41,7 @@ fn the_bundled_engine_is_the_one_the_tests_pin() {
 #[test]
 #[ignore = "loads the FlyHigh runtime from runtime/flyhigh or FLYHIGHSCALING_SMOKE_ENGINE"]
 fn pacer_defaults_cross_the_abi_intact() {
-    let options = runtime().pacer_defaults();
+    let options = runtime().pacer_defaults().unwrap();
     println!("{options:?}");
     assert_eq!(options.max_factor, 8);
     assert_eq!(options.limit_to_display, 1);
@@ -44,7 +62,7 @@ fn pacer_defaults_cross_the_abi_intact() {
 fn pacer_takes_every_output_rate() {
     let runtime = runtime();
     for (mode, factor, target_fps) in [(0, 2, 144.), (1, 4, 144.), (2, 2, 144.), (3, 2, 90.)] {
-        let mut options = runtime.pacer_defaults();
+        let mut options = runtime.pacer_defaults().unwrap();
         options.mode = mode;
         options.factor = factor;
         options.target_fps = target_fps;
@@ -60,7 +78,7 @@ fn pacer_takes_every_output_rate() {
 #[ignore = "requires the extracted FlyHigh release"]
 fn pacer_takes_new_options_while_running() {
     let runtime = runtime();
-    let mut pacer = Pacer::new(runtime.clone(), &runtime.pacer_defaults()).unwrap();
+    let mut pacer = Pacer::new(runtime.clone(), &runtime.pacer_defaults().unwrap()).unwrap();
     pacer.tick(0.0).unwrap();
     let mut options = pacer.options();
     options.mode = 1;
@@ -214,7 +232,7 @@ fn present_moving_bar(content: crate::preferences::Content) -> u32 {
     println!("{}", runtime.info);
     let size = (320, 180);
     let mut stream = Stream::new(runtime.clone(), size, &Default::default(), content).unwrap();
-    let mut options = runtime.pacer_defaults();
+    let mut options = runtime.pacer_defaults().unwrap();
     options.lookahead = u32::from(video);
     let mut pacer = Pacer::new(runtime.clone(), &options).unwrap();
     let frame = |n: u32| {
@@ -525,7 +543,7 @@ fn replayed_trace_presents_every_source() {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let runtime = runtime();
     let recorded = &trace["options"];
-    let mut options = runtime.pacer_defaults();
+    let mut options = runtime.pacer_defaults().unwrap();
     options.mode = 0;
     options.max_factor = recorded["max_factor"].as_u64().unwrap() as u32;
     options.lookahead = u32::from(recorded["lookahead"].as_bool().unwrap());
@@ -1286,7 +1304,7 @@ fn the_crosshair_mask_is_a_small_cross_in_the_middle() {
 fn pacer_takes_factors_up_to_32() {
     let runtime = runtime();
     for factor in [16, 32] {
-        let mut options = runtime.pacer_defaults();
+        let mut options = runtime.pacer_defaults().unwrap();
         options.mode = 1;
         options.factor = factor;
         options.max_factor = factor;
@@ -1360,7 +1378,7 @@ fn streams_dropped_give_their_memory_back() {
                 crate::preferences::Content::Game,
             )
             .unwrap();
-            let _ = stream.warm_up().unwrap();
+            stream.warm_up().unwrap();
             let fresh: Vec<_> = if std::env::var("FLYHIGHSCALING_LEAK_FRESH").as_deref() == Ok("1")
             {
                 (0..8)
@@ -1420,72 +1438,10 @@ fn warm_up_slots_in_video_memory() {
         )
         .unwrap();
         println!("{quality:?} cold: {} MB · {}", memory(), stream.report());
-        let _ = stream.warm_up().unwrap();
+        stream.warm_up().unwrap();
         println!("{quality:?} warm: {} MB · {}", memory(), stream.report());
         drop(stream);
         println!("{quality:?} dropped: {} MB", memory());
-    }
-}
-
-#[test]
-#[ignore = "a measurement; needs a GPU and the FlyHigh runtime"]
-fn classify_costs_this_much() {
-    let runtime = runtime();
-    for size in [(1920_u32, 1080_u32), (960, 540)] {
-        let mut stream = Stream::new(
-            runtime.clone(),
-            size,
-            &Default::default(),
-            crate::preferences::Content::Game,
-        )
-        .unwrap();
-        let frame = |n: u32| {
-            let mut pixels = vec![0_u8; (size.0 * size.1 * 4) as usize];
-            for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (y, x) = (i as u32 / size.0, i as u32 % size.0);
-                let v = if x.abs_diff(100 + n * 17 % (size.0 - 200)) < 30 {
-                    220
-                } else {
-                    40 + ((y / 16 + x / 16) % 2 * 40) as u8
-                };
-                *pixel = [v, v, v, 255];
-            }
-            pixels
-        };
-        let frames: Vec<_> = (0..6).map(frame).collect();
-        let (mut classify, mut push) = (Vec::new(), Vec::new());
-        let mut previous = None;
-        for n in 0..48 {
-            let slot = stream.write_rgba(&frames[n % frames.len()]).unwrap();
-            let Some(previous_slot) = previous else {
-                stream.push(slot, n as f64 * 16.7, false).unwrap();
-                previous = Some(slot);
-                continue;
-            };
-            stream.classify(previous_slot, slot).unwrap();
-            let started = std::time::Instant::now();
-            stream.classify(previous_slot, slot).unwrap();
-            let classified = started.elapsed();
-            let started = std::time::Instant::now();
-            stream.push(slot, n as f64 * 16.7, false).unwrap();
-            if let Some(out) = stream.generate_slot(0.5).unwrap() {
-                stream.read(out).unwrap();
-            }
-            if n >= 8 {
-                classify.push(classified.as_secs_f64() * 1000.);
-                push.push(started.elapsed().as_secs_f64() * 1000.);
-            }
-            previous = Some(slot);
-        }
-        classify.sort_by(f64::total_cmp);
-        push.sort_by(f64::total_cmp);
-        println!(
-            "{} x {}: classify {:.3} ms, pair, in-between and its download {:.3} ms (medians)",
-            size.0,
-            size.1,
-            classify[classify.len() / 2],
-            push[push.len() / 2]
-        );
     }
 }
 
@@ -1513,4 +1469,67 @@ fn k_auto_by_stream() {
             report["k"], report["precise_pair_ms"]
         );
     }
+}
+
+#[test]
+fn auto_adds_the_lighter_model_only_where_the_larger_may_not_fit() {
+    use crate::preferences::{Generation, Model, OutputRate, Quality};
+    let auto = Generation::default();
+    assert_eq!(models((1920, 1080), &auto), [Network::Full, Network::Light]);
+    assert_eq!(models((960, 540), &auto), [Network::Full]);
+    let fast = Generation {
+        quality: Quality::Fast,
+        ..auto
+    };
+    assert_eq!(models((1920, 1080), &fast), [Network::Light]);
+    let chosen = Generation {
+        model: Model::Full,
+        ..auto
+    };
+    assert_eq!(models((3840, 2160), &chosen), [Network::Full]);
+    let warp = Generation {
+        rate: OutputRate::Warp,
+        ..auto
+    };
+    assert_eq!(models((1920, 1080), &warp), [Network::Light]);
+}
+
+#[test]
+fn the_stage_budget_counts_the_frames_the_output_rate_asks_for() {
+    use crate::preferences::{Generation, OutputRate};
+    let pace = |refresh_hz, source_fps| Pace {
+        refresh_hz,
+        source_fps,
+    };
+    let auto = Generation::default();
+    assert_eq!(factor(&auto, pace(240, 60.0)), 4);
+    assert_eq!(factor(&auto, pace(240, 0.0)), 4, "60 fps until measured");
+    assert_eq!(
+        factor(&auto, pace(0, 0.0)),
+        8,
+        "no display rate yet: the ceiling"
+    );
+    assert_eq!(factor(&auto, pace(500, 30.0)), 8, "at most the ceiling");
+    let fixed = Generation {
+        rate: OutputRate::Multiplier,
+        factor: 3,
+        ..auto
+    };
+    assert_eq!(factor(&fixed, pace(240, 60.0)), 3);
+    let fps = Generation {
+        rate: OutputRate::Fps,
+        fps: 144,
+        ..auto
+    };
+    assert_eq!(factor(&fps, pace(240, 48.0)), 3);
+    let display = Generation {
+        rate: OutputRate::Display,
+        ..auto
+    };
+    assert_eq!(factor(&display, pace(165, 60.0)), 3);
+    assert_eq!(
+        factor(&display, pace(0, 60.0)),
+        0,
+        "the engine's own default"
+    );
 }

@@ -6,7 +6,7 @@
 **Smoother games and videos on Windows.<br>New frames between the real ones: a game at 60 fps plays at 120 or 240.**
 
 [![Status: experimental](https://img.shields.io/badge/status-experimental-1c1c1f?style=flat-square&labelColor=57606a)](#download)
-[![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-1c1c1f?style=flat-square&labelColor=57606a)](#download)
+[![Windows 10 2004+ | 11](https://img.shields.io/badge/Windows-10%202004%2B%20%7C%2011-1c1c1f?style=flat-square&labelColor=57606a)](#download)
 [![Built on FlyHigh Engine](https://img.shields.io/badge/built%20on-FlyHigh%20Engine-1c1c1f?style=flat-square&labelColor=57606a&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMi40MiAtNC41Nikgc2NhbGUoMS4wNjk4KSIgZmlsbD0iI0ZGRkZGRiI%2BPHBhdGggZD0iTTkxLjM2IDcuNTFMNi4wMCA4NC4wMEw0OC4wMSA2MS40OFoiLz48cGF0aCBmaWxsLW9wYWNpdHk9Ii40NSIgZD0iTTkyLjY0IDguNDlMNTEuOTkgNjQuNTJMNzAuMDAgOTQuMDBaIi8%2BPC9nPjwvc3ZnPg%3D%3D)](https://github.com/getflyhigh/flyhigh-engine)
 [![Ko-fi](https://img.shields.io/badge/support-ko--fi-1c1c1f?style=flat-square&labelColor=57606a)](https://ko-fi.com/monzikxd)
 

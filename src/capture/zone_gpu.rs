@@ -1,4 +1,4 @@
-use crate::zones::{Observer, SAMPLE_SIZE};
+use crate::zones::{Observer, QUEUED, SAMPLE_SIZE};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
@@ -18,6 +18,8 @@ use windows::{
 };
 
 static SHADER: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+// The samples queued for the observer, the one it reads and the one being read back.
+const READ_BACK: usize = QUEUED + 2;
 
 pub(crate) fn prepare_shader() {
     SHADER.get_or_init(|| {
@@ -65,8 +67,10 @@ pub(super) struct Sampler {
     output: ID3D11Texture2D,
     output_view: ID3D11UnorderedAccessView,
     input_copy: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    input_view: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     free: Vec<ID3D11Texture2D>,
     pending: VecDeque<(ID3D11Texture2D, i64, Instant)>,
+    read: Vec<Arc<[u8]>>,
 }
 
 impl Sampler {
@@ -131,6 +135,8 @@ impl Sampler {
             free,
             pending: VecDeque::new(),
             input_copy,
+            input_view: None,
+            read: Vec::new(),
         }))
     }
 
@@ -158,17 +164,24 @@ impl Sampler {
                 ctx.Unmap(tex, 0);
                 anyhow::bail!("Invalid zone readback pitch");
             }
-            let mut bytes = Arc::<[u8]>::new_uninit_slice(stride * SAMPLE_SIZE.1 as usize);
+            let unused = (self.read.iter_mut()).position(|bytes| Arc::get_mut(bytes).is_some());
+            let mut bytes = match unused {
+                Some(at) => self.read.swap_remove(at),
+                None => vec![0; stride * SAMPLE_SIZE.1 as usize].into(),
+            };
             for (i, row) in Arc::get_mut(&mut bytes)
                 .unwrap()
                 .chunks_exact_mut(stride)
                 .enumerate()
             {
                 let src = mapped.pData.cast::<u8>().add(i * mapped.RowPitch as usize);
-                std::ptr::copy_nonoverlapping(src, row.as_mut_ptr().cast::<u8>(), stride);
+                std::ptr::copy_nonoverlapping(src, row.as_mut_ptr(), stride);
             }
             ctx.Unmap(tex, 0);
-            let result = (bytes.assume_init(), *pts, *captured);
+            if self.read.len() < READ_BACK {
+                self.read.push(bytes.clone());
+            }
+            let result = (bytes, *pts, *captured);
             self.free.push(self.pending.pop_front().unwrap().0);
             Ok(Some(result))
         }
@@ -190,7 +203,10 @@ impl Sampler {
                 ctx.CopyResource(copy, source);
                 srv.clone()
             } else {
-                view(device, source)?
+                if (self.input_view.as_ref()).is_none_or(|(texture, _)| texture != source) {
+                    self.input_view = Some((source.clone(), view(device, source)?));
+                }
+                self.input_view.as_ref().unwrap().1.clone()
             };
             ctx.CSSetShader(&self.shader, None);
             ctx.CSSetShaderResources(0, Some(&[Some(input)]));

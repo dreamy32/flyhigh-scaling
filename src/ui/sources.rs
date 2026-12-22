@@ -11,8 +11,9 @@ use super::{
     kit::{
         Button, CONTROL_HEIGHT, Glyph, Icon, MENU_ITEM_HEIGHT, MENU_ITEM_INSET, ROW_HEIGHT, Row,
         Segmented, Stepper, choice_item, empty_state, group, menu, menu_label, muted, notice, page,
-        pop, slot,
+        pop, slot, tabbable,
     },
+    settings::{GPU_LIMIT_HINT, gpu_limit_stepper},
     theme::{Theme, color, theme},
 };
 use crate::{
@@ -95,7 +96,7 @@ impl Panel {
         self.close_add_dialog();
     }
 
-    fn close_add_dialog(&mut self) {
+    pub(super) fn close_add_dialog(&mut self) {
         self.add_dialog = false;
         self.add_picked.clear();
     }
@@ -116,7 +117,7 @@ impl Panel {
                 let already = added(&source.application);
                 let picked = self.add_picked.contains(&source.target);
                 let target = source.target;
-                div()
+                let row = div()
                     .id(("add-window", index))
                     .h(px(ROW_HEIGHT))
                     .px(px(DIALOG_ROW_INSET))
@@ -152,20 +153,21 @@ impl Panel {
                                     .text_color(color(t.muted))
                                     .child(exe_name(&source.application)),
                             ),
-                    )
-                    .when(already, |row| row.child(chip("Added", &t)))
-                    .when(!already, |row| {
-                        row.cursor_pointer()
-                            .when(picked, |row| row.bg(color(t.hover)))
-                            .hover(move |style| style.bg(color(t.hover)))
-                            .child(pick_mark(picked, &t))
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                if !panel.add_picked.remove(&target) {
-                                    panel.add_picked.insert(target);
-                                }
-                                cx.notify();
-                            }))
-                    })
+                    );
+                if already {
+                    return row.child(chip("Added", &t)).into_any_element();
+                }
+                tabbable(row, &t)
+                    .cursor_pointer()
+                    .when(picked, |row| row.bg(color(t.hover)))
+                    .hover(move |style| style.bg(color(t.hover)))
+                    .child(pick_mark(picked, &t))
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        if !panel.add_picked.remove(&target) {
+                            panel.add_picked.insert(target);
+                        }
+                        cx.notify();
+                    }))
                     .into_any_element()
             })
             .collect();
@@ -393,8 +395,7 @@ impl Panel {
                 let same = wanted.map(|w| discriminant(&w)) == rate.map(|r| discriminant(&r));
                 let path = path.to_owned();
                 items = items.child(
-                    div()
-                        .id(("rate-item", index * 8 + option))
+                    tabbable(div().id(("rate-item", index * 8 + option)), &t)
                         .h(px(MENU_ITEM_HEIGHT))
                         .px(px(MENU_ITEM_INSET))
                         .flex()
@@ -492,7 +493,7 @@ impl Panel {
             }))
     }
 
-    fn close_app_dialog(&mut self) {
+    pub(super) fn close_app_dialog(&mut self) {
         self.app_dialog = None;
         self.app_dialog_menu = None;
         self.app_menu = None;
@@ -580,7 +581,7 @@ impl Panel {
                 )
                 .badge("Experimental"),
             );
-            if effective.camera_warp {
+            if effective.camera_warp || effective.warp_only() {
                 game.push(self.own_row(
                     "app-fov",
                     "Game field of view",
@@ -590,6 +591,8 @@ impl Panel {
                     |own, value| own.warp_fov = value,
                     cx,
                 ));
+            }
+            if effective.camera_warp {
                 game.push(self.own_row(
                     "app-mouse-path",
                     "New frames follow the mouse",
@@ -799,33 +802,18 @@ impl Panel {
     }
 
     fn gpu_limit_row(&self, limit: u32, settings: u32, cx: &mut Context<Self>) -> Row {
-        let step = |next: Option<u32>| {
-            next.map(|next| {
-                cx.listener(move |panel: &mut Panel, _: &ClickEvent, _, cx| {
-                    panel.set_own(
-                        |own, value| own.gpu_limit = value,
-                        (next != settings).then_some(next),
-                    );
-                    cx.notify();
-                })
+        let step = |next: u32| {
+            cx.listener(move |panel: &mut Panel, _: &ClickEvent, _, cx| {
+                panel.set_own(
+                    |own, value| own.gpu_limit = value,
+                    (next != settings).then_some(next),
+                );
+                cx.notify();
             })
         };
-        let (down, up) = match limit {
-            0 => (Some(90), None),
-            90 => (Some(85), Some(0)),
-            limit => ((limit > 10).then(|| limit - 5), Some(limit + 5)),
-        };
-        let label = match limit {
-            0 => "Auto".to_owned(),
-            limit => format!("{limit}%"),
-        };
         Row::new("app-gpu-limit", "GPU limit")
-            .hint("The most of the GPU's time frame generation takes, 10 to 90%; the game and the rest of the computer keep the remainder. Fewer frames are generated, and below 36% each takes less work, rather than more time taken.\nAuto: FlyHigh's own, 90%.")
-            .end(
-                Stepper::new("app-gpu-limit-step", label)
-                    .down(step(down))
-                    .up(step(up)),
-            )
+            .hint(GPU_LIMIT_HINT)
+            .end(gpu_limit_stepper("app-gpu-limit-step", limit, step))
     }
 
     fn set_own<T>(&mut self, set: fn(&mut AppSettings, Option<T>), value: Option<T>) {

@@ -2,7 +2,8 @@
 
 [FlyHigh Scaling](../README.md) / [Settings](settings.md) / **Diagnostics** / [How it works](how-it-works.md)
 
-If a game stutters or something looks wrong, these two tools show why.
+If a game stutters or something looks wrong, these tools show why. The recording, the bundle and the log folder are in
+**Settings → Diagnostics**.
 
 ## Debug overlay
 
@@ -26,15 +27,15 @@ Under the rows are the last ~100 frame times: grey for normal frames, red for hi
 
 ## Record a session
 
-**Record diagnostics** (**Settings → Output**, off by default) records how a game session went. Turn it on, play, then
-stop the session. **Last recording → Show in folder** opens the zip (up to 10 MB), ready to attach to a bug report.
+**Record diagnostics** (off by default) records how a game session went. Turn it on, play, then stop the session.
+**Last recording → Show in folder** opens the zip (up to 10 MB), ready to attach to a bug report.
 
 | File | Contents |
 |---|---|
 | `session.json` | GPU and driver, CPU, memory, monitors, the Windows settings that affect output (GPU scheduling, MPO, windowed-game optimisations), generation settings |
 | `seconds.csv` | The whole session second by second: frames, longest pauses, GPU and CPU load, video memory, free memory, whether the game was in front |
-| `frames-*.csv` | The last ~15 minutes frame by frame: when each frame came from the game, how long it took, when and how it went to the screen |
-| `log.jsonl` | This session's log, without the account name |
+| `frames-*.csv` | The last ~15 minutes frame by frame: when each frame came from the game, how long it took, when and how it went to the screen; captured and shown frames carry the captured frame's number |
+| `log.jsonl` | This session's log, with a path in a user's folder starting with `~`; it names the programs whose windows covered the game |
 
 No picture, sound or key presses are recorded. The last 10 recordings are kept in
 `%LOCALAPPDATA%\FlyHighScaling\recordings`. If the app crashed, the recording is packed on the next start.
@@ -47,6 +48,21 @@ python scripts/read-recording.py FlyHighScaling_game_2026-12-17_14-32-05.zip
 
 It prints a summary: the computer, fps and delay, and every hitch with its likely cause.
 
+## Diagnostic bundle
+
+**Diagnostic bundle → Make** packs one zip to attach to an issue; **Report an issue** opens a new one on GitHub.
+
+| File | Contents |
+|---|---|
+| `manifest.json` | This computer's parts, the versions of FlyHighScaling and FlyHigh, the GPU in use, and what is missing from the bundle and why |
+| `settings.json` | The settings: programs by their file name only, no window titles, monitors only counted |
+| `logs/flyhighscaling.jsonl` | The log of this run and the one before it |
+| `recording/` | The newest diagnostics recording, when there is one |
+
+No picture, sound or key presses. A path in a user's folder starts with `~` instead of `C:\Users\<name>`, and a folder
+named like this account is written as `~` in any path; the folder and program names after it stay. A recording still
+being written is left out: stop the session first. The last 5 bundles are kept.
+
 ## Where the app keeps its files
 
 In `%LOCALAPPDATA%\FlyHighScaling`:
@@ -54,7 +70,7 @@ In `%LOCALAPPDATA%\FlyHighScaling`:
 | Path | Contents |
 |---|---|
 | `settings.json` | Settings |
-| `logs\flyhighscaling.jsonl` | Log, rotated at 1 MiB to `previous.jsonl` |
-| `gpu-costs.json` | This GPU's measured generation cost |
+| `logs\flyhighscaling.jsonl` | Log, rotated at 1 MiB to `previous.jsonl`; **Logs → Open folder** opens it |
 | `recordings` | The last 10 diagnostics recordings |
-| `tune` | FlyHigh's auto-tuning results |
+| `diagnostics` | The last 5 diagnostic bundles |
+| `tune` | FlyHigh's auto-tuning results and the generation costs it measured on this GPU |

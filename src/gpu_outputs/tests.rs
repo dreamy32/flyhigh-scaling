@@ -174,3 +174,39 @@ fn in_betweens_have_no_black_patches() {
     }
     assert!(failed.is_empty(), "{failed:?}");
 }
+
+#[test]
+fn a_wake_before_the_mark_is_not_taken_for_its_completion() {
+    use std::cell::Cell;
+    let completed = Cell::new(0_u64);
+    let wakes = Cell::new(0);
+    let done = wait_until(
+        Duration::from_millis(500),
+        || completed.get() >= 3,
+        |_| {
+            wakes.set(wakes.get() + 1);
+            completed.set(completed.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(done);
+    assert_eq!(wakes.get(), 3);
+
+    let started = Instant::now();
+    let done = wait_until(
+        Duration::from_millis(20),
+        || false,
+        |left| {
+            std::thread::sleep(left.min(Duration::from_millis(2)));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!done);
+    assert!(started.elapsed() >= Duration::from_millis(20));
+
+    let done = wait_until(Duration::ZERO, || true, |_| unreachable!()).unwrap();
+    assert!(done);
+    assert!(wait_until(Duration::from_secs(1), || false, |_| bail!("no fence")).is_err());
+}

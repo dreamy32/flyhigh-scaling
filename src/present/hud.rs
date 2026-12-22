@@ -498,6 +498,8 @@ pub(super) struct Painter {
 
 const SMOOTH: Duration = Duration::from_millis(33);
 const AT_REST: Duration = Duration::from_millis(330);
+// Dropping the painter joins its thread on the present thread.
+const STOP_CHECK: Duration = Duration::from_millis(10);
 
 impl Painter {
     pub(super) fn start(shared: Arc<Shared>) -> Self {
@@ -512,6 +514,7 @@ impl Painter {
                     let mut readout = Readout::default();
                     let mut shading = Shade::default();
                     let mut failed = false;
+                    let mut published = None;
                     while !stop.load(Ordering::Acquire) {
                         let started = Instant::now();
                         let current = *scene.lock().unwrap();
@@ -535,7 +538,11 @@ impl Painter {
                                 every = SMOOTH;
                             }
                             match frame_image(hud, &layout, scene.frame) {
-                                Ok(painted) => *image.lock().unwrap() = Some(painted),
+                                Ok(painted) if published.as_ref() == Some(&painted) => {}
+                                Ok(painted) => {
+                                    published = Some(painted.clone());
+                                    *image.lock().unwrap() = Some(painted);
+                                }
                                 Err(error) => {
                                     shared.log(
                                         "warn",
@@ -546,7 +553,14 @@ impl Painter {
                                 }
                             }
                         }
-                        thread::sleep(every.saturating_sub(started.elapsed()));
+                        let until = started + every;
+                        while !stop.load(Ordering::Acquire) {
+                            let left = until.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            thread::sleep(left.min(STOP_CHECK));
+                        }
                     }
                 })
                 .ok()

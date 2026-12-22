@@ -26,14 +26,14 @@ use crate::{
 };
 
 pub(crate) fn runtime() -> Arc<Runtime> {
-    Runtime::shared(&engine().root.canonicalize().unwrap()).unwrap()
+    Runtime::shared(&engine().root.canonicalize().unwrap(), None).unwrap()
 }
 
 pub(crate) fn engine() -> crate::framegen::EngineInstallation {
     let root = std::env::var_os("FLYHIGHSCALING_SMOKE_ENGINE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/flyhigh"));
-    crate::framegen::EngineInstallation::inspect(&root, crate::framegen::FLYHIGH_VERSION).unwrap()
+    crate::framegen::EngineInstallation::inspect(&root).unwrap()
 }
 
 pub(crate) struct Gpu {

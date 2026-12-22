@@ -261,10 +261,22 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
+                    // FLYHIGHSCALING PATCH: upstream invalidates every window on every vblank,
+                    // hidden and minimized ones too, so an app in the tray woke at the display's
+                    // rate for nothing. With no window on screen it looks again in a quarter
+                    // second.
+                    let mut shown = false;
                     for hwnd in all_windows.read().iter() {
+                        let hwnd = hwnd.as_raw();
                         unsafe {
-                            let _ = RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
+                            if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                                shown = true;
+                                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE);
+                            }
                         }
+                    }
+                    if !shown {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                 }
             })

@@ -74,10 +74,12 @@ pub(crate) fn listen() -> Result<()> {
 
 pub(crate) fn since(after: u64) -> (Vec<Motion>, u64) {
     let hub = HUB.lock().unwrap();
+    let first = hub
+        .events
+        .partition_point(|(sequence, _)| *sequence <= after);
     let motion = hub
         .events
-        .iter()
-        .filter(|(sequence, _)| *sequence > after)
+        .range(first..)
         .map(|(_, motion)| *motion)
         .collect();
     (motion, hub.next - 1)
