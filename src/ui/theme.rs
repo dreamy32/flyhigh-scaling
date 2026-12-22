@@ -34,6 +34,7 @@ pub(crate) struct Theme {
     pub accent_hover: u32,
     pub on_accent: u32,
     pub error: u32,
+    pub warning: u32,
     pub mark: u32,
     pub scrim: u32,
 }
@@ -69,6 +70,7 @@ impl Theme {
                 accent_hover: 0xdcdde0,
                 on_accent: 0x0b0c10,
                 error: 0xffffff,
+                warning: 0xffc53d,
                 mark: 0xffffff,
                 scrim: 0x000000b8,
             }
@@ -91,6 +93,7 @@ impl Theme {
                 accent_hover: 0x2a2b31,
                 on_accent: 0xffffff,
                 error: 0x0b0c10,
+                warning: 0x8f5a00,
                 mark: 0x8a92a3,
                 scrim: 0x0b0c1066,
             }

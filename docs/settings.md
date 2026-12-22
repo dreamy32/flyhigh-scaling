@@ -51,8 +51,8 @@ Changing anything by hand turns the preset into **Custom**.
 | **Pattern repair** | Fixes repeating patterns such as fences and window grids. Off by default. |
 | **GPU priority** | **Realtime** (the default) puts generation ahead of the game's work on the GPU, so new frames stay on time; the game keeps its GPU time, a little later. **Normal** lets generation wait its turn. |
 | **GPU limit** | The most of the GPU's time generation may take, 10–90 %; the rest is left to the game. **Auto**: FlyHigh's own, 90 %. |
-| **Spread** | Games: how much of a frame's time its new frames take. Lower shows the game's own frame sooner. |
-| **Cap at refresh rate** | No more frames than the monitor can show. |
+| **Spread** | Games: how much of a frame's time its new frames take. Lower shows the game's own frame sooner but bunches the new ones up. **Auto**: 85 % at a steady multiplier, nearly as even as 100 % with less delay. |
+| **Cap at refresh rate** | No more frames than the monitor can show. A fixed multiplier is lowered when the game runs too fast for it. |
 | **Even frame pacing** | Games: a game whose frame rate wanders is shown at an even pace, for about one game frame more delay. |
 | **Protect static UI** | A HUD, logos and subtitles that stand still are not interpolated. |
 | **Pin new HUD** | Games: a panel or message that has just appeared stays put while the world moves behind it. |

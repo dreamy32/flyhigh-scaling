@@ -82,6 +82,7 @@ struct Hud {
     pacer: Option<serde_json::Value>,
     way: Way,
     overloaded: Option<f32>,
+    covered_by: Option<String>,
 }
 
 #[derive(Default)]
@@ -398,6 +399,7 @@ fn compose(
         stats,
         own,
         overloaded,
+        covered_by: shared.cover.names(now),
         hz,
         zones,
         scale: layout.scale,
@@ -927,6 +929,8 @@ impl Canvas {
                     (TOP, TITLE),
                     &(format!("   GPU {:.0}%", load * 100.), WARN),
                 );
+            } else if hud.covered_by.is_some() {
+                self.suffix(end, (TOP, TITLE), &("   covered".into(), WARN));
             }
         }
         if !hud.full {
@@ -1082,6 +1086,9 @@ impl Canvas {
         let mut spans = vec![value(hud.way.name().into())];
         if let Some(sync) = hud.way.sync() {
             spans.extend([muted(SPACE), muted(sync)]);
+        }
+        if let Some(name) = &hud.covered_by {
+            spans = vec![(format!("through DWM, under {name}"), WARN)];
         }
         row("path", spans);
 

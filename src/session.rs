@@ -253,6 +253,7 @@ pub(crate) struct Shared {
     plays_video: bool,
     started: Option<Instant>,
     overloaded_since: Mutex<Option<Instant>>,
+    pub(crate) cover: crate::present::cover::Cover,
     state: Mutex<State>,
     work: Condvar,
     side: Mutex<Side>,
@@ -720,7 +721,7 @@ impl Shared {
         }
     }
 
-    pub(crate) fn factor_with_room(&self, hz: u32, already: bool) -> Option<u32> {
+    pub(crate) fn steady_factor(&self, hz: u32, direct: bool, held: Option<u32>) -> Option<u32> {
         if self.content() != Content::Game {
             return None;
         }
@@ -729,11 +730,12 @@ impl Shared {
         if pacing.even_pacing || pacing.camera_warp {
             return None;
         }
-        let source = state.playback.as_ref()?.source_hz()?;
-        free_refreshes(pacing, source, f64::from(hz), already)
+        let playback = state.playback.as_ref()?;
+        let factor = whole_factor(pacing, playback.source_hz()?, f64::from(hz), direct, held)?;
+        playback.has_time_for(factor).then_some(factor)
     }
 
-    pub(crate) fn set_polling(&self, polling: Option<Polling>) {
+    pub(crate) fn set_polling(&self, polling: Polling) {
         let packed = Polling::pack(polling);
         if self.polling.swap(packed, Ordering::Relaxed) == packed {
             return;
@@ -752,11 +754,11 @@ impl Shared {
                 "info",
                 "pacer.polling",
                 format!(
-                    "{}; least gap {:.2} ms; spread {}; steady x2 {}",
-                    polling.is_some(),
+                    "{}; least gap {:.2} ms; spread {}; steady x{}",
+                    polling.gap.is_some(),
                     options.min_present_interval_ms,
                     options.spread,
-                    polling.is_some_and(|polling| polling.doubled)
+                    polling.steady
                 ),
             ),
             Err(error) => self.log("warn", "pacer.options_failed", format!("{error:#}")),
@@ -1824,55 +1826,80 @@ pub(crate) fn tests_calibration(report: &str) -> Option<WarpCalibration> {
     calibration(report)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Polling {
-    pub gap: Duration,
-    pub doubled: bool,
+    pub gap: Option<Duration>,
+    pub steady: u32,
 }
 
 impl Polling {
-    fn pack(polling: Option<Self>) -> u64 {
-        polling.map_or(0, |polling| {
-            ((polling.gap.as_micros() as u64 + 1) << 1) | u64::from(polling.doubled)
-        })
+    fn pack(self) -> u64 {
+        let gap = self.gap.map_or(0, |gap| gap.as_micros() as u64 + 1);
+        (gap << 8) | u64::from(self.steady.min(255))
     }
 
-    fn unpack(packed: u64) -> Option<Self> {
-        (packed >> 1).checked_sub(1).map(|gap| Self {
-            gap: Duration::from_micros(gap),
-            doubled: packed & 1 == 1,
-        })
+    fn unpack(packed: u64) -> Self {
+        Self {
+            gap: (packed >> 8).checked_sub(1).map(Duration::from_micros),
+            steady: (packed & 255) as u32,
+        }
     }
 }
 
-fn free_refreshes(
+fn whole_factor(
     generation: &Generation,
     source_hz: f64,
     display_hz: f64,
-    already: bool,
+    direct: bool,
+    held: Option<u32>,
 ) -> Option<u32> {
-    let (share, margin) = if already { (0.95, 0.1) } else { (0.85, 0.25) };
-    let factor = match generation.rate {
-        OutputRate::Auto => (display_hz / source_hz + margin)
-            .floor()
-            .clamp(1., f64::from(generation.max_factor)),
-        OutputRate::Multiplier => f64::from(generation.factor),
+    let most = match generation.rate {
+        OutputRate::Auto => generation.max_factor,
+        OutputRate::Multiplier => generation.factor,
         OutputRate::Display | OutputRate::Fps | OutputRate::Warp => return None,
     };
-    (source_hz * factor <= display_hz * share).then_some(factor as u32)
+    let fixed = generation.rate == OutputRate::Multiplier;
+    let ideal = display_hz / source_hz;
+    let factor = if fixed && !generation.limit_to_display {
+        most
+    } else {
+        match held.map(f64::from) {
+            Some(held) if ideal >= held - 0.25 && ideal < held + 1. => held,
+            Some(_) => (ideal + 0.1).floor(),
+            None => (ideal + 0.25).floor(),
+        }
+        .clamp(1., f64::from(most)) as u32
+    };
+    if direct {
+        return Some(factor);
+    }
+    let fits = |factor: &u32| {
+        let share = if held.is_some_and(|held| *factor <= held) {
+            0.95
+        } else {
+            0.85
+        };
+        source_hz * f64::from(*factor) <= display_hz * share
+    };
+    let least = if fixed { factor } else { factor.min(2) };
+    (least..=factor).rev().find(fits)
 }
 
 fn pacer_options(
     mut options: PacerOptions,
     generation: &Generation,
     content: Content,
-    polling: Option<Polling>,
+    polling: Polling,
 ) -> PacerOptions {
     options.low_latency = u32::from(content == Content::Game);
     options.uneven_source = u32::from(content == Content::Game && generation.even_pacing);
     options.timestamps = options.uneven_source;
     options.spread = if content == Content::Game {
-        generation.spread(polling.is_some())
+        if generation.spread == 0 && polling.steady >= 2 {
+            STEADY_SPREAD
+        } else {
+            generation.spread(polling.gap.is_some())
+        }
     } else {
         1.
     };
@@ -1881,8 +1908,7 @@ fn pacer_options(
         options.pair_cost_seed_ms = PAIR_COST_GUESS_MS;
         options.mid_cost_seed_ms = MID_COST_GUESS_MS;
     }
-    options.min_present_interval_ms =
-        polling.map_or(0., |polling| polling.gap.as_secs_f64() * 1000.);
+    options.min_present_interval_ms = polling.gap.map_or(0., |gap| gap.as_secs_f64() * 1000.);
     options.lookahead = u32::from(content != Content::Game);
     options.mode = match generation.rate {
         OutputRate::Auto => 0,
@@ -1893,8 +1919,8 @@ fn pacer_options(
     };
     options.max_factor = generation.max_factor;
     options.factor = generation.factor;
-    if generation.rate == OutputRate::Auto && polling.is_some_and(|polling| polling.doubled) {
-        (options.mode, options.factor) = (1, 2);
+    if matches!(generation.rate, OutputRate::Auto | OutputRate::Multiplier) && polling.steady >= 2 {
+        (options.mode, options.factor) = (1, polling.steady);
     }
     options.target_fps = f64::from(generation.fps);
     options.limit_to_display = u32::from(generation.limit_to_display);
@@ -1906,6 +1932,7 @@ fn pacer_options(
 }
 
 const FLYHIGH_COMPUTE_BUDGET: f64 = 0.9;
+const STEADY_SPREAD: f64 = 0.85;
 const START_DELAY_MS: f64 = 10.;
 const PAIR_COST_GUESS_MS: f64 = 2.;
 const MID_COST_GUESS_MS: f64 = 1.;
@@ -2083,6 +2110,10 @@ impl Session {
 
     pub(crate) fn live_cost(&self) -> Option<(crate::gpu_cost::Cost, f32)> {
         self.shared.live_cost()
+    }
+
+    pub(crate) fn covered_by(&self) -> Vec<crate::present::cover::Program> {
+        self.shared.cover.programs(Instant::now())
     }
 
     pub(crate) fn status(&self) -> String {

@@ -21,6 +21,9 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
   lookahead for an even pace.
   While a game in a window leaves the display refreshes to spare, a frame goes out as soon as it is ready
   instead of waiting for a refresh.
+- **Windows above the game.** An overlay of another program over the game can make Windows compose the picture, which
+  costs a refresh or two. When one stays there for 15 seconds, the title bar warns about it and
+  the counter shows "covered". A click on the warning lists the programs, to close or to ignore.
 
 Frames stay on the GPU; only when FlyHigh runs on another GPU than the capture (one picked by hand in
 **Settings → Engine**) do they go through the CPU. A frame is queued 1 ms before the vblank it goes out on.

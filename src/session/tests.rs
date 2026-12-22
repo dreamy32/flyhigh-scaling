@@ -1733,7 +1733,12 @@ fn even_pacing_takes_a_game_s_capture_times_as_arrivals() {
         ..Generation::default()
     };
     let paced = |generation: &Generation, content| {
-        let options = pacer_options(PacerOptions::default(), generation, content, None);
+        let options = pacer_options(
+            PacerOptions::default(),
+            generation,
+            content,
+            Polling::default(),
+        );
         (options.uneven_source, options.timestamps)
     };
     assert_eq!(paced(&even, Content::Game), (1, 1));
@@ -1747,7 +1752,8 @@ fn frames_go_out_early_only_while_the_display_has_refreshes_to_spare() {
         max_factor,
         ..Generation::default()
     };
-    let room = |generation: &Generation, source| free_refreshes(generation, source, 240., false);
+    let room =
+        |generation: &Generation, source| whole_factor(generation, source, 240., false, None);
     for source in [45., 60., 74., 90., 100.] {
         assert_eq!(room(&auto(2), source), Some(2), "{source}");
     }
@@ -1757,7 +1763,7 @@ fn frames_go_out_early_only_while_the_display_has_refreshes_to_spare() {
     for source in [115., 120., 125., 230.] {
         assert_eq!(room(&auto(2), source), None, "{source}");
     }
-    assert_eq!(room(&auto(8), 60.), None);
+    assert_eq!(room(&auto(8), 60.), Some(3));
     assert_eq!(room(&auto(8), 95.), Some(2));
     let fixed = |factor| Generation {
         rate: OutputRate::Multiplier,
@@ -1766,8 +1772,8 @@ fn frames_go_out_early_only_while_the_display_has_refreshes_to_spare() {
     };
     assert_eq!(room(&fixed(3), 60.), Some(3));
     assert_eq!(room(&fixed(4), 60.), None);
-    assert_eq!(free_refreshes(&auto(2), 104., 240., false), None);
-    assert_eq!(free_refreshes(&auto(2), 104., 240., true), Some(2));
+    assert_eq!(whole_factor(&auto(2), 104., 240., false, None), None);
+    assert_eq!(whole_factor(&auto(2), 104., 240., false, Some(2)), Some(2));
     for rate in [OutputRate::Display, OutputRate::Fps, OutputRate::Warp] {
         let generation = Generation {
             rate,
@@ -1775,6 +1781,22 @@ fn frames_go_out_early_only_while_the_display_has_refreshes_to_spare() {
         };
         assert_eq!(room(&generation, 30.), None);
     }
+}
+
+#[test]
+fn past_composition_the_factor_is_whole_and_does_not_flicker() {
+    let auto = |max_factor| Generation {
+        max_factor,
+        ..Generation::default()
+    };
+    let direct = |max, source, held| whole_factor(&auto(max), source, 240., true, held);
+    assert_eq!(direct(4, 60., None), Some(4));
+    assert_eq!(direct(4, 96., None), Some(2));
+    assert_eq!(direct(2, 60., None), Some(2));
+    assert_eq!(direct(4, 83., Some(2)), Some(2));
+    assert_eq!(direct(4, 79., Some(2)), Some(3));
+    assert_eq!(direct(4, 85., Some(3)), Some(3));
+    assert_eq!(direct(4, 90., Some(3)), Some(2));
 }
 
 #[test]
@@ -1788,24 +1810,24 @@ fn polling_carries_its_gap_and_a_steady_factor_to_the_pacer() {
         );
         (options.mode, options.min_present_interval_ms)
     };
-    let polling = |gap, doubled| {
-        Some(Polling {
-            gap: Duration::from_micros(gap),
-            doubled,
-        })
+    let polling = |gap: Option<u64>, steady| Polling {
+        gap: gap.map(Duration::from_micros),
+        steady,
     };
     for state in [
-        None,
-        polling(0, false),
-        polling(3333, false),
-        polling(3333, true),
+        polling(None, 0),
+        polling(None, 4),
+        polling(Some(0), 0),
+        polling(Some(3333), 0),
+        polling(Some(3333), 2),
     ] {
-        assert_eq!(Polling::unpack(Polling::pack(state)), state);
+        assert_eq!(Polling::unpack(state.pack()), state);
     }
-    assert_eq!(given(None), (0, 0.));
-    assert_eq!(given(polling(0, false)), (0, 0.));
-    assert_eq!(given(polling(3333, false)), (0, 3.333));
-    assert_eq!(given(polling(3333, true)), (1, 3.333));
+    assert_eq!(given(polling(None, 0)), (0, 0.));
+    assert_eq!(given(polling(None, 1)), (0, 0.));
+    assert_eq!(given(polling(None, 3)), (1, 0.));
+    assert_eq!(given(polling(Some(3333), 0)), (0, 3.333));
+    assert_eq!(given(polling(Some(3333), 2)), (1, 3.333));
 }
 
 #[test]
@@ -1815,7 +1837,12 @@ fn a_game_starts_with_a_short_delay_and_light_cost_guesses() {
         defaults.delay_floor_ms = 60.;
         defaults.pair_cost_seed_ms = 4.;
         defaults.mid_cost_seed_ms = 10.;
-        let options = pacer_options(defaults, &Generation::default(), content, None);
+        let options = pacer_options(
+            defaults,
+            &Generation::default(),
+            content,
+            Polling::default(),
+        );
         (
             options.delay_floor_ms,
             options.pair_cost_seed_ms,
@@ -1824,4 +1851,61 @@ fn a_game_starts_with_a_short_delay_and_light_cost_guesses() {
     };
     assert_eq!(given(Content::Game), (10., 2., 1.));
     assert_eq!(given(Content::Video), (60., 4., 10.));
+}
+
+#[test]
+fn auto_spread_is_nearly_even_at_a_steady_factor_and_a_chosen_one_stays() {
+    let spread = |chosen, steady| {
+        let generation = Generation {
+            spread: chosen,
+            ..Generation::default()
+        };
+        let polling = Polling {
+            gap: Some(Duration::from_millis(3)),
+            steady,
+        };
+        pacer_options(PacerOptions::default(), &generation, Content::Game, polling).spread
+    };
+    assert_eq!((spread(0, 4), spread(0, 0)), (0.85, 0.5));
+    assert_eq!((spread(50, 4), spread(50, 0)), (0.5, 0.5));
+}
+
+#[test]
+fn a_fixed_factor_keeps_to_the_display_when_capped() {
+    let fixed = |limit_to_display| Generation {
+        rate: OutputRate::Multiplier,
+        factor: 4,
+        limit_to_display,
+        ..Generation::default()
+    };
+    let direct = |cap, source, held| whole_factor(&fixed(cap), source, 240., true, held);
+    assert_eq!(direct(true, 60., None), Some(4));
+    assert_eq!(direct(true, 80., Some(4)), Some(3));
+    assert_eq!(direct(true, 90., None), Some(2));
+    assert_eq!(direct(false, 90., None), Some(4));
+    let polling = Polling {
+        gap: None,
+        steady: 2,
+    };
+    let options = pacer_options(
+        PacerOptions::default(),
+        &fixed(true),
+        Content::Game,
+        polling,
+    );
+    assert_eq!((options.mode, options.factor), (1, 2));
+}
+
+#[test]
+fn auto_leaves_the_compositor_room_instead_of_filling_the_display() {
+    let auto = Generation {
+        max_factor: 4,
+        ..Generation::default()
+    };
+    let composed = |source, held| whole_factor(&auto, source, 240., false, held);
+    assert_eq!(composed(60., None), Some(3));
+    assert_eq!(composed(60., Some(4)), Some(3));
+    assert_eq!(composed(75., Some(2)), Some(2));
+    assert_eq!(composed(75., Some(3)), Some(3));
+    assert_eq!(composed(130., None), None);
 }

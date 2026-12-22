@@ -968,7 +968,7 @@ impl Panel {
     }
 }
 
-fn scrim(id: &'static str, card: impl IntoElement, t: &Theme) -> Stateful<Div> {
+pub(super) fn scrim(id: &'static str, card: impl IntoElement, t: &Theme) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
@@ -987,8 +987,8 @@ fn scrim(id: &'static str, card: impl IntoElement, t: &Theme) -> Stateful<Div> {
 const DIALOG_MENU: usize = 2;
 const DIALOG_RATE: &str = "app-rate";
 
-const DIALOG_INSET: f32 = 20.;
-const DIALOG_ROW_INSET: f32 = (ROW_HEIGHT - CONTROL_HEIGHT) / 2.;
+pub(super) const DIALOG_INSET: f32 = 20.;
+pub(super) const DIALOG_ROW_INSET: f32 = (ROW_HEIGHT - CONTROL_HEIGHT) / 2.;
 
 fn pick_mark(picked: bool, t: &Theme) -> Div {
     const SIZE: f32 = 18.;
@@ -1045,7 +1045,7 @@ fn mode_label(rate: Option<AppRate>) -> &'static str {
     }
 }
 
-fn display_name(path: &str) -> String {
+pub(crate) fn display_name(path: &str) -> String {
     static NAMES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
         std::sync::Mutex::new(None);
     let mut names = NAMES.lock().unwrap();

@@ -211,8 +211,7 @@ impl Panel {
             .engine
             .as_ref()
             .map_or(crate::framegen::FLYHIGH_VERSION, |engine| &engine.version);
-        let release =
-            format!("https://github.com/getflyhigh/flyhigh-engine/releases/tag/v{version}");
+        let release = engine_release(version);
         let hint = "The engine that makes the new frames: a small neural network that draws, on the GPU, the frames between the game's own.\nIt comes with FlyHighScaling, in the version this FlyHighScaling is tested with.";
         let row = match &self.app.engine {
             Some(engine) => Row::new("engine", format!("FlyHigh {}", engine.version))
@@ -776,7 +775,7 @@ impl Panel {
         if game {
             rows.push(
                 Row::new("spread", "Spread")
-                    .hint("In games, how much of a frame's time its in-betweens take. Lower shows the game's frame sooner.\nAuto: 50% when frames go out between refreshes (tearing, past composition), else 100%.\nA game under about 50 fps takes at least 75%: lower bunches them up.")
+                    .hint("How evenly new frames are spaced. Lower: less delay. 100%: smoothest.")
                     .end(pills(&spread)),
             );
             rows.push(
@@ -1645,4 +1644,24 @@ pub(super) fn dropdown(
     .rest(t.muted_opacity)
     .active(open)
     .on_click(on_click)
+}
+
+fn engine_release(version: &str) -> String {
+    let tag = if version.contains("-nightly") {
+        "nightly".into()
+    } else {
+        format!("v{version}")
+    };
+    format!("https://github.com/getflyhigh/flyhigh-engine/releases/tag/{tag}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_engine_link_leads_to_its_release() {
+        assert!(engine_release("0.26.0").ends_with("/tag/v0.26.0"));
+        assert!(engine_release("0.27.0-nightly.20261222+260ed47").ends_with("/tag/nightly"));
+    }
 }
