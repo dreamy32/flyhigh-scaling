@@ -16,7 +16,8 @@ cargo run --locked
 | `scripts/package.ps1` | Builds the release archive `dist\FlyHighScaling.zip` with the engine and the Visual C++ runtime. |
 | `scripts/read-recording.py` | Prints a summary of a diagnostics recording ([Diagnostics](diagnostics.md#record-a-session)). |
 
-`FLYHIGHSCALING_ENGINE=<folder>` runs another FlyHigh build.
+`FLYHIGHSCALING_ENGINE=<folder>` runs another FlyHigh build. Debug builds only: a release build loads the engine from
+its own `flyhigh` folder.
 
 ## Tests
 

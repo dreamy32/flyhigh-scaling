@@ -1514,7 +1514,9 @@ pub(crate) struct EngineInstallation {
 
 impl EngineInstallation {
     pub(crate) fn find() -> Result<Self> {
-        if let Some(root) = std::env::var_os("FLYHIGHSCALING_ENGINE") {
+        if cfg!(debug_assertions)
+            && let Some(root) = std::env::var_os("FLYHIGHSCALING_ENGINE")
+        {
             return Self::inspect(Path::new(&root));
         }
         let executable = std::env::current_exe()?;

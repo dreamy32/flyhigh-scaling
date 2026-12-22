@@ -231,7 +231,10 @@ pub(crate) struct BundleInputs {
     pub(crate) engine: Option<String>,
     pub(crate) engine_error: Option<String>,
     pub(crate) gpu: Option<String>,
+    pub(crate) recordings: usize,
 }
+
+const BUNDLE_BYTES: usize = 24_000_000;
 
 const BUNDLE_README: &str = "\
 FlyHighScaling diagnostic bundle
@@ -243,7 +246,7 @@ Attach this file to an issue on GitHub. Inside:
   settings.json  FlyHighScaling's settings: programs by their file name only, no window titles,
                  monitors only counted
   logs/          FlyHighScaling's log: this run and the one before it
-  recording/     the newest diagnostics recording, when there is one
+  recording/     the newest diagnostics recordings, when there are any
 
 No picture, no sound, no keys. A path in a user's folder starts with ~ instead of C:\\Users\\<name>, and
 a folder named like this account is written as ~ in any path; the folder and program names after it
@@ -312,23 +315,29 @@ fn bundle_in(
              bundle again."
         ));
     }
-    match saved(&recordings).pop() {
-        Some(path) => {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            match redacted_recording(&path, home) {
-                Ok(bytes) => files.push((format!("recording/{name}"), bytes)),
-                Err(error) => notes.push(format!("{name} could not be read: {error:#}")),
-            }
-        }
-        None => notes.push(
+    let saved_recordings = saved(&recordings);
+    if saved_recordings.is_empty() {
+        notes.push(
             "No diagnostics recording: turn on Record diagnostics, play until it lags, stop the \
              session, then make the bundle again."
                 .to_owned(),
-        ),
+        );
+    }
+    let mut packed = 0;
+    for path in saved_recordings.iter().rev().take(inputs.recordings.max(1)) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match redacted_recording(path, home) {
+            Ok(bytes) if packed > 0 && packed + bytes.len() > BUNDLE_BYTES => {
+                notes.push(format!(
+                    "{name} is not in here: the bundle would be too large to attach to an issue."
+                ));
+            }
+            Ok(bytes) => {
+                packed += bytes.len();
+                files.push((format!("recording/{name}"), bytes));
+            }
+            Err(error) => notes.push(format!("{name} could not be read: {error:#}")),
+        }
     }
 
     let manifest = json!({
