@@ -626,7 +626,6 @@ impl Render for Panel {
             .relative()
             .flex()
             .flex_col()
-            .track_focus(&self.root)
             .on_key_down(cx.listener(Self::key_down))
             .capture_any_mouse_down(|_, window, _| kit::pointer_used(window))
             .font_family(theme::BODY)
@@ -662,6 +661,7 @@ impl Render for Panel {
             )
             .child(
                 div()
+                    .track_focus(&self.root)
                     .flex_1()
                     .min_h_0()
                     .relative()

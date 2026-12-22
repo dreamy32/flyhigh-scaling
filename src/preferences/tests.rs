@@ -332,8 +332,11 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
     };
     assert_eq!(
         set(Preset::LowestLatency),
-        (Quality::Fast, OutputRate::Multiplier, 50, false)
+        (Quality::Fast, OutputRate::Auto, 50, false)
     );
+    let mut lowest = Generation::default();
+    Preset::LowestLatency.apply(&mut lowest);
+    assert_eq!(lowest.max_factor, 2);
     assert_eq!(
         set(Preset::Balanced),
         (Quality::Normal, OutputRate::Auto, 100, true)

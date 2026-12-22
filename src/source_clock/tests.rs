@@ -81,9 +81,9 @@ fn a_caret_over_the_game_is_not_its_frame_and_a_paused_game_lets_everything_thro
     let mut clock = following(GAME);
     assert!(clock.frame(0., &cells(GAME)));
     assert!(!clock.frame(10., &caret));
-    assert!(!clock.frame(200., &taskbar()));
-    assert!(clock.frame(260., &taskbar()), "the game stands still");
-    assert!(clock.frame(264., &taskbar()), "at the rest's own rate");
+    assert!(!clock.frame(90., &taskbar()));
+    assert!(clock.frame(110., &taskbar()), "the game stands still");
+    assert!(clock.frame(114., &taskbar()), "at the rest's own rate");
     assert!(clock.frame(300., &cells(GAME)));
     assert!(!clock.frame(304., &taskbar()), "until it moves again");
 }
@@ -93,7 +93,7 @@ fn the_largest_zone_is_followed_without_jumping_between_two() {
     let video = GridRect {
         left: 20,
         top: 2,
-        right: 30,
+        right: 31,
         bottom: 9,
     };
     let mut clock = SourceClock::default();
@@ -109,4 +109,59 @@ fn the_largest_zone_is_followed_without_jumping_between_two() {
     assert_eq!(clock.zone, Some(video), "gone for three reports");
     clock.zones(std::iter::empty());
     assert_eq!(clock.zone, Some(video));
+}
+
+const SPINNER: GridRect = GridRect {
+    left: 2,
+    top: 3,
+    right: 7,
+    bottom: 6,
+};
+
+fn dragged(n: usize) -> Changed {
+    let left = 8 + n / 240 % 10;
+    cells(GridRect {
+        left,
+        top: 6,
+        right: left + 9,
+        bottom: 12,
+    })
+}
+
+#[test]
+fn a_small_animation_does_not_hold_back_a_dragged_window() {
+    let fps = frames_a_second(&mut following(SPINNER), |n| {
+        let spinner = if n % 30 == 0 {
+            cells(SPINNER)
+        } else {
+            [0; ROWS]
+        };
+        either(spinner, if n % 2 == 0 { dragged(n) } else { [0; ROWS] })
+    });
+    assert!(fps > 115., "{fps}");
+}
+
+#[test]
+fn a_video_does_not_hold_back_a_window_dragged_beside_it() {
+    let video = GridRect {
+        left: 0,
+        top: 0,
+        right: 16,
+        bottom: 9,
+    };
+    let fps = frames_a_second(&mut following(video), |n| {
+        let playing = if n % 10 == 0 { cells(video) } else { [0; ROWS] };
+        either(playing, if n % 2 == 0 { dragged(n) } else { [0; ROWS] })
+    });
+    assert!(fps > 115., "{fps}");
+}
+
+#[test]
+fn a_zone_that_is_gone_is_no_longer_waited_for() {
+    let mut clock = following(GAME);
+    for _ in 0..GONE_AFTER {
+        clock.zones(std::iter::empty());
+    }
+    assert_eq!(clock.zone, None);
+    assert!(clock.frame(0., &taskbar()) && clock.frame(4., &taskbar()));
 }

@@ -165,6 +165,7 @@ impl Painter {
         target: &ID3D11Texture2D,
         image: &Image,
         version: u64,
+        place: (i32, i32),
     ) -> Result<()> {
         let size = (image.width, image.height);
         if size.0 == 0 || size.1 == 0 {
@@ -226,8 +227,8 @@ impl Painter {
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             context.RSSetState(&self.rasterizer);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: image.left as f32,
-                TopLeftY: image.top as f32,
+                TopLeftX: place.0 as f32,
+                TopLeftY: place.1 as f32,
                 Width: size.0 as f32,
                 Height: size.1 as f32,
                 MinDepth: 0.,

@@ -274,8 +274,7 @@ impl Preset {
         match self {
             Self::LowestLatency => {
                 generation.quality = Quality::Fast;
-                generation.rate = OutputRate::Multiplier;
-                generation.factor = 2;
+                generation.max_factor = 2;
                 generation.spread = 50;
             }
             Self::Default => generation.max_factor = defaults.max_factor,

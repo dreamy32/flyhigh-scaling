@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "flyhighscaling"
-version = "0.2.1-b"
+version = "0.2.2-b"
 dependencies = [
  "anyhow",
  "embed-resource",

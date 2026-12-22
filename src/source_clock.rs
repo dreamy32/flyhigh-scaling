@@ -2,10 +2,13 @@ use crate::zones::{COLS, GridRect, ROWS, Report};
 
 pub(crate) type Changed = [u32; ROWS];
 
-const QUIET_MS: f64 = 250.0;
+const QUIET_MS: f64 = 100.0;
+const SMALLEST_ZONE: usize = COLS * ROWS / 8;
 const LARGER: f64 = 1.5;
 const GONE_AFTER: u32 = 3;
 const CELLS_PER_CHANGE: u32 = 128;
+const OUTSIDE_SHARE: u32 = 8;
+const OUTSIDE_CELLS: u32 = 8;
 
 #[derive(Default)]
 pub(crate) struct SourceClock {
@@ -23,11 +26,18 @@ impl SourceClock {
     }
 
     fn zones(&mut self, zones: impl Iterator<Item = GridRect> + Clone) {
+        let zones = zones.filter(|zone| zone.area() >= SMALLEST_ZONE);
         let Some(largest) = zones.clone().next() else {
+            self.missing += 1;
+            if self.missing >= GONE_AFTER {
+                self.zone = None;
+                self.missing = 0;
+            }
             return;
         };
         let Some(followed) = self.zone else {
             self.zone = Some(largest);
+            self.missing = 0;
             return;
         };
         let same = zones
@@ -56,7 +66,12 @@ impl SourceClock {
             .iter()
             .map(|row| (row & columns).count_ones())
             .sum();
-        if cells > 0 && cells >= zone.area() as u32 / CELLS_PER_CHANGE {
+        let outside = changed.iter().map(|row| row.count_ones()).sum::<u32>() - cells;
+        let area = zone.area() as u32;
+        if outside >= (area / OUTSIDE_SHARE).max(OUTSIDE_CELLS) {
+            return true;
+        }
+        if cells > 0 && cells >= area / CELLS_PER_CHANGE {
             self.last_ms = Some(now_ms);
             return true;
         }

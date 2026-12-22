@@ -274,6 +274,9 @@ fn fit(pixels: &[u8], (width, height): (usize, usize), scale: f32) -> usize {
         }
     }
     let unit = scale.max(0.01);
+    if used as f32 <= ((PAD + MARK) as f32 * unit).round() {
+        return height.clamp(1, width);
+    }
     let units = (used as f32 / unit).ceil() as i32 + PAD;
     let snapped = (units + WIDTH_STEP - 1) / WIDTH_STEP * WIDTH_STEP;
     ((snapped as f32 * unit).round() as usize).clamp(1, width)
@@ -323,6 +326,14 @@ fn toward_color(shading: &mut Shade, picture_dark: bool, now: Instant) -> f32 {
         HudColor::Dark => true,
     };
     shading.toward(dark, now)
+}
+
+fn delay_text(delay: f32, drawn: f64) -> String {
+    if drawn > 0. && delay.is_finite() {
+        format!("{delay:.0}")
+    } else {
+        "—".into()
+    }
 }
 
 fn on_screen(drawn: f64, hz: u32) -> f64 {
@@ -604,11 +615,15 @@ pub(super) fn update(
     full: bool,
     way: Way,
     uncapped: bool,
+    aside: bool,
 ) -> Result<bool> {
     let now = Instant::now();
     let (mut hud, layout, running) = compose(
         shared, output, bounds, hz, full, way, uncapped, readout, now,
     );
+    if aside && let Some([new, screen, drawn, delay]) = &mut hud.numbers {
+        (*screen, *drawn, *delay) = (*new, *new, f32::NAN);
+    }
     let mut area = layout.area;
     if follows_picture() {
         sample_under(shared, backdrop, shown, area, bounds);
@@ -901,7 +916,7 @@ impl Canvas {
         title.extend([
             value(live(format!("{:.0}", drawn), m.drawn)),
             muted(" / "),
-            value(live(format!("{:.0}", latency), m.drawn)),
+            value(delay_text(latency, m.drawn)),
         ]);
         let end = self.spans(PAD + MARK + 7, (TOP, TITLE), &title, self.title);
         if !idle {

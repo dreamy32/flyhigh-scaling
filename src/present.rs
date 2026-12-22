@@ -35,6 +35,8 @@ use crate::{
     zones::{COLS, ROWS},
 };
 
+mod aside;
+mod cursor;
 mod flip;
 mod hud;
 mod overlay;
@@ -430,6 +432,11 @@ pub(crate) fn run(
     let always_polls = tearing && poll_setting.as_deref() == Ok("always");
     let mut polled;
     let mut last_poll = Instant::now();
+    let mut stepping = aside::Aside::new(Instant::now());
+    let mut aside = false;
+    let mut alpha_set = 255_u8;
+    let mut pointer = cursor::Cursor::new();
+    let mut pointer_drawn = false;
 
     while !shared.stopped() {
         unsafe {
@@ -453,6 +460,9 @@ pub(crate) fn run(
             };
             if !preview {
                 let moved = bounds != new_bounds;
+                if aside::window_moves(target, new_bounds) {
+                    stepping.moving(Instant::now());
+                }
                 position_overlay(handle, target, new_bounds, moved)?;
                 let waiting = refresh.as_ref().and_then(RefreshReader::take);
                 let read = if moved { refresh_of(target) } else { waiting };
@@ -558,6 +568,43 @@ pub(crate) fn run(
             .as_ref()
             .and_then(|(frame, generated)| Some((shared.warp(frame)?, *generated && fresh)));
         let for_overlay = warped.is_none() && !fresh;
+        if warped.is_some() || fresh && current.as_ref().is_some_and(|(_, generated)| *generated) {
+            stepping.made(now);
+        } else if fresh {
+            stepping.native(now);
+        }
+        if !preview && stepping.now(now) != aside {
+            aside = !aside;
+            next_hud = now;
+        }
+        let alpha = stepping.alpha(aside, now);
+        if !preview && alpha != alpha_set {
+            alpha_set = alpha;
+            unsafe {
+                let _ = SetLayeredWindowAttributes(handle, COLORREF(0), alpha, LWA_ALPHA);
+            }
+        }
+        if let Presenter::Flip(flip) = &mut presenter {
+            let size = current
+                .as_ref()
+                .filter(|_| !preview && !aside && visible && !flip.cursor_failed)
+                .map(|(frame, _)| (frame.width, frame.height));
+            let (drawn, changed) = pointer.tick(handle, target, bounds, size, now);
+            if drawn.is_some() != pointer_drawn {
+                pointer_drawn = drawn.is_some();
+                shared.log(
+                    "info",
+                    "present.cursor",
+                    if pointer_drawn {
+                        "in the frame"
+                    } else {
+                        "of the system"
+                    },
+                );
+            }
+            flip.set_cursor(drawn);
+            overlay_changed |= changed;
+        }
         let draw = match warped {
             Some(warped) => Some(warped),
             None if fresh || overlay_changed => current.clone(),
@@ -596,6 +643,9 @@ pub(crate) fn run(
                     }
                     let mode = flip.presentation_mode();
                     way.mode = mode.or(way.mode);
+                    if let Some(mode) = mode {
+                        pointer.mode(mode, now);
+                    }
                     past_composition = composition.sample(mode);
                     if let Some(count) = mode.and_then(|m| ways.get_mut(m as usize)) {
                         *count += 1;
@@ -666,7 +716,12 @@ pub(crate) fn run(
             next_log = now + Duration::from_millis(750);
         }
         let full = debug.load(Ordering::Relaxed);
-        let in_frame = matches!(presenter, Presenter::Flip(_));
+        let in_frame = matches!(presenter, Presenter::Flip(_)) && !aside;
+        if !in_frame && painter.take().is_some() && overlay_on {
+            presenter.set_overlay(None);
+            overlay_on = false;
+            overlay_changed = true;
+        }
         if (full || COUNTER.load(Ordering::Relaxed)) && !hud_failed {
             if !in_frame && hud.is_none() {
                 match open_hud() {
@@ -683,6 +738,7 @@ pub(crate) fn run(
             }
             if let Some(image) = painter.as_ref().and_then(hud::Painter::take) {
                 presenter.set_overlay(Some(image));
+                hud = None;
                 overlay_on = true;
                 overlay_changed = true;
             }
@@ -724,6 +780,7 @@ pub(crate) fn run(
                         full,
                         way,
                         uncapped,
+                        aside,
                     ) {
                         Ok(turning) => {
                             if turning {
