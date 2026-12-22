@@ -1355,7 +1355,7 @@ impl Panel {
                 )
         });
         let recording = Row::new("record", "Record diagnostics")
-            .hint("To find out why a game lags. Writes down when each frame came from the game and went to the screen, the load, this computer's parts, the settings and FlyHighScaling's log: no picture, no sound, no keys.\nWhen the session stops, or this is turned off, it becomes one file to send.")
+            .hint("To find out why a game or a video lags. Writes down when each frame came from it and went to the screen, the load, this computer's parts, the settings and FlyHighScaling's log: no picture, no sound, no keys.\nWhen the session stops, or this is turned off, it becomes one file to send.")
             .end(Switch::new(record))
             .on_click(cx.listener(move |panel, _, _, cx| {
                 panel.app.set_record(!record);
@@ -1372,6 +1372,26 @@ impl Panel {
                         cx.open_url(&format!("{}/issues/new", super::about::REPOSITORY))
                     }),
             );
+        let carried = [
+            ("bundle-1", "1", 1),
+            ("bundle-3", "3", 3),
+            ("bundle-5", "5", 5),
+        ]
+        .into_iter()
+        .fold(Segmented::new().inset(), |pill, (id, label, count)| {
+            pill.option(
+                id,
+                label,
+                self.bundle_recordings == count,
+                cx.listener(move |panel, _, _, cx| {
+                    panel.bundle_recordings = count;
+                    cx.notify();
+                }),
+            )
+        });
+        let carried = Row::new("bundle-recordings", "Recordings in the bundle")
+            .hint("How many of the newest recordings go into the bundle. It stays small enough to attach to an issue on GitHub: older ones that do not fit are left out.")
+            .end(carried);
         let logs = Row::new("logs", "Logs")
             .hint("FlyHighScaling's own log: what it did and what went wrong.")
             .end(
@@ -1383,13 +1403,13 @@ impl Panel {
         stack()
             .children(self.bundle_error.clone().map(|error| notice(error, &t)))
             .child(group([recording].into_iter().chain(recorded), &t))
-            .child(group([self.bundle_row(cx), logs, report], &t))
+            .child(group([self.bundle_row(cx), carried, logs, report], &t))
     }
 
     fn bundle_row(&self, cx: &mut Context<Self>) -> Row {
         let bundling = self.bundling;
         Row::new("bundle", "Diagnostic bundle")
-            .hint("One file to attach to an issue: the settings, the log of this run and the one before, this computer's parts, the versions and the newest recording. No picture, no sound, no keys.\nA path in a user's folder starts with ~ instead of C:\\Users\\<name>; the folder and program names after it stay. A recording still being written is left out: stop the session first.")
+            .hint("One file to attach to an issue: the settings, the log of this run and the one before, this computer's parts, the versions and the newest recordings. No picture, no sound, no keys.\nA path in a user's folder starts with ~ instead of C:\\Users\\<name>; the folder and program names after it stay. A recording still being written is left out: stop the session first.")
             .when_some(self.bundle.as_ref(), |row, path| {
                 let name = path.file_stem().unwrap_or_default().to_string_lossy();
                 row.meta(name.trim_start_matches("FlyHighScaling_diagnostics_").to_owned())
@@ -1425,6 +1445,7 @@ impl Panel {
                 .map(|engine| engine.version.clone()),
             engine_error: self.app.engine_error.clone(),
             gpu: self.chosen_gpu().map(|gpu| gpu.name.clone()),
+            recordings: self.bundle_recordings,
         };
         self.bundling = true;
         self.bundle_error = None;

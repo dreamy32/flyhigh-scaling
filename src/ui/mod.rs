@@ -117,6 +117,7 @@ pub(crate) struct Panel {
     bundling: bool,
     bundle: Option<std::path::PathBuf>,
     bundle_error: Option<String>,
+    bundle_recordings: usize,
     reset_armed: Option<settings::SettingsTab>,
     add_dialog: bool,
     app_dialog: Option<String>,
@@ -218,6 +219,7 @@ impl Panel {
             bundling: false,
             bundle: crate::recording::newest_bundle(),
             bundle_error: None,
+            bundle_recordings: 1,
             reset_armed: None,
         };
         panel

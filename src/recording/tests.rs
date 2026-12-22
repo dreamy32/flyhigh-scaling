@@ -403,6 +403,7 @@ fn bundle_inputs() -> BundleInputs {
         engine: Some("0.26.0".into()),
         engine_error: Some(r"C:\Users\Ann\FlyHighScaling\flyhigh.dll is missing".into()),
         gpu: Some("Some GPU".into()),
+        recordings: 1,
     }
 }
 
@@ -533,6 +534,54 @@ fn a_bundle_carries_the_last_runs_and_the_newest_recording() {
         "{notes}"
     );
     assert!(!notes.contains("No diagnostics recording"), "{notes}");
+}
+
+#[test]
+fn a_bundle_carries_as_many_recordings_as_asked_and_fit() {
+    let base = tempfile::tempdir().unwrap();
+    let recordings = base.path().join("recordings");
+    fs::create_dir_all(&recordings).unwrap();
+    let save = |name: &str, second, bytes: &[u8]| {
+        let path = recordings.join(format!("{name}.zip"));
+        zipped(&path, &[("seconds.csv".to_owned(), bytes.to_vec())]).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(second))
+            .unwrap();
+    };
+    let carried = |recordings, stamp: &str| {
+        let inputs = BundleInputs {
+            recordings,
+            ..bundle_inputs()
+        };
+        let made = bundle_in(base.path(), &inputs, json!({}), stamp, "").unwrap();
+        let files = entries(&made);
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|(name, _)| name.strip_prefix("recording/"))
+            .map(str::to_owned)
+            .collect();
+        (names, String::from_utf8(files[1].1.clone()).unwrap())
+    };
+    for (second, name) in [(1, "a"), (2, "b"), (3, "c"), (4, "d")] {
+        save(name, second, b"s,captured\n0,60\n");
+    }
+    assert_eq!(carried(1, "one").0, ["d.zip"]);
+    assert_eq!(carried(3, "three").0, ["d.zip", "c.zip", "b.zip"]);
+    assert_eq!(carried(9, "all").0, ["d.zip", "c.zip", "b.zip", "a.zip"]);
+
+    let mut state = 1_u32;
+    let noise: Vec<u8> = (0..BUNDLE_BYTES + 1_000_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    save("large", 3, &noise);
+    let (names, manifest) = carried(3, "large");
+    assert_eq!(names, ["d.zip", "c.zip"]);
+    assert!(manifest.contains("large.zip is not in here"), "{manifest}");
 }
 
 #[test]

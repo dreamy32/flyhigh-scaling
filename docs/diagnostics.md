@@ -2,7 +2,7 @@
 
 [FlyHigh Scaling](../README.md) / [Settings](settings.md) / **Diagnostics** / [How it works](how-it-works.md)
 
-If a game stutters or something looks wrong, these tools show why. The recording, the bundle and the log folder are in
+If a game or a video stutters or something looks wrong, these tools show why. The recording, the bundle and the log folder are in
 **Settings → Diagnostics**.
 
 ## Debug overlay
@@ -50,14 +50,15 @@ It prints a summary: the computer, fps and delay, and every hitch with its likel
 
 ## Diagnostic bundle
 
-**Diagnostic bundle → Make** packs one zip to attach to an issue; **Report an issue** opens a new one on GitHub.
+**Diagnostic bundle → Make** packs one zip to attach to an issue, with the 1, 3 or 5 newest recordings (as many as fit
+in an attachment on GitHub); **Report an issue** opens a new one on GitHub.
 
 | File | Contents |
 |---|---|
 | `manifest.json` | This computer's parts, the versions of FlyHighScaling and FlyHigh, the GPU in use, and what is missing from the bundle and why |
 | `settings.json` | The settings: programs by their file name only, no window titles, monitors only counted |
 | `logs/flyhighscaling.jsonl` | The log of this run and the one before it |
-| `recording/` | The newest diagnostics recording, when there is one |
+| `recording/` | The newest diagnostics recordings, when there are any |
 
 No picture, sound or key presses. A path in a user's folder starts with `~` instead of `C:\Users\<name>`, and a folder
 named like this account is written as `~` in any path; the folder and program names after it stay. A recording still
