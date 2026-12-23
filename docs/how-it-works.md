@@ -9,8 +9,10 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
                                                                                   flip-model overlay window
 ```
 
-- **Capture.** Each frame is copied into a texture FlyHigh reads directly. Repeated frames are found by comparing the
-  whole frame on the GPU.
+- **Capture.** Each frame of a window is copied into a texture FlyHigh reads directly, on the GPU's copy queue, so it
+  takes little of the game's time. 36 rows are compared first; when they match, the whole frame is, so a repeat is never
+  mistaken. Monitors and a render scale below 100 % are compared by a compute shader instead. Right after a new frame,
+  the captures that can only repeat it are skipped.
 - **Generation.** FlyHigh writes new frames straight into textures the overlay copies to the screen, and signals them
   with a shared D3D11 fence: no trip through the CPU. FlyHigh runs on the GPU the capture is on.
 - **Scheduling.** FlyHigh's pacer ticks from the monitor's vblank, picks the multiplier and lowers it when generation
@@ -25,7 +27,7 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
   costs a refresh or two. When one stays there for 15 seconds, the title bar warns about it and
   the counter shows "covered". A click on the warning lists the programs, to close or to ignore.
 
-Frames stay on the GPU; only when FlyHigh runs on another GPU than the capture (one picked by hand in
+The frames FlyHigh reads stay on the GPU; only when FlyHigh runs on another GPU than the capture (one picked by hand in
 **Settings → Engine**) do they go through the CPU. A frame is queued 1 ms before the vblank it goes out on.
 
 ## FlyHigh engine

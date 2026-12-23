@@ -478,6 +478,30 @@ impl FlyHighScaling {
         programs
     }
 
+    pub(crate) fn update_discord(&self) {
+        let activity = (!self.prefs.hide_discord).then(|| crate::discord::Activity {
+            running: self.active(),
+            fps: self.shown_frame_rates(),
+        });
+        crate::discord::show(activity);
+    }
+
+    fn shown_frame_rates(&self) -> Option<(u32, u32)> {
+        let front =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+        self.sessions
+            .iter()
+            .filter(|(_, session)| session.showing_for().is_some())
+            .min_by_key(|(target, _)| {
+                let raw = match **target {
+                    Target::Window(raw) | Target::Monitor(raw) => raw,
+                };
+                (raw != front, raw)
+            })?
+            .1
+            .frame_rates()
+    }
+
     pub(crate) fn sessions_of(&self, application: &str) -> Vec<&Session> {
         let front =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;

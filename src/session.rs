@@ -410,6 +410,10 @@ impl Shared {
         }
     }
 
+    pub(crate) fn plays_video(&self) -> bool {
+        self.content() != Content::Game
+    }
+
     pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
@@ -2067,6 +2071,16 @@ impl Session {
             .started
             .filter(|_| showing)
             .map(|started| started.elapsed())
+    }
+
+    pub(crate) fn frame_rates(&self) -> Option<(u32, u32)> {
+        let hz = self.shared.target.map_or(0, Target::refresh_hz);
+        let state = self.shared.state.lock().unwrap();
+        let now = Instant::now();
+        let game = state.metrics.distinct.per_second(now).round() as u32;
+        let drawn = state.metrics.rendered.per_second(now).round() as u32;
+        let screen = if hz > 0 { drawn.min(hz) } else { drawn };
+        (game > 0 && screen > 0).then_some((game, screen))
     }
 
     pub(crate) fn rebuild(&self, generation: Generation) {

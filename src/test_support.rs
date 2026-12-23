@@ -123,6 +123,46 @@ impl Gpu {
         texture.unwrap()
     }
 
+    pub(crate) fn shared(&self, size: (u32, u32), pixels: &[u8]) -> Arc<GpuFrame> {
+        let frame = GpuFrame::new(&self.device, size).unwrap();
+        self.repaint(&frame, pixels);
+        Arc::new(frame)
+    }
+
+    pub(crate) fn repaint(&self, frame: &GpuFrame, pixels: &[u8]) {
+        unsafe {
+            self.context.UpdateSubresource(
+                frame.texture(),
+                0,
+                None,
+                pixels.as_ptr().cast(),
+                frame.size.0 * 4,
+                0,
+            );
+        }
+        frame.read().unwrap();
+    }
+
+    pub(crate) fn copy(&mut self, source: &GpuFrame, size: (u32, u32)) -> Option<Accepted> {
+        loop {
+            match self
+                .frames
+                .copy(&self.context, source.texture(), size, &self.pool)
+                .unwrap()?
+            {
+                Accepted::Busy | Accepted::Waiting => {
+                    let wanted = self.pool.wanted().unwrap();
+                    if self.pool.keep_only(&wanted.device, wanted.size) >= self.limit {
+                        return Some(Accepted::Busy);
+                    }
+                    let frame = GpuFrame::new(&wanted.device, wanted.size).unwrap();
+                    self.pool.add(Arc::new(frame));
+                }
+                accepted => return Some(accepted),
+            }
+        }
+    }
+
     pub(crate) fn capture(&mut self, size: (u32, u32), pixels: &[u8]) -> Option<Arc<GpuFrame>> {
         let source = self.source(size, pixels);
         match self.accept(&source, size) {

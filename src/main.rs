@@ -10,6 +10,8 @@ mod crosshair;
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
+mod discord;
+#[cfg(windows)]
 #[cfg(windows)]
 mod framegen;
 #[cfg(windows)]

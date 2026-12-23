@@ -520,6 +520,14 @@ pub(crate) fn set_adapter(adapter: Option<String>) {
     *ADAPTER.lock().unwrap() = adapter;
 }
 
+fn wanted_adapter(root: &Path, capture: Option<String>) -> Option<String> {
+    let choice = ADAPTER.lock().unwrap().clone();
+    match choice {
+        Some(choice) => crate::adapters::wanted(&crate::adapters::list(root), &choice, capture),
+        None => capture,
+    }
+}
+
 impl Runtime {
     #[cfg(test)]
     pub(crate) fn report(&self) -> String {
@@ -566,7 +574,7 @@ impl Runtime {
     }
 
     pub(crate) fn is_loaded(root: &Path, capture: Option<String>) -> bool {
-        let adapter = ADAPTER.lock().unwrap().clone().or(capture);
+        let adapter = wanted_adapter(root, capture);
         CURRENT_RUNTIME
             .lock()
             .unwrap()
@@ -575,7 +583,7 @@ impl Runtime {
     }
 
     pub(crate) fn shared(root: &Path, capture: Option<String>) -> Result<Arc<Self>> {
-        let adapter = ADAPTER.lock().unwrap().clone().or(capture);
+        let adapter = wanted_adapter(root, capture);
         let mut current = CURRENT_RUNTIME.lock().unwrap();
         if let Some(runtime) = current.as_ref()
             && runtime.root == root
@@ -694,22 +702,14 @@ impl Network {
     }
 }
 
-pub(crate) fn adapters(root: &Path) -> Result<Vec<(String, String)>> {
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        selector: String,
-        name: String,
-        device_type: String,
-    }
+pub(crate) fn adapters(root: &Path) -> Result<Vec<crate::adapters::Listed>> {
     let api = Api::open(&root.join("lib/flyhigh.dll"))?;
     let options = api.engine_options()?;
     let listed = api.json(|buffer, cap| unsafe { (api.adapters_json)(&options, buffer, cap) });
-    let entries: Vec<Entry> = serde_json::from_str(&listed).context("FlyHigh's GPU list")?;
-    Ok(entries
-        .into_iter()
-        .filter(|entry| entry.device_type != "cpu")
-        .map(|entry| (entry.selector, entry.name))
-        .collect())
+    let mut entries: Vec<crate::adapters::Listed> =
+        serde_json::from_str(&listed).context("FlyHigh's GPU list")?;
+    entries.retain(|entry| entry.device_type != "cpu");
+    Ok(entries)
 }
 
 pub(crate) fn internal_size(quality: crate::preferences::Quality, size: (u32, u32)) -> (u32, u32) {

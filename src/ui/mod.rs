@@ -256,6 +256,7 @@ impl Panel {
                         panel.measure_costs(cx);
                         panel.update_auto_scale();
                         panel.follow_auto_scale();
+                        panel.app.update_discord();
                     }
                     if crate::recording::news() {
                         cx.notify();

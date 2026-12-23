@@ -13,6 +13,7 @@ use windows::Win32::{
             D3D11_USAGE_STAGING, ID3D11Texture2D,
         },
         Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
     },
     System::Threading::{
@@ -42,6 +43,7 @@ use crate::{
     session::{Pixels, Shared},
     source_clock::SourceClock,
 };
+mod rhythm;
 pub(crate) mod zone_gpu;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -506,7 +508,11 @@ fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
         SecondaryWindowSettings::Default,
         interval,
         DirtyRegionSettings::Default,
-        ColorFormat::Bgra8,
+        if shared.zones.is_none() {
+            ColorFormat::Rgba8
+        } else {
+            ColorFormat::Bgra8
+        },
         shared,
     );
     Receiver::start_free_threaded(settings).map_err(|error| anyhow::anyhow!("{error:?}"))
@@ -520,6 +526,7 @@ pub(crate) struct Receiver {
     crosshair: Option<Watch>,
     crosshair_failed: bool,
     clock: SourceClock,
+    rhythm: rhythm::Rhythm,
     shared: Arc<Shared>,
     staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
     last_frame: Option<Instant>,
@@ -543,6 +550,7 @@ impl GraphicsCaptureApiHandler for Receiver {
             crosshair: None,
             crosshair_failed: false,
             clock: SourceClock::default(),
+            rhythm: rhythm::Rhythm::default(),
             shared: ctx.flags,
             staging: None,
             last_frame: None,
@@ -563,6 +571,13 @@ impl GraphicsCaptureApiHandler for Receiver {
         let now = Instant::now();
         self.shared.capture_arrival(now);
         let composed = composition_time(frame, now);
+        if self.gpu_path
+            && self.shared.zones.is_none()
+            && !self.shared.plays_video()
+            && self.rhythm.rests(composed)
+        {
+            return Ok(());
+        }
         let delivered = self.deliver(frame, composed, now);
         self.observe_zones(frame, now);
         delivered
@@ -591,6 +606,11 @@ impl Receiver {
                 Ok(accepted) => {
                     self.shared.readback_completed(now);
                     let copied = Instant::now();
+                    match &accepted {
+                        Accepted::New(_) => self.rhythm.new_frame(composed),
+                        Accepted::Repeat | Accepted::Aside => self.rhythm.repeat(),
+                        Accepted::Busy | Accepted::Waiting => {}
+                    }
                     let what = match &accepted {
                         Accepted::New(_) => "new",
                         Accepted::Repeat => "same",
@@ -663,7 +683,9 @@ impl Receiver {
         }
         self.previous = pixels.clone();
         let mut rgba = pixels.to_vec();
-        gpu_frames::swap_red_blue(&mut rgba);
+        if frame.desc().Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+            gpu_frames::swap_red_blue(&mut rgba);
+        }
         self.shared
             .capture(width, height, composed, Pixels::Cpu(rgba.into()));
         Ok(())
@@ -693,7 +715,19 @@ impl Receiver {
         if self.frames.is_none() {
             self.frames = Some(Frames::new(frame.device())?);
         }
-        self.frames.as_mut().unwrap().accept(
+        let frames = self.frames.as_mut().unwrap();
+        if self.shared.zones.is_none()
+            && source_size == size
+            && let Some(accepted) = frames.copy(
+                frame.device_context(),
+                frame.as_raw_texture(),
+                size,
+                &self.shared.frame_pool,
+            )?
+        {
+            return Ok(accepted);
+        }
+        frames.accept(
             frame.device_context(),
             frame.as_raw_texture(),
             source_size,
