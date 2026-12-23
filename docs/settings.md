@@ -8,6 +8,7 @@ Every option in the app has a hint behind its **?**. This page has the same in o
 - [Generation](#generation)
 - [Camera warp](#camera-warp-experimental)
 - [Output and overlay](#output-and-overlay)
+- [Discord status](#discord-status)
 - [Hotkeys](#hotkeys)
 
 ## Sources
@@ -49,7 +50,7 @@ Changing anything by hand turns the preset into **Custom**.
 | **Blending** | Games: what a new frame shows where its two source frames disagree. **Regions**, **Pixels** or **Soft**. |
 | **Motion path** | Games: **Curved** keeps the acceleration of the previous frames, **Straight** moves at one speed, **Auto** goes straight in fast mouse turns while Camera warp is on. |
 | **Pattern repair** | Fixes repeating patterns such as fences and window grids. Off by default. |
-| **GPU priority** | **Realtime** (the default) puts generation ahead of the game's work on the GPU, so new frames stay on time; the game keeps its GPU time, a little later. **Normal** lets generation wait its turn. |
+| **GPU priority** | **Realtime** (the default) puts generation ahead of the game's work on the GPU, so new frames stay on time. When the game fills the GPU, this costs it FPS. **Normal** gives that FPS back: generation waits its turn, and new frames come a little later. |
 | **GPU limit** | The most of the GPU's time generation may take, 10–90 %; the rest is left to the game. **Auto**: FlyHigh's own, 90 %. |
 | **Spread** | Games: how much of a frame's time its new frames take. Lower shows the game's own frame sooner but bunches the new ones up. **Auto**: 85 % at a steady multiplier, nearly as even as 100 % with less delay. |
 | **Cap at refresh rate** | No more frames than the monitor can show. A fixed multiplier is lowered when the game runs too fast for it. |
@@ -92,6 +93,12 @@ The counter then shows both what reaches the screen and everything made, for exa
 
 If the whole GPU stays above 95 % for two seconds, a red **GPU 99%** appears next to the counter: generation has no
 time left, so cap the game's fps.
+
+## Discord status
+
+Your Discord profile shows FlyHighScaling while it is open, with the FPS while
+generation runs. The game's name is never sent. To turn it off:
+**Settings → Interface → Discord status**.
 
 ## Hotkeys
 

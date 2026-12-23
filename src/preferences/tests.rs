@@ -454,3 +454,16 @@ fn the_former_priorities_read_as_realtime_and_normal() {
     assert_eq!(read("high"), GpuPriority::Normal);
     assert_eq!(read("normal"), GpuPriority::Normal);
 }
+
+#[test]
+fn the_discord_status_is_on_until_it_is_turned_off() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("settings.json");
+    let base: Preferences = serde_json::from_str("{}")?;
+    assert!(!base.hide_discord);
+    let mut prefs = base.clone();
+    prefs.hide_discord = true;
+    prefs.save(&base, &path)?;
+    assert!(Preferences::read(&path)?.hide_discord);
+    Ok(())
+}

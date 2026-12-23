@@ -504,6 +504,7 @@ pub(crate) struct Preferences {
     pub advanced_generation: bool,
     pub hotkeys: crate::hotkeys::Bindings,
     pub close_quits: bool,
+    pub hide_discord: bool,
     pub gpu: Option<String>,
     pub generation: Generation,
 }
@@ -711,6 +712,9 @@ impl Preferences {
         }
         if self.close_quits != previous.close_quits {
             disk.close_quits = self.close_quits;
+        }
+        if self.hide_discord != previous.hide_discord {
+            disk.hide_discord = self.hide_discord;
         }
         if self.gpu != previous.gpu {
             disk.gpu = self.gpu.clone();

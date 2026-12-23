@@ -151,6 +151,98 @@ fn a_half_size_frame_averages_blocks_and_knows_repeats() {
     ));
 }
 
+fn noise(size: (u32, u32)) -> Vec<u8> {
+    (0..size.0 * size.1 * 4)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 23) as u8)
+        .collect()
+}
+
+fn copied(gpu: &mut Gpu, source: &GpuFrame, size: (u32, u32)) -> Option<Arc<GpuFrame>> {
+    match gpu.copy(source, size).expect("the copy queue works") {
+        Accepted::New(frame) => Some(frame),
+        Accepted::Repeat => None,
+        _ => panic!("neither new nor a repeat"),
+    }
+}
+
+fn copies_exactly_and_finds_one_pixel(size: (u32, u32)) {
+    let mut gpu = Gpu::new();
+    let mut pixels = noise(size);
+    let source = gpu.shared(size, &pixels);
+    let first = copied(&mut gpu, &source, size).expect("the first frame is new");
+    assert!(first.read().unwrap()[..] == pixels[..], "the copy is exact");
+    assert!(copied(&mut gpu, &source, size).is_none(), "a repeat");
+    let width = size.0 as usize;
+    for (x, y) in [(width - 1, 0), (0, size.1 as usize - 1), (7, 1), (9, 40)] {
+        pixels[(y * width + x) * 4 + 1] ^= 1;
+        gpu.repaint(&source, &pixels);
+        let changed = copied(&mut gpu, &source, size)
+            .unwrap_or_else(|| panic!("one pixel at {x}, {y} is new"));
+        assert!(changed.read().unwrap()[..] == pixels[..]);
+        assert!(copied(&mut gpu, &source, size).is_none(), "then a repeat");
+    }
+    assert!(gpu.pool.len() <= 3, "pool of {}", gpu.pool.len());
+}
+
+#[test]
+fn the_copy_queue_copies_exactly_and_finds_one_pixel() {
+    copies_exactly_and_finds_one_pixel((1920, 1080));
+    copies_exactly_and_finds_one_pixel((257, 131));
+}
+
+#[test]
+fn the_copy_queue_finds_one_pixel_in_4k() {
+    copies_exactly_and_finds_one_pixel((3840, 2160));
+}
+
+#[test]
+fn the_copy_queue_takes_a_part_of_a_larger_texture() {
+    let mut gpu = Gpu::new();
+    let pixels = noise((64, 48));
+    let source = gpu.shared((64, 48), &pixels);
+    let read = copied(&mut gpu, &source, (40, 30)).unwrap().read().unwrap();
+    for y in 0..30 {
+        assert_eq!(
+            &read[y * 160..][..160],
+            &pixels[y * 256..][..160],
+            "row {y}"
+        );
+    }
+}
+
+#[test]
+fn the_copy_queue_knows_a_repeat_from_a_full_pool() {
+    let mut gpu = Gpu::new();
+    gpu.limit = 4;
+    let size = (64, 64);
+    let mut pixels = noise(size);
+    let source = gpu.shared(size, &pixels);
+    let mut held = Vec::new();
+    for n in 0..4 {
+        pixels[0] = n;
+        gpu.repaint(&source, &pixels);
+        held.push(copied(&mut gpu, &source, size).unwrap());
+    }
+    assert!(matches!(gpu.copy(&source, size), Some(Accepted::Repeat)));
+    pixels[0] = 200;
+    gpu.repaint(&source, &pixels);
+    assert!(matches!(gpu.copy(&source, size), Some(Accepted::Busy)));
+    held.remove(0);
+    assert!(copied(&mut gpu, &source, size).is_some(), "still new");
+}
+
+#[test]
+fn a_texture_that_is_not_shared_goes_the_old_way() {
+    let mut gpu = Gpu::new();
+    let pixels = noise((64, 64));
+    let source = gpu.source((64, 64), &pixels);
+    let copied = gpu
+        .frames
+        .copy(&gpu.context, &source, (64, 64), &gpu.pool)
+        .unwrap();
+    assert!(copied.is_none());
+}
+
 #[test]
 #[ignore = "a measurement; needs a GPU"]
 fn a_repeat_costs_this_much_gpu_time() {

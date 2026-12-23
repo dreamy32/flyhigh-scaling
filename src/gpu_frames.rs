@@ -1,3 +1,5 @@
+mod copy_queue;
+
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -5,12 +7,14 @@ use std::sync::{
 
 use crate::{source_clock::Changed, zones::ROWS};
 use anyhow::{Context, Result, ensure};
+use copy_queue::{CopyQueue, Seen};
 use windows::{
     Win32::{
         Foundation::HANDLE,
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, Fxc::D3DCompile},
             Direct3D11::*,
+            Direct3D12::ID3D12Resource,
             Dxgi::{
                 Common::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -31,6 +35,7 @@ pub(crate) struct GpuFrame {
     view: ID3D11ShaderResourceView,
     target: ID3D11UnorderedAccessView,
     handle: Owned<HANDLE>,
+    copied_by: OnceLock<ID3D12Resource>,
 }
 
 pub(crate) static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -85,6 +90,7 @@ impl GpuFrame {
                 view: view.context("No shared texture view")?,
                 target: target.context("No shared texture target")?,
                 handle: Owned::new(handle),
+                copied_by: OnceLock::new(),
             })
         }
     }
@@ -239,6 +245,13 @@ pub(crate) struct Frames {
     flag: ID3D11Buffer,
     flag_view: ID3D11UnorderedAccessView,
     flag_read: ID3D11Buffer,
+    copies: Copies,
+}
+
+enum Copies {
+    Untried,
+    On(CopyQueue),
+    Off,
 }
 
 impl Frames {
@@ -310,6 +323,7 @@ impl Frames {
                 flag,
                 flag_view: flag_view.context("No comparison view")?,
                 flag_read: flag_read.context("No comparison readback")?,
+                copies: Copies::Untried,
             })
         }
     }
@@ -324,7 +338,10 @@ impl Frames {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             source.GetDesc(&mut desc);
             ensure!(
-                desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.SampleDesc.Count == 1,
+                matches!(
+                    desc.Format,
+                    DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM
+                ) && desc.SampleDesc.Count == 1,
                 "Unsupported capture format {:?}",
                 desc.Format
             );
@@ -383,6 +400,69 @@ impl Frames {
             context.CopySubresourceRegion(copy, 0, 0, 0, 0, source, 0, Some(&region));
             Ok(view.clone())
         }
+    }
+
+    pub(crate) fn copy(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+        size: (u32, u32),
+        pool: &FramePool,
+    ) -> Result<Option<Accepted>> {
+        if matches!(self.copies, Copies::Off) || !copy_queue::takes(source) {
+            return Ok(None);
+        }
+        if matches!(self.copies, Copies::Untried) {
+            self.copies = match CopyQueue::new(&self.device) {
+                Ok(queue) => Copies::On(queue),
+                Err(error) => {
+                    copies_off(&error);
+                    Copies::Off
+                }
+            };
+        }
+        let Copies::On(queue) = &mut self.copies else {
+            return Ok(None);
+        };
+        if (self.previous.as_ref()).is_some_and(|previous| previous.size != size) {
+            self.previous = None;
+        }
+        let frame = match pool.take(&self.device, size) {
+            Ok(frame) => Ok(frame),
+            Err(Accepted::Busy) => Err(Accepted::Busy),
+            Err(accepted) => return Ok(Some(accepted)),
+        };
+        let looked = queue.look(
+            source,
+            size,
+            frame.as_deref().ok(),
+            self.previous.as_deref(),
+        );
+        let new = match looked {
+            Ok(Seen::New) => true,
+            Ok(Seen::Same) => false,
+            Ok(Seen::Unsure) => self.changed(context, source, size, size)? != [0; ROWS],
+            Err(error) => {
+                copies_off(&error);
+                self.copies = Copies::Off;
+                return Ok(None);
+            }
+        };
+        if !new {
+            return Ok(Some(Accepted::Repeat));
+        }
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(busy) => return Ok(Some(busy)),
+        };
+        if let Copies::On(queue) = &mut self.copies
+            && let Err(error) = queue.keep(&frame)
+        {
+            copies_off(&error);
+            self.copies = Copies::Off;
+        }
+        self.previous = Some(frame.clone());
+        Ok(Some(Accepted::New(frame)))
     }
 
     fn changed(
@@ -484,6 +564,10 @@ impl Frames {
         self.previous = Some(frame.clone());
         Ok(Accepted::New(frame))
     }
+}
+
+fn copies_off(error: &anyhow::Error) {
+    crate::diagnostics::event("warn", "capture.copy_queue", None, format!("{error:#}"));
 }
 
 fn compare_shader(write: bool) -> Result<&'static [u8]> {

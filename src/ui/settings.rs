@@ -172,6 +172,7 @@ impl Panel {
             }
             SettingsTab::Interface => {
                 self.app.prefs.close_quits = defaults.close_quits;
+                self.app.prefs.hide_discord = defaults.hide_discord;
                 self.set_appearance(defaults.appearance, window, cx);
             }
             SettingsTab::Shortcut => {
@@ -373,18 +374,11 @@ impl Panel {
 
     fn gpu_row(&self, cx: &mut Context<Self>) -> Row {
         let t = theme(cx);
-        let chosen = self.app.prefs.gpu.clone();
-        let current: SharedString = match &chosen {
-            None => "Automatic".into(),
-            Some(selector) => self
-                .gpus
-                .iter()
-                .find(|gpu| &gpu.selector == selector)
-                .map_or_else(
-                    || format!("{selector}, not found").into(),
-                    |gpu| gpu.name.clone().into(),
-                ),
-        };
+        let picked = (self.app.prefs.gpu.as_deref())
+            .and_then(|choice| crate::adapters::chosen(&self.gpus, choice));
+        let chosen = picked.map(|gpu| gpu.selector.clone());
+        let current: SharedString =
+            picked.map_or_else(|| "Automatic".into(), |gpu| gpu.name.clone().into());
         let open = self.gpu_menu;
         let picker = dropdown(
             "gpu",
@@ -757,7 +751,7 @@ impl Panel {
         rows.push(
             Row::new("gpu-priority", "GPU priority")
                 .badge("Recommended: Realtime")
-                .hint("Realtime: generation goes ahead of the game's own work on the GPU, so new frames stay on time when the game fills it; the game keeps its GPU time, a little later.\nNormal: generation waits its turn like any program.")
+                .hint("Realtime: new frames go ahead of the game's work. Costs it FPS when it fills the GPU.\nNormal: gives that FPS back, new frames come a little later.")
                 .end(pills(&gpu_priority)),
         );
         rows.push(
@@ -952,12 +946,13 @@ impl Panel {
     }
 
     fn chosen_gpu(&self) -> Option<&crate::adapters::Gpu> {
-        match &self.app.prefs.gpu {
-            Some(selector) => self.gpus.iter().find(|gpu| gpu.selector == *selector),
-            None => crate::adapters::capture()
-                .and_then(|capture| self.gpus.iter().find(|gpu| gpu.selector == capture))
-                .or(self.gpus.first()),
-        }
+        (self.app.prefs.gpu.as_deref())
+            .and_then(|choice| crate::adapters::chosen(&self.gpus, choice))
+            .or_else(|| {
+                crate::adapters::capture()
+                    .and_then(|capture| crate::adapters::chosen(&self.gpus, &capture))
+            })
+            .or(self.gpus.first())
     }
 
     fn asked_factor(&self) -> Option<u32> {
@@ -1484,6 +1479,7 @@ impl Panel {
             )
         });
         let to_tray = !self.app.prefs.close_quits;
+        let discord = !self.app.prefs.hide_discord;
         stack().child(group(
             [
                 Row::new("theme", "Theme").end(pill),
@@ -1493,6 +1489,15 @@ impl Panel {
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.app.prefs.close_quits = to_tray;
                         panel.app.save_preferences();
+                        cx.notify();
+                    })),
+                Row::new("discord", "Discord status")
+                    .hint("Shows your FPS in your Discord profile, without the game's name.")
+                    .end(Switch::new(discord))
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.app.prefs.hide_discord = discord;
+                        panel.app.save_preferences();
+                        panel.app.update_discord();
                         cx.notify();
                     })),
             ],
