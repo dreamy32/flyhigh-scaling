@@ -1528,6 +1528,12 @@ fn the_stage_budget_counts_the_frames_the_output_rate_asks_for() {
     };
     assert_eq!(factor(&display, pace(165, 60.0)), 3);
     assert_eq!(
+        factor(&display, pace(120, 144.0)),
+        2,
+        "the engine refuses 1, and a page that scrolls comes this fast"
+    );
+    assert_eq!(factor(&auto, pace(120, 100.0)), 2);
+    assert_eq!(
         factor(&display, pace(0, 60.0)),
         0,
         "the engine's own default"

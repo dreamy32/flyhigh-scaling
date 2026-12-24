@@ -773,7 +773,8 @@ fn factor(generation: &crate::preferences::Generation, pace: Pace) -> u32 {
     } else {
         60.0
     };
-    let per_source = |rate: f64| (rate / source).round().clamp(1.0, 32.0) as u32;
+    // the engine takes 0 or 2 and up: a source as fast as the output still has a stream for when it slows down
+    let per_source = |rate: f64| (rate / source).round().clamp(2.0, 32.0) as u32;
     let display = (pace.refresh_hz > 0).then(|| per_source(f64::from(pace.refresh_hz)));
     match generation.rate {
         OutputRate::Multiplier => generation.factor,
