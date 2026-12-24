@@ -634,13 +634,15 @@ impl Receiver {
                     let copied = Instant::now();
                     match &accepted {
                         Accepted::New(_) => self.rhythm.new_frame(composed),
-                        Accepted::Repeat | Accepted::Aside => self.rhythm.repeat(),
+                        Accepted::Repeat | Accepted::Aside | Accepted::Seen(_) => {
+                            self.rhythm.repeat();
+                        }
                         Accepted::Busy | Accepted::Waiting => {}
                     }
                     let what = match &accepted {
                         Accepted::New(_) => "new",
                         Accepted::Repeat => "same",
-                        Accepted::Aside => "aside",
+                        Accepted::Aside | Accepted::Seen(_) => "aside",
                         Accepted::Busy => "busy",
                         Accepted::Waiting => "waiting",
                     };
@@ -655,6 +657,10 @@ impl Receiver {
                             Some(gpu)
                         }
                         Accepted::Repeat | Accepted::Aside => None,
+                        Accepted::Seen(gpu) => {
+                            self.shared.page_changed(size, composed, gpu);
+                            None
+                        }
                         Accepted::Busy => {
                             self.shared.capture_busy();
                             None

@@ -156,7 +156,11 @@ fn a_video_is_found_within_a_few_frames() {
         page.still(1000.0);
         let (at, view) = page.views[1];
         assert!(at <= within, "{at} ms at {interval}");
-        assert_eq!(view.area, Some(rect(1, 2, 23, 15)), "a cell more around");
+        assert_eq!(
+            view.area,
+            Some(VIDEO),
+            "its frames fill it: the edges are sure"
+        );
         assert_eq!(page.views.len(), 2, "{:?}", page.views);
     }
 }
@@ -512,4 +516,56 @@ fn the_largest_part_that_holds_together() {
 fn pixels_round_outwards() {
     assert_eq!(pixels(WINDOW, (2560, 1440)), (0, 0, 2560, 1440));
     assert_eq!(pixels(rect(1, 1, 3, 2), (1000, 500)), (31, 27, 94, 56));
+}
+
+#[test]
+fn a_small_video_on_a_page_of_its_own_is_not_the_last_ones_place() {
+    let mut page = Page::new(144, Some((rect(2, 1, 30, 18), FILM)));
+    page.still(3000.0);
+    // another page opens: all of it is drawn anew, with a small video on it
+    let small = rect(4, 5, 19, 14);
+    page.video = Some((small, FILM));
+    let from = page.now;
+    page.run(6000.0, |now| {
+        if now - from < 20.0 {
+            vec![WINDOW]
+        } else {
+            vec![]
+        }
+    });
+    assert_eq!(page.view().area, Some(small), "{:?}", page.views);
+}
+
+#[test]
+fn a_window_that_leaves_fullscreen_has_the_video_somewhere_else() {
+    let mut page = playing();
+    page.tracked.set_window(true, 120);
+    page.still(3000.0);
+    page.tracked.set_window(false, 120);
+    let small = rect(4, 5, 19, 14);
+    page.video = Some((small, FILM));
+    page.still(3000.0);
+    assert_eq!(page.view().area, Some(small), "{:?}", page.views);
+}
+
+#[test]
+fn buttons_that_fade_over_the_video_do_not_end_it() {
+    let mut page = playing();
+    let views = page.views.len();
+    let frames = page.now;
+    for _ in 0..6 {
+        let from = page.now;
+        page.run(1500.0, |now| {
+            if now - from < 250.0 {
+                vec![rect(VIDEO.left, 8, VIDEO.right, VIDEO.bottom)]
+            } else {
+                vec![]
+            }
+        });
+    }
+    assert_eq!(page.views.len(), views, "{:?}", page.views);
+    // and they are no frames of it: one may come early as they end
+    let gaps = page.gaps(frames);
+    let early = gaps.iter().filter(|&&gap| gap < 0.7 * FILM);
+    assert!(early.count() <= 6, "{gaps:?}");
 }

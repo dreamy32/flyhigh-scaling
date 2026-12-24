@@ -23,9 +23,9 @@ pub(super) fn shown() -> bool {
     SHOWN.load(Ordering::Relaxed)
 }
 
-/// Green around a video that was found in a page, blue around a whole window or monitor.
-fn color(part: bool) -> [f32; 4] {
-    if part {
+/// Green around a video that was found, blue around a whole window or monitor.
+fn color(video: bool) -> [f32; 4] {
+    if video {
         [0.0, 0.9, 0.3, 1.0]
     } else {
         [0.1, 0.55, 1.0, 1.0]
@@ -37,20 +37,25 @@ fn width(frame_height: u32) -> i32 {
     (frame_height / 360).max(2) as i32
 }
 
-fn edges(size: (u32, u32), width: i32) -> [RECT; 4] {
-    let (right, bottom) = (size.0 as i32, size.1 as i32);
+fn edges(around: RECT, width: i32) -> [RECT; 4] {
+    let RECT {
+        left: x,
+        top: y,
+        right,
+        bottom,
+    } = around;
     let rect = |left, top, right, bottom| RECT {
         left,
         top,
         right,
         bottom,
     };
-    let width = width.min(right / 2).min(bottom / 2);
+    let width = width.min((right - x) / 2).min((bottom - y) / 2);
     [
-        rect(0, 0, right, width),
-        rect(0, bottom - width, right, bottom),
-        rect(0, width, width, bottom - width),
-        rect(right - width, width, right, bottom - width),
+        rect(x, y, right, y + width),
+        rect(x, bottom - width, right, bottom),
+        rect(x, y + width, x + width, bottom - width),
+        rect(right - width, y + width, right, bottom - width),
     ]
 }
 
@@ -58,9 +63,9 @@ pub(super) fn draw(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     target: &ID3D11Texture2D,
-    size: (u32, u32),
+    around: RECT,
     frame_height: u32,
-    part: bool,
+    video: bool,
 ) -> Result<()> {
     unsafe {
         let mut view = None;
@@ -68,8 +73,8 @@ pub(super) fn draw(
         let view = view.context("borders target")?;
         context.cast::<ID3D11DeviceContext1>()?.ClearView(
             &view,
-            &color(part),
-            Some(&edges(size, width(frame_height))),
+            &color(video),
+            Some(&edges(around, width(frame_height))),
         );
     }
     Ok(())
@@ -139,11 +144,23 @@ mod tests {
             D3D11_CPU_ACCESS_READ,
         )?;
         let picture = vec![77_u8; (size.0 * size.1 * 4) as usize];
-        for (part, wanted) in [(true, [0, 230, 77]), (false, [26, 140, 255])] {
+        let whole = (0, 0, size.0, size.1);
+        for (around, video, wanted) in [
+            (whole, true, [0, 230, 77]),
+            (whole, false, [26, 140, 255]),
+            ((20, 10, 60, 40), true, [0, 230, 77]),
+        ] {
+            let (left, top, right, bottom) = around;
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             unsafe {
                 context.UpdateSubresource(&target, 0, None, picture.as_ptr().cast(), size.0 * 4, 0);
-                draw(&device, &context, &target, size, 1080, part)?;
+                let rect = RECT {
+                    left: left as i32,
+                    top: top as i32,
+                    right: right as i32,
+                    bottom: bottom as i32,
+                };
+                draw(&device, &context, &target, rect, 1080, video)?;
                 context.CopyResource(&copy, &target);
                 context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             }
@@ -153,7 +170,13 @@ mod tests {
                         let at = (y * mapped.RowPitch + x * 4) as usize;
                         mapped.pData.cast::<u8>().add(at).cast::<[u8; 4]>().read()
                     };
-                    let edge = x < 3 || y < 3 || x >= size.0 - 3 || y >= size.1 - 3;
+                    let within = |inset: u32| {
+                        x >= left + inset
+                            && y >= top + inset
+                            && x < right - inset
+                            && y < bottom - inset
+                    };
+                    let edge = within(0) && !within(3);
                     let same = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 1;
                     if edge {
                         assert!(pixel.iter().zip(&wanted).all(same), "{x} {y}: {pixel:?}");
@@ -169,13 +192,18 @@ mod tests {
 
     #[test]
     fn they_fit_in_the_smallest_output() {
-        for size in [(1, 1), (3, 2), (64, 64)] {
-            for edge in edges(size, 6) {
+        for (right, bottom) in [(1, 1), (3, 2), (64, 64)] {
+            let around = RECT {
+                right,
+                bottom,
+                ..Default::default()
+            };
+            for edge in edges(around, 6) {
                 assert!(
                     edge.left <= edge.right && edge.top <= edge.bottom,
                     "{edge:?}"
                 );
-                assert!(edge.right <= size.0 as i32 && edge.bottom <= size.1 as i32);
+                assert!(edge.right <= right && edge.bottom <= bottom);
             }
         }
         assert_eq!((width(1080), width(2160), width(300)), (3, 6, 2));

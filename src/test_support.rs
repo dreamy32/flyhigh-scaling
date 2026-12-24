@@ -169,7 +169,7 @@ impl Gpu {
         let source = self.source(size, pixels);
         match self.accept(&source, size) {
             Accepted::New(frame) => Some(frame),
-            Accepted::Repeat | Accepted::Aside => None,
+            Accepted::Repeat | Accepted::Aside | Accepted::Seen(_) => None,
             Accepted::Busy | Accepted::Waiting => panic!("the pool ran out"),
         }
     }

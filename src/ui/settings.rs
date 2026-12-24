@@ -1402,7 +1402,7 @@ impl Panel {
                     .on_click(|_, _, _| crate::diagnostics::reveal()),
             );
         let borders = Row::new("borders", "Show borders")
-            .hint("A border around what FlyHighScaling covers at this moment, to see what it chose.\nGreen: a video it found in a browser's page, with Video only in browsers.\nBlue: a whole window or monitor.\nNo border: what you see is the app itself.")
+            .hint("A border around what FlyHighScaling covers at this moment, to see what it chose.\nGreen: a video it found in a browser, with Video only in browsers.\nBlue: a whole window or monitor.\nNo border: what you see is the app itself.")
             .end(Switch::new(self.app.prefs.show_borders))
             .on_click(cx.listener(|panel, _, _, cx| {
                 panel.app.prefs.show_borders = !panel.app.prefs.show_borders;

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
             Direct3D11::{
                 D3D11_BOX, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Texture2D,
@@ -32,6 +32,47 @@ const BUFFERS: u32 = 3;
 const RECENT: usize = 1;
 const MOVE_AFTER: u32 = 120;
 
+/// What of a frame is shown, and how.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Shows<'a> {
+    /// The part with the video; None is all of it.
+    pub(super) area: Option<GridRect>,
+    /// The page to put that part on, in the preview.
+    pub(super) page: Option<&'a Picture>,
+    pub(super) borders: Borders,
+}
+
+impl<'a> Shows<'a> {
+    fn part(&self, frame: &Picture) -> Option<(u32, u32, u32, u32)> {
+        self.area
+            .map(|area| pixels(area, (frame.width, frame.height)))
+    }
+
+    /// One of another size is of before the window changed its own.
+    fn under(&self, frame: &Picture) -> Option<&'a Picture> {
+        self.page.filter(|page| {
+            self.area.is_some() && (page.width, page.height) == (frame.width, frame.height)
+        })
+    }
+
+    fn size(&self, frame: &Picture) -> (u32, u32) {
+        match self.part(frame) {
+            Some((left, top, right, bottom)) if self.under(frame).is_none() => {
+                (right - left, bottom - top)
+            }
+            _ => (frame.width, frame.height),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Borders {
+    #[default]
+    None,
+    Whole,
+    Video,
+}
+
 pub(super) struct Flip {
     device: Option<(ID3D11Device, ID3D11DeviceContext)>,
     own: bool,
@@ -47,7 +88,6 @@ pub(super) struct Flip {
     overlay: Option<(std::sync::Arc<super::overlay::Image>, u64)>,
     painter: Option<super::overlay::Painter>,
     overlay_failed: bool,
-    borders_failed: bool,
     cursor: Option<super::cursor::Drawn>,
     cursor_painter: Option<super::overlay::Painter>,
     pub(super) cursor_failed: bool,
@@ -75,7 +115,6 @@ impl Flip {
                 overlay: None,
                 painter: None,
                 overlay_failed: false,
-                borders_failed: false,
                 cursor: None,
                 cursor_painter: None,
                 cursor_failed: false,
@@ -171,18 +210,10 @@ impl Flip {
         Ok(())
     }
 
-    pub(super) fn draw(
-        &mut self,
-        window: HWND,
-        frame: &Picture,
-        area: Option<GridRect>,
-    ) -> Result<()> {
+    pub(super) fn draw(&mut self, window: HWND, frame: &Picture, shows: Shows<'_>) -> Result<()> {
         self.choose_device(frame)?;
         let (device, context) = self.device.clone().context("No Direct3D 11 device")?;
-        let part = area.map(|area| pixels(area, (frame.width, frame.height)));
-        let size = part.map_or((frame.width, frame.height), |(left, top, right, bottom)| {
-            (right - left, bottom - top)
-        });
+        let size = shows.size(frame);
         let flags = if self.tearing {
             DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
         } else {
@@ -232,92 +263,7 @@ impl Flip {
             }
             let swapchain = self.swapchain.as_ref().unwrap().0.clone();
             let buffer: ID3D11Texture2D = swapchain.GetBuffer(0)?;
-            match self.captured(&device, &frame.pixels) {
-                Some(texture) => match part {
-                    None => context.CopyResource(&buffer, &texture),
-                    Some((left, top, right, bottom)) => {
-                        let part = D3D11_BOX {
-                            left,
-                            top,
-                            front: 0,
-                            right,
-                            bottom,
-                            back: 1,
-                        };
-                        context.CopySubresourceRegion(
-                            &buffer,
-                            0,
-                            0,
-                            0,
-                            0,
-                            &texture,
-                            0,
-                            Some(&part),
-                        );
-                    }
-                },
-                None => {
-                    let pixels = frame.pixels.bytes()?;
-                    let (left, top) = part.map_or((0, 0), |(left, top, ..)| (left, top));
-                    let first = (top as usize * frame.width as usize + left as usize) * 4;
-                    context.UpdateSubresource(
-                        &buffer,
-                        0,
-                        None,
-                        pixels[first..].as_ptr().cast(),
-                        frame.width * 4,
-                        0,
-                    );
-                }
-            }
-            if super::borders::shown() && !self.borders_failed {
-                let part = part.is_some();
-                let drawn =
-                    super::borders::draw(&device, &context, &buffer, size, frame.height, part);
-                if let Err(error) = drawn {
-                    crate::diagnostics::event("warn", "borders.failed", None, format!("{error:#}"));
-                    self.borders_failed = true;
-                }
-            }
-            if let Some((image, version)) = self.overlay.clone()
-                && !self.overlay_failed
-            {
-                if self.painter.as_ref().is_none_or(|p| p.device() != &device) {
-                    self.painter = super::overlay::Painter::new(&device).ok();
-                }
-                let painted = match self.painter.as_mut() {
-                    Some(painter) => {
-                        let place = (image.left as i32, image.top as i32);
-                        painter.paint(&context, &buffer, &image, version, place)
-                    }
-                    None => Err(anyhow::anyhow!("no overlay painter")),
-                };
-                if let Err(error) = painted {
-                    crate::diagnostics::event("warn", "overlay.failed", None, format!("{error:#}"));
-                    self.overlay_failed = true;
-                }
-            }
-            if let Some(cursor) = &self.cursor
-                && !self.cursor_failed
-            {
-                if self
-                    .cursor_painter
-                    .as_ref()
-                    .is_none_or(|p| p.device() != &device)
-                {
-                    self.cursor_painter = super::overlay::Painter::new(&device).ok();
-                }
-                let painted = match self.cursor_painter.as_mut() {
-                    Some(painter) => {
-                        painter.paint(&context, &buffer, &cursor.image, cursor.version, cursor.at)
-                    }
-                    None => Err(anyhow::anyhow!("no cursor painter")),
-                };
-                if let Err(error) = painted {
-                    crate::diagnostics::event("warn", "cursor.failed", None, format!("{error:#}"));
-                    self.cursor_failed = true;
-                }
-            }
+            self.compose(&device, &context, &buffer, frame, shows)?;
             let present = if self.tears {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
@@ -334,6 +280,141 @@ impl Flip {
         self.recent.push_back(frame.clone());
         if self.recent.len() > RECENT {
             self.recent.pop_front();
+        }
+        Ok(())
+    }
+
+    fn compose(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        buffer: &ID3D11Texture2D,
+        frame: &Picture,
+        shows: Shows<'_>,
+    ) -> Result<()> {
+        let whole = (frame.width, frame.height);
+        let part = shows.part(frame);
+        let page = shows.under(frame);
+        let at = part
+            .filter(|_| page.is_some())
+            .map_or((0, 0), |(left, top, ..)| (left, top));
+        unsafe {
+            if let Some(page) = page {
+                match self.captured(device, &page.pixels) {
+                    Some(texture) => context.CopyResource(buffer, &texture),
+                    None => context.UpdateSubresource(
+                        buffer,
+                        0,
+                        None,
+                        page.pixels.bytes()?.as_ptr().cast(),
+                        page.width * 4,
+                        0,
+                    ),
+                }
+            }
+            match self.captured(device, &frame.pixels) {
+                Some(texture) => match part {
+                    None => context.CopyResource(buffer, &texture),
+                    Some((left, top, right, bottom)) => {
+                        let part = D3D11_BOX {
+                            left,
+                            top,
+                            front: 0,
+                            right,
+                            bottom,
+                            back: 1,
+                        };
+                        context.CopySubresourceRegion(
+                            buffer,
+                            0,
+                            at.0,
+                            at.1,
+                            0,
+                            &texture,
+                            0,
+                            Some(&part),
+                        );
+                    }
+                },
+                None => {
+                    let pixels = frame.pixels.bytes()?;
+                    let (left, top) = part.map_or((0, 0), |(left, top, ..)| (left, top));
+                    let first = (top as usize * frame.width as usize + left as usize) * 4;
+                    let onto = part.filter(|_| page.is_some()).map(|part| D3D11_BOX {
+                        left: part.0,
+                        top: part.1,
+                        front: 0,
+                        right: part.2,
+                        bottom: part.3,
+                        back: 1,
+                    });
+                    context.UpdateSubresource(
+                        buffer,
+                        0,
+                        onto.as_ref().map(std::ptr::from_ref),
+                        pixels[first..].as_ptr().cast(),
+                        frame.width * 4,
+                        0,
+                    );
+                }
+            }
+            if shows.borders != Borders::None && super::borders::shown() {
+                let (width, height) = part.map_or(whole, |(left, top, right, bottom)| {
+                    (right - left, bottom - top)
+                });
+                let around = RECT {
+                    left: at.0 as i32,
+                    top: at.1 as i32,
+                    right: (at.0 + width) as i32,
+                    bottom: (at.1 + height) as i32,
+                };
+                let video = shows.borders == Borders::Video;
+                let drawn =
+                    super::borders::draw(device, context, buffer, around, frame.height, video);
+                if let Err(error) = drawn {
+                    crate::diagnostics::event("warn", "borders.failed", None, format!("{error:#}"));
+                    super::borders::show(false);
+                }
+            }
+            if let Some((image, version)) = self.overlay.clone()
+                && !self.overlay_failed
+            {
+                if self.painter.as_ref().is_none_or(|p| p.device() != device) {
+                    self.painter = super::overlay::Painter::new(device).ok();
+                }
+                let painted = match self.painter.as_mut() {
+                    Some(painter) => {
+                        let place = (image.left as i32, image.top as i32);
+                        painter.paint(context, buffer, &image, version, place)
+                    }
+                    None => Err(anyhow::anyhow!("no overlay painter")),
+                };
+                if let Err(error) = painted {
+                    crate::diagnostics::event("warn", "overlay.failed", None, format!("{error:#}"));
+                    self.overlay_failed = true;
+                }
+            }
+            if let Some(cursor) = &self.cursor
+                && !self.cursor_failed
+            {
+                if self
+                    .cursor_painter
+                    .as_ref()
+                    .is_none_or(|p| p.device() != device)
+                {
+                    self.cursor_painter = super::overlay::Painter::new(device).ok();
+                }
+                let painted = match self.cursor_painter.as_mut() {
+                    Some(painter) => {
+                        painter.paint(context, buffer, &cursor.image, cursor.version, cursor.at)
+                    }
+                    None => Err(anyhow::anyhow!("no cursor painter")),
+                };
+                if let Err(error) = painted {
+                    crate::diagnostics::event("warn", "cursor.failed", None, format!("{error:#}"));
+                    self.cursor_failed = true;
+                }
+            }
         }
         Ok(())
     }
@@ -471,5 +552,134 @@ impl VBlank {
         (self.intervals.len() >= INTERVALS / 2)
             .then(|| self.intervals.iter().min().copied())
             .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Arc, time::Instant};
+    use windows::Win32::Graphics::{
+        Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_1},
+        Direct3D11::*,
+    };
+
+    /// The preview shows the page as it is, with the video's part from the output.
+    #[test]
+    fn the_preview_puts_the_video_on_the_page() -> Result<()> {
+        let (mut device, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+        let device: ID3D11Device = device.context("WARP device")?;
+        let context: ID3D11DeviceContext = context.context("WARP context")?;
+        let (width, height) = (320_u32, 180_u32);
+        let picture = |value: u8, gpu: bool| -> Result<Picture> {
+            let bytes: Vec<u8> = (0..height * width)
+                .flat_map(|at| [value, (at % width) as u8, (at / width) as u8, 255])
+                .collect();
+            let pixels = if gpu {
+                let frame = crate::gpu_frames::GpuFrame::new(&device, (width, height))?;
+                unsafe {
+                    context.UpdateSubresource(
+                        frame.texture(),
+                        0,
+                        None,
+                        bytes.as_ptr().cast(),
+                        width * 4,
+                        0,
+                    );
+                }
+                Pixels::Gpu(Arc::new(frame))
+            } else {
+                Pixels::Cpu(bytes.into())
+            };
+            Ok(Picture {
+                sequence: 1,
+                width,
+                height,
+                arrived: Instant::now(),
+                pixels,
+                held: None,
+            })
+        };
+        let area = GridRect {
+            left: 4,
+            top: 5,
+            right: 19,
+            bottom: 14,
+        };
+        for gpu in [false, true] {
+            let (page, frame) = (picture(10, gpu)?, picture(200, gpu)?);
+            let mut flip = Flip::new(false)?;
+            flip.device = Some((device.clone(), context.clone()));
+            for (page, inside, outside) in [(Some(&page), 200, Some(10)), (None, 200, None)] {
+                let shows = Shows {
+                    area: Some(area),
+                    page,
+                    ..Default::default()
+                };
+                let size = shows.size(&frame);
+                let (left, top, right, bottom) = pixels(area, (width, height));
+                let texture = |usage, bind: u32, access: u32| -> Result<ID3D11Texture2D> {
+                    let mut texture = None;
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: size.0,
+                        Height: size.1,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: usage,
+                        BindFlags: bind,
+                        CPUAccessFlags: access,
+                        ..Default::default()
+                    };
+                    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+                    texture.context("texture")
+                };
+                let target = texture(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?;
+                let copy = texture(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
+                flip.compose(&device, &context, &target, &frame, shows)?;
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    context.CopyResource(&copy, &target);
+                    context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                }
+                // without a page the output is the part alone
+                let (x0, y0) = if page.is_some() { (0, 0) } else { (left, top) };
+                for y in 0..size.1 {
+                    for x in 0..size.0 {
+                        let pixel = unsafe {
+                            let at = (y * mapped.RowPitch + x * 4) as usize;
+                            mapped.pData.cast::<u8>().add(at).cast::<[u8; 4]>().read()
+                        };
+                        let (x, y) = (x + x0, y + y0);
+                        let video = (left..right).contains(&x) && (top..bottom).contains(&y);
+                        let value = if video {
+                            inside
+                        } else {
+                            outside.context("only the part")?
+                        };
+                        assert_eq!(pixel, [value, x as u8, y as u8, 255], "{gpu} {x} {y}");
+                    }
+                }
+                unsafe { context.Unmap(&copy, 0) };
+            }
+        }
+        Ok(())
     }
 }

@@ -46,7 +46,7 @@ fn a_change_is_told_by_its_cells() {
         seen.push(*cells);
         Counts::Aside
     });
-    assert!(matches!(taken, Accepted::Aside));
+    assert!(matches!(taken, Accepted::Aside | Accepted::Seen(_)));
     let both = gpu.source(size, &paint(5, 5, 90));
     let taken = gpu.accept_if(&both, size, size, &mut |cells| {
         seen.push(*cells);

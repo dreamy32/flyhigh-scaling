@@ -32,9 +32,11 @@ moment, to see what it chose:
 
 | Border | What it covers |
 |---|---|
-| Green | A video it found in a browser's page, with [Video only in browsers](settings.md#video-only-in-browsers-experimental) |
-| Blue | A whole window or monitor |
+| Green | A video it found in a browser, with [Video only in browsers](settings.md#video-only-in-browsers-experimental) |
+| Blue | A whole window or monitor, where it looks for no video |
 | None | Nothing: what you see is the app itself |
+
+In the **Preview window** the border is around the same part, in the picture of the whole window.
 
 ## Record a session
 

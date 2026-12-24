@@ -172,6 +172,8 @@ pub(crate) enum Accepted {
     New(Arc<GpuFrame>),
     Repeat,
     Aside,
+    /// No frame, but what the source shows now.
+    Seen(Arc<GpuFrame>),
     Busy,
     Waiting,
 }
@@ -570,8 +572,8 @@ impl Frames {
                     Counts::Frame => {}
                     Counts::Aside => return Ok(Accepted::Aside),
                     Counts::Seen => {
-                        self.previous = Some(frame);
-                        return Ok(Accepted::Aside);
+                        self.previous = Some(frame.clone());
+                        return Ok(Accepted::Seen(frame));
                     }
                 }
             }

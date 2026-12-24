@@ -213,6 +213,7 @@ pub(crate) struct WarpHud {
 struct State {
     metrics: Metrics,
     latest: Option<Picture>,
+    page: Option<Picture>,
     incoming: VecDeque<Picture>,
     dropped: u32,
     playback: Option<Playback>,
@@ -242,6 +243,8 @@ impl State {
 pub(crate) struct Shared {
     pub(crate) zones: Option<Observer>,
     shows_pages: AtomicBool,
+    /// The output is a window of its own: it has to show the page as well.
+    preview: bool,
     video_started: AtomicBool,
     video: Mutex<crate::video_area::VideoArea>,
     pub(crate) frame_pool: FramePool,
@@ -453,6 +456,33 @@ impl Shared {
     /// The newest frame of the source, as the window itself shows it.
     pub(crate) fn latest(&self) -> Option<Picture> {
         self.state.lock().unwrap().latest.clone()
+    }
+
+    /// The page has changed, its video has not.
+    pub(crate) fn page_changed(
+        &self,
+        (width, height): (u32, u32),
+        arrived: Instant,
+        gpu: Arc<crate::gpu_frames::GpuFrame>,
+    ) {
+        if !self.preview {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let sequence = state.latest.as_ref().map_or(0, |frame| frame.sequence);
+        state.page = Some(Picture {
+            sequence,
+            width,
+            height,
+            arrived,
+            pixels: Pixels::Gpu(gpu),
+            held: None,
+        });
+    }
+
+    /// The page with its video as the window shows it now, for the preview.
+    pub(crate) fn page(&self) -> Option<Picture> {
+        self.state.lock().unwrap().page.clone()
     }
 
     pub(crate) fn video_window(&self, fullscreen: bool) {
@@ -709,6 +739,9 @@ impl Shared {
             state.metrics.busy += 1;
         }
         state.incoming.push_back(picture.clone());
+        if self.preview {
+            state.page = Some(picture.clone());
+        }
         state.latest = Some(picture);
         self.work.notify_all();
         sequence
@@ -2031,7 +2064,8 @@ impl Session {
         let generation = generation.for_session();
         let shared = Arc::new(Shared {
             id,
-            shows_pages: AtomicBool::new(!preview && crate::capture::shows_pages(target)),
+            shows_pages: AtomicBool::new(crate::capture::shows_pages(target)),
+            preview,
             zones,
             generation: Mutex::new(generation),
             state: Mutex::new(State {

@@ -54,8 +54,17 @@ const SECOND: f64 = 1000.0;
 const LEARN_MS: f64 = 500.0;
 /// Another video takes over when it is this much larger.
 const LARGER: f64 = 1.5;
-/// How often only a part of the video moved before the rest counts as page: in a calm shot little moves.
-const SHRINK_AFTER: u32 = 40;
+/// How often only a part of the video moved before the rest counts as page: in a calm shot little moves. After the page
+/// was laid out anew twice is enough.
+const SHRINK_AFTER: usize = 40;
+const SHRINK_AFTER_PAGE: usize = 2;
+const PAGE_ANEW_MS: f64 = 5000.0;
+/// This share of what is around the video changed at once: another page, or it scrolled.
+const ANEW: f64 = 0.6;
+/// The cells most of its frames change fill this much of a video's rectangle. A glow and a calm shot do not.
+const SOLID: f64 = 0.7;
+/// A video found again this large where the last one was is the same one.
+const STILL_THERE: f64 = 0.6;
 /// A cell that changes with this share of the video's frames belongs to it.
 const OFTEN: f64 = 0.5;
 /// One outside its area has to change with this share of them: a glow around the video is drawn with every other one.
@@ -69,6 +78,9 @@ const FAST: f64 = 0.6;
 const NEXT: f64 = 1.5;
 /// So many changes of the page around the video, or so many of the last ones of the whole area, came faster than the
 /// video's frames: the page scrolls.
+/// The player's buttons fade in and out over the video this long at most, at every refresh or every other.
+const FADE_MS: f64 = 500.0;
+const FADE_NEXT: f64 = 2.5;
 const SCROLLS: usize = 3;
 const RUSHED: usize = 3;
 const RUSHED_OF: usize = 6;
@@ -96,6 +108,8 @@ pub(crate) struct View {
 
 struct Found {
     area: GridRect,
+    /// Its frames filled the area, so its edges are known.
+    sure: bool,
     hz: f64,
     beats: usize,
 }
@@ -108,6 +122,9 @@ pub(crate) struct VideoArea {
     recent: VecDeque<(f64, Changed)>,
     /// Where the last video was: the next one mostly plays there too.
     place: Option<GridRect>,
+    /// When the page was last laid out anew, and whether the window was since the last capture.
+    anew: f64,
+    resized: bool,
     likely: bool,
     starts: bool,
     /// The last video was soon lost again: the next one takes more even changes.
@@ -117,6 +134,7 @@ pub(crate) struct VideoArea {
 
 struct Video {
     area: GridRect,
+    sure: bool,
     hz: f64,
     since: f64,
     /// When its frames came, and those that changed as much as usual.
@@ -127,6 +145,8 @@ struct Video {
     /// Small changes before its next frame was due.
     early: u32,
     rushed: VecDeque<bool>,
+    /// The last change at this pace and the first one, with nothing around the video changed.
+    fade: Option<(f64, f64)>,
     next: VecDeque<bool>,
     scrolls: VecDeque<f64>,
     /// With how many of the last frames each cell changed, and which changed between two of them: the page's.
@@ -137,7 +157,10 @@ struct Video {
     busy: Changed,
     moved: Vec<u16>,
     learned: f64,
-    smaller: (u32, Option<GridRect>),
+    /// The rectangles that moved lately, and whether they were solid.
+    seen: VecDeque<(GridRect, bool)>,
+    /// When a larger or another rectangle was taken in: what is left of the one before has to go soon.
+    grown: Option<f64>,
 }
 
 impl VideoArea {
@@ -148,6 +171,7 @@ impl VideoArea {
             *self = Self {
                 fullscreen,
                 refresh_hz: self.refresh_hz,
+                resized: true,
                 ..Self::default()
             };
         }
@@ -169,12 +193,20 @@ impl VideoArea {
             self.recent.pop_front();
         }
         let whole = self.fullscreen;
+        let around = self.video.as_ref().map(|video| video.area).or(self.place);
+        if std::mem::take(&mut self.resized) || around.is_some_and(|area| lays_out(changed, area)) {
+            self.anew = now;
+        }
+        let anew = self.anew > 0.0 && now - self.anew < PAGE_ANEW_MS;
         if let Some(video) = &mut self.video {
+            if self.anew == now {
+                video.seen.clear();
+            }
             let area = video.area;
             let quick = self.refresh_hz > 0.0 && video.hz * QUICK > self.refresh_hz;
             let refresh = 1000.0 / self.refresh_hz;
             let capture = video
-                .capture(now, changed, whole, refresh)
+                .capture(now, changed, whole, refresh, anew)
                 .filter(|_| !quick);
             let Some(capture) = capture else {
                 // where 60 fps leaves no room, a video that goes there and back is one only for moments
@@ -213,17 +245,8 @@ impl VideoArea {
             return Capture::Page;
         };
         if found.enough(self.restless) {
-            let place = self
-                .place
-                .filter(|place| place.overlap(found.area) >= 0.5 || inside(found.area, *place));
-            let area = place.map_or(found.area, |place| around(place, found.area));
             let from = now - (found.beats - 1) as f64 * 1000.0 / found.hz;
-            self.video = Some(Video::new(
-                now,
-                area,
-                found.hz,
-                self.busy(from, found.beats),
-            ));
+            self.video = Some(Video::new(now, &found, self.busy(from, found.beats)));
             self.likely = false;
         }
         Capture::Frame
@@ -272,19 +295,14 @@ impl VideoArea {
         };
         let least = f64::from(count(&cells)) * SAME;
         let mut beats = Vec::new();
-        let mut areas = Vec::new();
+        let mut frames = Vec::new();
         for (at, before) in self.recent.iter().rev() {
             let same = both(before, &cells);
             if f64::from(count(&same)) < least {
                 continue;
             }
             beats.push(*at);
-            areas.push(
-                largest(before)
-                    .filter(|(rect, _)| rect.overlap(area) >= 0.5)
-                    .filter(|(rect, cells)| fills(cells, *rect))
-                    .map_or(area, |(rect, _)| rect),
-            );
+            frames.push(before);
         }
         // the frames of a video keep to a grid, give or take a refresh; a page that scrolls drifts off it
         let refresh = 1000.0
@@ -305,13 +323,14 @@ impl VideoArea {
             let even = off <= most * refresh;
             if even && hz >= SLOWEST_HZ && (self.refresh_hz == 0.0 || hz * ROOM <= self.refresh_hz)
             {
+                let (area, sure) = if self.fullscreen {
+                    (WINDOW, true)
+                } else {
+                    self.area_of(&frames[..count], area, there.map(|(place, _)| place))
+                };
                 return Some(Found {
-                    // not what came before them: a page that scrolled the video here
-                    area: if self.fullscreen {
-                        WINDOW
-                    } else {
-                        areas[..count].iter().copied().fold(area, around)
-                    },
+                    area,
+                    sure,
                     hz,
                     beats: count,
                 });
@@ -319,6 +338,38 @@ impl VideoArea {
             count -= 1;
         }
         None
+    }
+
+    /// The rectangle that most of these frames fill. One that is a part of where the last video was is that video in a
+    /// calm shot, unless the page is another one since.
+    fn area_of(
+        &self,
+        frames: &[&Changed],
+        last: GridRect,
+        place: Option<GridRect>,
+    ) -> (GridRect, bool) {
+        let mut counts = vec![0; CELLS];
+        for changed in frames {
+            add(&mut counts, changed);
+        }
+        let most = largest(&cells_of(&counts, frames.len() as f64 * MOSTLY));
+        let solid = most.filter(|(rect, cells)| {
+            count(cells) as usize >= SMALLEST && fills(cells, *rect, SOLID)
+        });
+        let now = self.recent.back().map_or(0.0, |(at, _)| *at);
+        let place = place.filter(|_| self.anew == 0.0 || now - self.anew > PAGE_ANEW_MS);
+        match (solid, place) {
+            (Some((rect, _)), Some(place)) if inside(rect, place) => (place, true),
+            (Some((rect, _)), _) => (rect, true),
+            (None, Some(place)) => (around(place, last), false),
+            (None, None) => {
+                let rects = frames.iter().filter_map(|changed| largest(changed));
+                let area = rects
+                    .filter(|(rect, cells)| rect.overlap(last) >= 0.5 && fills(cells, *rect, FULL))
+                    .fold(last, |area, (rect, _)| around(area, rect));
+                (area, false)
+            }
+        }
     }
 
     pub(crate) fn view(&mut self, now: f64) -> View {
@@ -332,7 +383,7 @@ impl VideoArea {
             },
             Some(video) => View {
                 hidden: false,
-                area: covered(video.area),
+                area: covered(video.area, video.sure),
             },
         }
     }
@@ -350,16 +401,18 @@ impl Found {
 }
 
 impl Video {
-    fn new(now: f64, area: GridRect, hz: f64, busy: Changed) -> Self {
+    fn new(now: f64, found: &Found, busy: Changed) -> Self {
         Self {
-            area,
-            hz,
+            area: found.area,
+            sure: found.sure,
+            hz: found.hz,
             since: now,
             counted: VecDeque::from([now]),
             broad: Some(now),
             usual: 0.0,
             early: 0,
             rushed: VecDeque::new(),
+            fade: None,
             next: VecDeque::new(),
             scrolls: VecDeque::new(),
             changes: vec![0; CELLS],
@@ -368,7 +421,8 @@ impl Video {
             busy,
             moved: vec![0; CELLS],
             learned: now,
-            smaller: (0, None),
+            seen: VecDeque::new(),
+            grown: None,
         }
     }
 
@@ -390,20 +444,33 @@ impl Video {
         changed: &Changed,
         fullscreen: bool,
         refresh: f64,
+        anew: bool,
     ) -> Option<Capture> {
         // a video as large as the window has no page to scroll, only bars its buttons lie on
-        if !fullscreen && covered(self.area).is_some() && self.scrolls(now, changed, refresh) {
+        if !fullscreen
+            && covered(self.area, self.sure).is_some()
+            && self.scrolls(now, changed, refresh)
+        {
             return None;
         }
         if !fullscreen && surrounds(changed, self.area) {
             return Some(Capture::Page);
         }
+        // what is as high as the window may be a page that scrolls
+        let fades = (fullscreen || self.area.top > 0 || self.area.bottom < ROWS)
+            && self.fades(now, changed, refresh);
         let period = 1000.0 / self.hz;
         let since = self.counted.back().map_or(f64::INFINITY, |last| now - last);
         let cells = f64::from(count(&within(changed, self.area)));
         // a part of the picture that moves faster than the video is the player's, even where a calm shot moves less
         let most = cells * 3.0 >= self.area.area() as f64;
         let soon = since < EARLY * period;
+        if fades && soon && cells > 0.0 {
+            for (between, changed) in self.between.iter_mut().zip(changed) {
+                *between |= changed;
+            }
+            return Some(Capture::Page);
+        }
         let broad = cells > 0.0 && cells * 2.0 >= self.usual && (most || !soon);
         if broad {
             if self.rushed.len() == RUSHED_OF {
@@ -441,8 +508,26 @@ impl Video {
         while self.counted.front().is_some_and(|&at| now - at > SECOND) {
             self.counted.pop_front();
         }
-        self.learn(now, changed, fullscreen);
+        self.learn(now, changed, fullscreen, anew);
         Some(Capture::Frame)
+    }
+
+    /// Something changes over the video at every refresh and nothing around it does: no page that scrolls.
+    fn fades(&mut self, now: f64, changed: &Changed, refresh: f64) -> bool {
+        let inside = within(changed, self.area);
+        if !self.sure || count(changed) != count(&inside) {
+            self.fade = None;
+            return false;
+        }
+        // a spinner, the bar of the time
+        if count(&inside) * 4 < self.area.area() as u32 {
+            return false;
+        }
+        let (last, first) = (self.fade)
+            .filter(|(last, _)| now - last < FADE_NEXT * refresh)
+            .unwrap_or((f64::NEG_INFINITY, now));
+        self.fade = Some((now, first));
+        now - last < NEXT * refresh && now - first < FADE_MS
     }
 
     fn scrolls(&mut self, now: f64, changed: &Changed, refresh: f64) -> bool {
@@ -467,7 +552,7 @@ impl Video {
     }
 
     /// The area from the cells that change with the video's frames, and its rate from when they came.
-    fn learn(&mut self, now: f64, changed: &Changed, fullscreen: bool) {
+    fn learn(&mut self, now: f64, changed: &Changed, fullscreen: bool, anew: bool) {
         let between = std::mem::take(&mut self.between);
         self.frames += 1;
         for cell in 0..CELLS {
@@ -486,53 +571,59 @@ impl Video {
             self.hz = (1000.0 / median(&gaps)).max(SLOWEST_HZ);
         }
         let frames = f64::from(self.frames);
-        let cells_of = |counts: &[u16], share: f64| {
-            let often = frames * share;
-            let mut cells = NOTHING;
-            for (cell, &count) in counts.iter().enumerate() {
-                if f64::from(count) >= often {
-                    cells[cell / COLS] |= 1 << (cell % COLS);
-                }
-            }
-            cells
-        };
-        let moving = cells_of(&self.changes, OFTEN);
-        let steady = cells_of(&self.changes, MOSTLY);
-        self.busy = cells_of(&self.moved, OFTEN);
+        let moving = cells_of(&self.changes, frames * OFTEN);
+        let steady = cells_of(&self.changes, frames * MOSTLY);
+        self.busy = cells_of(&self.moved, frames * OFTEN);
         self.changes.fill(0);
         self.moved.fill(0);
         self.frames = 0;
         if fullscreen {
             return;
         }
-        let grown = largest_from(&steady, &mask(self.area));
-        if let Some((rect, cells)) = grown.filter(|(rect, _)| !inside(*rect, self.area)) {
-            if fills(&cells, rect) {
-                self.area = around(self.area, rect);
-                self.smaller = (0, None);
-            }
+        let solid = largest_from(&steady, &mask(self.area))
+            .filter(|(rect, cells)| fills(cells, *rect, SOLID))
+            .map(|(rect, _)| rect);
+        if let Some(rect) = solid.filter(|&rect| !inside(rect, self.area)) {
+            let common = within(&mask(rect), self.area);
+            let moved = f64::from(count(&common)) < STILL_THERE * self.area.area() as f64;
+            self.area = if moved { rect } else { around(self.area, rect) };
+            self.sure = true;
+            self.seen.clear();
+            self.grown = Some(now);
             return;
         }
-        let Some((rect, _)) = largest(&within(&moving, self.area)) else {
+        let Some(rect) = solid.or_else(|| Some(largest(&within(&moving, self.area))?.0)) else {
             return;
         };
-        if (rect.area() as f64) < 0.8 * self.area.area() as f64 {
-            let (count, so_far) = self.smaller;
-            let all = so_far.map_or(rect, |so_far| around(so_far, rect));
-            self.smaller = (count + 1, Some(all));
-            if count + 1 >= SHRINK_AFTER && all.area() >= SMALLEST {
-                self.area = all;
-                self.smaller = (0, None);
-            }
-        } else {
-            self.smaller = (0, None);
+        if self.seen.len() == SHRINK_AFTER {
+            self.seen.pop_front();
+        }
+        self.seen.push_back((rect, solid.is_some()));
+        let all = self
+            .seen
+            .iter()
+            .fold(rect, |all, (rect, _)| around(all, *rect));
+        let sure = self.seen.iter().all(|(_, solid)| *solid);
+        let grown = self.grown.is_some_and(|at| now - at < PAGE_ANEW_MS);
+        if all == self.area {
+            self.sure |= sure;
+        } else if all.area() >= SMALLEST
+            && (self.seen.len() == SHRINK_AFTER
+                || (anew || grown) && sure && self.seen.len() >= SHRINK_AFTER_PAGE)
+        {
+            self.area = all;
+            self.sure = true;
+            self.seen.clear();
         }
     }
 }
 
-/// What the output covers for a video there; None is the whole window. A cell more on each side: an edge that was missed
-/// would show a strip of the video ahead of the rest.
-fn covered(area: GridRect) -> Option<GridRect> {
+/// What the output covers for a video there; None is the whole window. A cell more on each side until its edges are sure:
+/// one that was missed would show a strip of the video ahead of the rest.
+fn covered(area: GridRect, sure: bool) -> Option<GridRect> {
+    if sure {
+        return ((area.area() as f64) < WHOLE * CELLS as f64).then_some(area);
+    }
     let padded = GridRect {
         left: area.left.saturating_sub(1),
         top: area.top.saturating_sub(1),
@@ -644,8 +735,36 @@ fn count(cells: &Changed) -> u32 {
     cells.iter().map(|row| row.count_ones()).sum()
 }
 
-fn fills(cells: &Changed, rect: GridRect) -> bool {
-    f64::from(count(cells)) >= FULL * rect.area() as f64
+fn fills(cells: &Changed, rect: GridRect, share: f64) -> bool {
+    f64::from(count(cells)) >= share * rect.area() as f64
+}
+
+fn add(counts: &mut [u16], changed: &Changed) {
+    for (cell, times) in counts.iter_mut().enumerate() {
+        *times += u16::from(changed[cell / COLS] & 1 << (cell % COLS) != 0);
+    }
+}
+
+/// The cells that changed at least so many times.
+fn cells_of(counts: &[u16], often: f64) -> Changed {
+    let mut cells = NOTHING;
+    for (cell, &times) in counts.iter().enumerate() {
+        if f64::from(times) >= often {
+            cells[cell / COLS] |= 1 << (cell % COLS);
+        }
+    }
+    cells
+}
+
+/// Whether the page around the video changed, or all of the window where there is hardly a page around it.
+fn lays_out(changed: &Changed, video: GridRect) -> bool {
+    let all = count(changed) as usize;
+    let page = CELLS - video.area();
+    if page < SMALLEST {
+        return all as f64 >= 0.9 * CELLS as f64;
+    }
+    let outside = all - count(&within(changed, video)) as usize;
+    outside as f64 >= ANEW * page as f64
 }
 
 /// Whether something around the video changed and nothing in it: a player's glow, the shadow of its frame. The cells at

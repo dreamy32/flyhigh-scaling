@@ -76,7 +76,7 @@ pub(crate) fn uncapped() -> bool {
     UNCAPPED.load(Ordering::Relaxed)
 }
 
-use flip::{Flip, VBlank};
+use flip::{Borders, Flip, Shows, VBlank};
 
 thread_local! {
     static PAINT: RefCell<Option<(u32, u32, Vec<u8>)>> = const { RefCell::new(None) };
@@ -112,9 +112,9 @@ impl Presenter {
         }
     }
 
-    fn draw(&mut self, window: HWND, frame: &Picture, area: Option<GridRect>) -> Result<bool> {
+    fn draw(&mut self, window: HWND, frame: &Picture, shows: Shows<'_>) -> Result<bool> {
         match self {
-            Self::Flip(flip) => flip.draw(window, frame, area).map(|()| true),
+            Self::Flip(flip) => flip.draw(window, frame, shows).map(|()| true),
             Self::Gdi => {
                 let mut bgra = frame.pixels.bytes()?.to_vec();
                 crate::gpu_frames::swap_red_blue(&mut bgra);
@@ -478,6 +478,7 @@ pub(crate) fn run(
         ),
     );
     let mut shown: Option<(usize, u64)> = None;
+    let mut page_shown: Option<(usize, u64)> = None;
     let mut current: Option<(Picture, bool)> = None;
     let mut visible = preview;
     let mut message = MSG::default();
@@ -544,21 +545,28 @@ pub(crate) fn run(
             let Some(new_bounds) = target.bounds() else {
                 break;
             };
+            if shared.follows_video() {
+                shared.video_window(target.fullscreen());
+            }
+            let now_seen = shared.video_view(Instant::now());
+            if now_seen != seen {
+                seen = now_seen;
+                shared.log("info", "video.area", describe(seen));
+                if preview {
+                    // the video is some frames behind the page here too
+                    joining = (shared.page())
+                        .filter(|_| view.hidden && !seen.hidden)
+                        .map(|page| (Instant::now() + CATCHES_UP, page.arrived));
+                    shown = None;
+                }
+                // a hidden output keeps its place
+                view.hidden = seen.hidden;
+                if !seen.hidden && seen.area != view.area {
+                    view.area = seen.area;
+                    shown = None;
+                }
+            }
             if !preview {
-                if shared.follows_video() {
-                    shared.video_window(target.fullscreen());
-                }
-                let now_seen = shared.video_view(Instant::now());
-                if now_seen != seen {
-                    seen = now_seen;
-                    shared.log("info", "video.area", describe(seen));
-                    // a hidden output keeps its place
-                    view.hidden = seen.hidden;
-                    if !seen.hidden && seen.area != view.area {
-                        view.area = seen.area;
-                        shown = None;
-                    }
-                }
                 if view.hidden {
                     stepping.leave();
                 }
@@ -691,6 +699,16 @@ pub(crate) fn run(
         } else {
             shared.output(now, preview)
         };
+        // the preview has no window under it that shows the page
+        let page = (preview && shared.follows_video())
+            .then(|| shared.page())
+            .flatten();
+        let next = match &page {
+            Some(page) if view.hidden => Some((page.clone(), false)),
+            _ => next,
+        };
+        let page_key = page.as_ref().map(|page| page.pixels.key());
+        overlay_changed |= page_key != page_shown;
         let fresh = next
             .as_ref()
             .is_some_and(|(frame, _)| shown != Some(frame.pixels.key()));
@@ -780,7 +798,16 @@ pub(crate) fn run(
                 }
                 visible = true;
             }
-            if presenter.draw(handle, &frame, view.area)? {
+            let shows = Shows {
+                area: view.area.filter(|_| !(preview && view.hidden)),
+                page: page.as_ref(),
+                borders: match shared.follows_video() {
+                    true if preview && view.hidden => Borders::None,
+                    true => Borders::Video,
+                    false => Borders::Whole,
+                },
+            };
+            if presenter.draw(handle, &frame, shows)? {
                 if !visible {
                     unsafe {
                         let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
@@ -813,6 +840,7 @@ pub(crate) fn run(
                 }
             }
             shown = Some(key);
+            page_shown = page_key;
             overlay_changed = false;
         }
 
@@ -902,7 +930,9 @@ pub(crate) fn run(
         }
         let full = debug.load(Ordering::Relaxed);
         // over a browser it keeps its own window: the output comes and goes with the videos
-        let in_frame = matches!(presenter, Presenter::Flip(_)) && !aside && !shared.follows_video();
+        let in_frame = matches!(presenter, Presenter::Flip(_))
+            && !aside
+            && (preview || !shared.follows_video());
         if !in_frame && painter.take().is_some() && overlay_on {
             presenter.set_overlay(None);
             overlay_on = false;
