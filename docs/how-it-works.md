@@ -13,6 +13,11 @@ Windows Graphics Capture ──► shared D3D11 texture ──► FlyHigh stream
   takes little of the game's time. 36 rows are compared first; when they match, the whole frame is, so a repeat is never
   mistaken. Monitors and a render scale below 100 % are compared by a compute shader instead. Right after a new frame,
   the captures that can only repeat it are skipped.
+- **Browsers** (experimental, off by default: **Video only in browsers**). Windows captures the whole window as one
+  picture, so a chat or a hover effect looks like a frame of the video. What changes a large area at an even pace,
+  slower than the display, is taken as the video (`video_area.rs`): changes elsewhere are not its frames, small ones
+  inside it (the player's buttons) come with its next frame, and the output covers that area only. It comes back over
+  the picture that is there, and goes on once it has caught up.
 - **Generation.** FlyHigh writes new frames straight into textures the overlay copies to the screen, and signals them
   with a shared D3D11 fence: no trip through the CPU. FlyHigh runs on the GPU the capture is on.
 - **Scheduling.** FlyHigh's pacer ticks from the monitor's vblank, picks the multiplier and lowers it when generation

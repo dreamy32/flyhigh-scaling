@@ -269,6 +269,7 @@ impl Preset {
             camera_warp: generation.camera_warp,
             warp_fov: generation.warp_fov,
             mouse_path: generation.mouse_path,
+            video_only: generation.video_only,
             ..defaults
         };
         match self {
@@ -329,6 +330,8 @@ pub(crate) struct Generation {
     pub pin_hud: bool,
     pub motion_path: MotionPath,
     pub mouse_path: bool,
+    /// Experimental: in a browser, new frames for the video only, not for the whole page.
+    pub video_only: bool,
 }
 
 impl Default for Generation {
@@ -357,6 +360,7 @@ impl Default for Generation {
             pin_hud: true,
             motion_path: MotionPath::Auto,
             mouse_path: false,
+            video_only: false,
         }
     }
 }

@@ -32,7 +32,8 @@ use windows::{
 use crate::{
     capture::Target,
     session::{Picture, Shared},
-    zones::{COLS, ROWS},
+    video_area::View,
+    zones::{COLS, GridRect, ROWS},
 };
 
 mod aside;
@@ -110,9 +111,9 @@ impl Presenter {
         }
     }
 
-    fn draw(&mut self, window: HWND, frame: &Picture) -> Result<bool> {
+    fn draw(&mut self, window: HWND, frame: &Picture, area: Option<GridRect>) -> Result<bool> {
         match self {
-            Self::Flip(flip) => flip.draw(window, frame).map(|()| true),
+            Self::Flip(flip) => flip.draw(window, frame, area).map(|()| true),
             Self::Gdi => {
                 let mut bgra = frame.pixels.bytes()?.to_vec();
                 crate::gpu_frames::swap_red_blue(&mut bgra);
@@ -272,6 +273,8 @@ fn windows_above(window: HWND, area: RECT) -> Vec<Above> {
     found
 }
 
+/// The longest the output stands still when it comes back.
+const CATCHES_UP: Duration = Duration::from_millis(250);
 const PRESENT_LEAD: Duration = Duration::from_millis(1);
 const LEAST_GAP: f64 = 0.8;
 const ROOM_FOR: Duration = Duration::from_secs(1);
@@ -454,6 +457,10 @@ pub(crate) fn run(
         .context("The capture source is no longer visible.")?;
     let (window, mut presenter) = open_output(target, bounds, preview, tearing)?;
     let handle = window.0;
+    if matches!(presenter, Presenter::Gdi) {
+        // it draws whole pictures only
+        shared.stop_following_video();
+    }
     let mut vblank = VBlank::new(target.monitor());
     let timer = Timer::new();
     let mut hz = target.refresh_hz();
@@ -485,12 +492,14 @@ pub(crate) fn run(
     let mut next_sample = Instant::now() + Duration::from_secs(10);
     let mut hud_failed = false;
     let mut next_tick = Instant::now();
-    let tearing = matches!(&presenter, Presenter::Flip(flip) if flip.tearing());
-    let uncapped = tearing && uncapped();
+    let may_tear = matches!(&presenter, Presenter::Flip(flip) if flip.tearing());
+    let mut tearing;
+    let may_uncap = may_tear && uncapped();
+    let mut uncapped;
     let mut ways = [0_u32; 3];
     let mut way = hud::Way {
         mode: None,
-        tearing,
+        tearing: may_tear,
         gdi: matches!(presenter, Presenter::Gdi),
     };
     let mut painter: Option<hud::Painter> = None;
@@ -498,7 +507,7 @@ pub(crate) fn run(
     let mut composition = PastComposition::default();
     let poll_setting = std::env::var("FLYHIGHSCALING_POLL");
     let polls = poll_setting.as_deref() != Ok("0");
-    let always_polls = tearing && poll_setting.as_deref() == Ok("always");
+    let always_polls = poll_setting.as_deref() == Ok("always");
     let mut polled;
     let mut steady = Steady::default();
     let mut composed_since: Option<Instant> = None;
@@ -506,6 +515,10 @@ pub(crate) fn run(
     let mut last_poll = Instant::now();
     let mut stepping = aside::Aside::new(Instant::now());
     let mut aside = false;
+    let mut view = View::default();
+    let mut seen = View::default();
+    let mut placed = bounds;
+    let mut joining: Option<(Instant, Instant)> = None;
     let mut alpha_set = 255_u8;
     let mut pointer = cursor::Cursor::new();
     let mut pointer_drawn = false;
@@ -531,11 +544,29 @@ pub(crate) fn run(
                 break;
             };
             if !preview {
-                let moved = bounds != new_bounds;
+                if shared.follows_video() {
+                    shared.video_window(target.fullscreen());
+                }
+                let now_seen = shared.video_view(Instant::now());
+                if now_seen != seen {
+                    seen = now_seen;
+                    shared.log("info", "video.area", describe(seen));
+                    // a hidden output keeps its place
+                    view.hidden = seen.hidden;
+                    if !seen.hidden && seen.area != view.area {
+                        view.area = seen.area;
+                        shown = None;
+                    }
+                }
+                if view.hidden {
+                    stepping.leave();
+                }
+                let place = part_of(new_bounds, view.area);
+                let moved = placed != place;
                 if aside::window_moves(target, new_bounds) {
                     stepping.moving(Instant::now());
                 }
-                position_overlay(handle, target, new_bounds, moved)?;
+                position_overlay(handle, target, place, moved)?;
                 let waiting = refresh.as_ref().and_then(RefreshReader::take);
                 let read = if moved { refresh_of(target) } else { waiting };
                 if let Some(read) = read
@@ -553,6 +584,7 @@ pub(crate) fn run(
                     shown = None;
                 }
                 bounds = new_bounds;
+                placed = place;
             }
             check_layout = Instant::now() + Duration::from_millis(16);
         }
@@ -560,6 +592,13 @@ pub(crate) fn run(
         let period =
             exact_period.unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(hz.max(30))));
         polled = false;
+        // a video waits for its lookahead anyway: a frame sent in the middle of a refresh gains nothing and tears
+        tearing = may_tear && !shared.follows_video();
+        uncapped = may_uncap && tearing;
+        way.tearing = tearing;
+        if let Presenter::Flip(flip) = &mut presenter {
+            flip.set_tears(tearing);
+        }
         let uncapped_tick = if uncapped && past_composition {
             shared.uncapped_tick()
         } else {
@@ -636,6 +675,7 @@ pub(crate) fn run(
             timer.wait(period);
         }
         let now = Instant::now();
+        let mut joins = false;
         if !preview && visible && shared.failed() {
             unsafe {
                 let _ = ShowWindow(handle, SW_HIDE);
@@ -653,14 +693,30 @@ pub(crate) fn run(
         let fresh = next
             .as_ref()
             .is_some_and(|(frame, _)| shown != Some(frame.pixels.key()));
-        if let Some(next) = next {
+        let made = fresh && next.as_ref().is_some_and(|(_, generated)| *generated);
+        // the output is some frames behind the window it comes back over: it stands still until it has caught up, or
+        // the picture would jump back
+        let waits = match (joining, &next) {
+            (Some((until, _)), _) if now >= until => {
+                joining = None;
+                false
+            }
+            (Some((_, from)), Some((frame, _))) if frame.arrived >= from => {
+                joining = None;
+                false
+            }
+            (Some(_), _) => true,
+            (None, _) => false,
+        };
+        let fresh = fresh && !waits;
+        if let Some(next) = next.filter(|_| !waits) {
             current = Some(next);
         }
         let warped = current
             .as_ref()
             .and_then(|(frame, generated)| Some((shared.warp(frame)?, *generated && fresh)));
         let for_overlay = warped.is_none() && !fresh;
-        if warped.is_some() || fresh && current.as_ref().is_some_and(|(_, generated)| *generated) {
+        if warped.is_some() || made {
             stepping.made(now);
         } else if fresh {
             stepping.native(now);
@@ -668,9 +724,18 @@ pub(crate) fn run(
         if !preview && stepping.now(now) != aside {
             aside = !aside;
             next_hud = now;
+            joining = None;
+            joins = !aside && shared.follows_video();
+            if joins && let Some(latest) = shared.latest() {
+                joining = Some((now + CATCHES_UP, latest.arrived));
+                current = Some((latest, false));
+                overlay_changed = true;
+                stepping.join();
+            }
         }
         let alpha = stepping.alpha(aside, now);
-        if !preview && alpha != alpha_set {
+        // not before the window has that picture
+        if !preview && alpha != alpha_set && !joins {
             alpha_set = alpha;
             unsafe {
                 let _ = SetLayeredWindowAttributes(handle, COLORREF(0), alpha, LWA_ALPHA);
@@ -680,6 +745,7 @@ pub(crate) fn run(
             let size = current
                 .as_ref()
                 .filter(|_| !preview && !aside && visible && !flip.cursor_failed)
+                .filter(|_| view.area.is_none())
                 .map(|(frame, _)| (frame.width, frame.height));
             let (drawn, changed) = pointer.tick(handle, target, bounds, size, now);
             if drawn.is_some() != pointer_drawn {
@@ -713,7 +779,7 @@ pub(crate) fn run(
                 }
                 visible = true;
             }
-            if presenter.draw(handle, &frame)? {
+            if presenter.draw(handle, &frame, view.area)? {
                 if !visible {
                     unsafe {
                         let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
@@ -754,10 +820,12 @@ pub(crate) fn run(
             && unsafe { GetForegroundWindow() }.0 as isize == game
             && lookout.due(now)
         {
-            if way.mode == Some(0) && visible {
+            // one that is out of the way or covers a part of the window goes through DWM by itself
+            let whole = !shared.follows_video() || (!aside && view.area.is_none());
+            if way.mode == Some(0) && visible && whole {
                 let (shared, window) = (shared.clone(), handle.0 as isize);
                 lookout.look(move || {
-                    let programs = covering(HWND(window as _), bounds);
+                    let programs = covering(HWND(window as _), placed);
                     shared.cover.see(programs, Instant::now());
                 });
             } else {
@@ -789,7 +857,7 @@ pub(crate) fn run(
                             ),
                         );
                         if composed > plane + direct {
-                            let above: Vec<String> = windows_above(HWND(window as _), bounds)
+                            let above: Vec<String> = windows_above(HWND(window as _), placed)
                                 .iter()
                                 .map(Above::line)
                                 .collect();
@@ -832,7 +900,8 @@ pub(crate) fn run(
             next_log = now + Duration::from_millis(750);
         }
         let full = debug.load(Ordering::Relaxed);
-        let in_frame = matches!(presenter, Presenter::Flip(_)) && !aside;
+        // over a browser it keeps its own window: the output comes and goes with the videos
+        let in_frame = matches!(presenter, Presenter::Flip(_)) && !aside && !shared.follows_video();
         if !in_frame && painter.take().is_some() && overlay_on {
             presenter.set_overlay(None);
             overlay_on = false;
@@ -925,6 +994,39 @@ pub(crate) fn run(
         }
     }
     Ok(())
+}
+
+fn part_of(bounds: RECT, area: Option<GridRect>) -> RECT {
+    let Some(area) = area else {
+        return bounds;
+    };
+    let size = |from: i32, to: i32| (to - from).max(0) as u32;
+    let (left, top, right, bottom) = crate::video_area::pixels(
+        area,
+        (
+            size(bounds.left, bounds.right),
+            size(bounds.top, bounds.bottom),
+        ),
+    );
+    RECT {
+        left: bounds.left + left as i32,
+        top: bounds.top + top as i32,
+        right: bounds.left + right as i32,
+        bottom: bounds.top + bottom as i32,
+    }
+}
+
+fn describe(view: View) -> String {
+    match view {
+        View { hidden: true, .. } => "none: the window itself is shown".into(),
+        View { area: None, .. } => "the whole window".into(),
+        View {
+            area: Some(area), ..
+        } => format!(
+            "columns {}..{} of {COLS}, rows {}..{} of {ROWS}",
+            area.left, area.right, area.top, area.bottom
+        ),
+    }
 }
 
 fn position_overlay(window: HWND, target: Target, bounds: RECT, moved: bool) -> Result<()> {

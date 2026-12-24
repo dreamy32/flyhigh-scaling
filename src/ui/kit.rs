@@ -707,6 +707,15 @@ pub(crate) fn end_glyph(glyph: Glyph, ink: u32) -> Div {
     slot(GLYPH_SIZE, Icon::new(glyph).color(ink).size(GLYPH_SIZE))
 }
 
+pub(crate) fn section(title: &'static str, t: &Theme) -> Div {
+    div()
+        .pl(px(17.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color(t.muted))
+        .child(title)
+}
+
 pub(crate) fn group(rows: impl IntoIterator<Item = Row>, t: &Theme) -> Div {
     card(t)
         .flex_col()

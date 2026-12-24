@@ -11,7 +11,7 @@ use super::{
     kit::{
         Button, CONTROL_HEIGHT, Glyph, Icon, MENU_ITEM_HEIGHT, MENU_ITEM_INSET, ROW_HEIGHT, Row,
         Segmented, Stepper, choice_item, empty_state, group, menu, menu_label, muted, notice, page,
-        pop, slot, tabbable,
+        pop, section, slot, tabbable,
     },
     settings::{GPU_LIMIT_HINT, gpu_limit_stepper},
     theme::{Theme, color, theme},
@@ -604,14 +604,6 @@ impl Panel {
                 ));
             }
         }
-        let section = |title: &'static str| {
-            div()
-                .pl(px(17.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color(t.muted))
-                .child(title)
-        };
         let body = div()
             .id("app-dialog-body")
             .flex_1()
@@ -622,15 +614,15 @@ impl Panel {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(section("Generation"))
+            .child(section("Generation", &t))
             .child(group(generation, &t))
             .when(!game.is_empty(), |body| {
                 body.child(div().h(px(8.)))
-                    .child(section("Game"))
+                    .child(section("Game", &t))
                     .child(group(game, &t))
             })
             .child(div().h(px(8.)))
-            .child(section("Recognition"))
+            .child(section("Recognition", &t))
             .child(group([self.match_row(path, cx)], &t));
 
         let header = div()

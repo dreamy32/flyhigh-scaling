@@ -44,13 +44,13 @@ fn a_change_is_told_by_its_cells() {
     let taskbar = gpu.source(size, &paint(960, 1060, 90));
     let taken = gpu.accept_if(&taskbar, size, size, &mut |cells| {
         seen.push(*cells);
-        false
+        Counts::Aside
     });
     assert!(matches!(taken, Accepted::Aside));
     let both = gpu.source(size, &paint(5, 5, 90));
     let taken = gpu.accept_if(&both, size, size, &mut |cells| {
         seen.push(*cells);
-        true
+        Counts::Frame
     });
     assert!(matches!(taken, Accepted::New(_)));
     let mut expected = [0_u32; ROWS];
@@ -58,6 +58,16 @@ fn a_change_is_told_by_its_cells() {
     assert_eq!(seen[0], expected);
     expected[0] = 1;
     assert_eq!(seen[1], expected, "against the last frame that counted");
+    for (picture, counts) in [(&taskbar, Counts::Seen), (&both, Counts::Frame)] {
+        gpu.accept_if(picture, size, size, &mut |cells| {
+            seen.push(*cells);
+            counts
+        });
+    }
+    let mut corner = [0_u32; ROWS];
+    corner[0] = 1;
+    assert_ne!(seen[2], seen[3]);
+    assert_eq!(seen[3][0], corner[0], "against the capture before");
 }
 
 #[test]

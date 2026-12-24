@@ -46,6 +46,8 @@ mod tray;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod video_area;
+#[cfg(windows)]
 mod vram;
 #[cfg(windows)]
 #[cfg(windows)]

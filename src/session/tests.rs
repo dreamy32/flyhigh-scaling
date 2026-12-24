@@ -1909,3 +1909,27 @@ fn auto_leaves_the_compositor_room_instead_of_filling_the_display() {
     assert_eq!(composed(75., Some(3)), Some(3));
     assert_eq!(composed(130., None), None);
 }
+
+#[test]
+fn only_a_browser_with_video_only_on_and_content_on_auto_follows_its_video() {
+    let follows = |shows_pages, video_only, content| {
+        let shared = super::Shared {
+            shows_pages: AtomicBool::new(shows_pages),
+            generation: Mutex::new(Generation {
+                video_only,
+                content,
+                ..Generation::default()
+            }),
+            ..super::Shared::default()
+        };
+        let whole = shared.video_view(Instant::now()) == crate::video_area::View::default();
+        assert_eq!(whole, !shared.follows_video());
+        shared.follows_video()
+    };
+    assert!(follows(true, true, Content::Auto));
+    assert!(!follows(true, false, Content::Auto));
+    assert!(!follows(false, true, Content::Auto));
+    for content in [Content::Game, Content::Video, Content::Anime] {
+        assert!(!follows(true, true, content));
+    }
+}

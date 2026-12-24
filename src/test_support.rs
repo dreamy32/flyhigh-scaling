@@ -66,7 +66,9 @@ impl Gpu {
         source_size: (u32, u32),
         size: (u32, u32),
     ) -> Accepted {
-        self.accept_if(source, source_size, size, &mut |_| true)
+        self.accept_if(source, source_size, size, &mut |_| {
+            crate::gpu_frames::Counts::Frame
+        })
     }
 
     pub(crate) fn accept_if(
@@ -74,7 +76,7 @@ impl Gpu {
         source: &ID3D11Texture2D,
         source_size: (u32, u32),
         size: (u32, u32),
-        counts: &mut dyn FnMut(&crate::source_clock::Changed) -> bool,
+        counts: &mut dyn FnMut(&crate::source_clock::Changed) -> crate::gpu_frames::Counts,
     ) -> Accepted {
         loop {
             match self

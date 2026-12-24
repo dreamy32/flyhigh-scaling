@@ -38,7 +38,7 @@ use windows_capture::{
 
 use crate::{
     crosshair::Watch,
-    gpu_frames::{self, Accepted, Frames, GpuFrame},
+    gpu_frames::{self, Accepted, Counts, Frames, GpuFrame},
     pacing::host_ms,
     session::{Pixels, Shared},
     source_clock::SourceClock,
@@ -163,6 +163,16 @@ impl Target {
                 }
             }
         }
+    }
+
+    /// A window that fills its monitor without a frame, as browsers make it for a fullscreen video.
+    pub(crate) fn fullscreen(self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_CAPTION};
+        let Self::Window(raw) = self else {
+            return false;
+        };
+        let style = unsafe { GetWindowLongPtrW(HWND(raw as _), GWL_STYLE) } as u32;
+        style & WS_CAPTION.0 != WS_CAPTION.0 && self.fills_monitor()
     }
 
     pub(crate) fn start(
@@ -353,7 +363,7 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
     known.retain(|process_id, _| paths.contains_key(process_id));
     applications
 }
-const PLAYERS: &[&str] = &[
+const BROWSERS: &[&str] = &[
     "chrome.exe",
     "chromium.exe",
     "msedge.exe",
@@ -368,6 +378,9 @@ const PLAYERS: &[&str] = &[
     "thorium.exe",
     "arc.exe",
     "browser.exe",
+];
+
+const PLAYERS: &[&str] = &[
     "vlc.exe",
     "mpv.exe",
     "mpvnet.exe",
@@ -391,8 +404,17 @@ const PLAYERS: &[&str] = &[
 ];
 
 pub(crate) fn plays_video(target: Target) -> bool {
+    target_path(target).is_some_and(|path| is_player(&path))
+}
+
+/// A browser: its window shows a page, with or without a video.
+pub(crate) fn shows_pages(target: Target) -> bool {
+    target_path(target).is_some_and(|path| is_browser(&path))
+}
+
+fn target_path(target: Target) -> Option<String> {
     let Target::Window(hwnd) = target else {
-        return false;
+        return None;
     };
     let mut process_id = 0;
     unsafe {
@@ -401,11 +423,15 @@ pub(crate) fn plays_video(target: Target) -> bool {
             Some(&mut process_id),
         );
     }
-    application_path(process_id).is_some_and(|path| is_player(&path))
+    application_path(process_id)
+}
+
+fn is_browser(path: &str) -> bool {
+    BROWSERS.contains(&exe_name(path).as_str())
 }
 
 fn is_player(path: &str) -> bool {
-    PLAYERS.contains(&exe_name(path).as_str())
+    is_browser(path) || PLAYERS.contains(&exe_name(path).as_str())
 }
 
 pub(crate) fn application_path(process_id: u32) -> Option<String> {
@@ -651,6 +677,7 @@ impl Receiver {
                         .log("warn", "capture.gpu_fallback", format!("{error:#}"));
                     self.gpu_path = false;
                     self.frames = None;
+                    self.shared.stop_following_video();
                 }
             }
         }
@@ -717,6 +744,7 @@ impl Receiver {
         }
         let frames = self.frames.as_mut().unwrap();
         if self.shared.zones.is_none()
+            && !self.shared.follows_video()
             && source_size == size
             && let Some(accepted) = frames.copy(
                 frame.device_context(),
@@ -733,7 +761,15 @@ impl Receiver {
             source_size,
             size,
             &self.shared.frame_pool,
-            &mut |changed| self.clock.frame(host_ms(composed), changed),
+            &mut |changed| {
+                if self.shared.follows_video() {
+                    self.shared.video_capture(composed, changed)
+                } else if self.clock.frame(host_ms(composed), changed) {
+                    Counts::Frame
+                } else {
+                    Counts::Aside
+                }
+            },
         )
     }
 

@@ -3,7 +3,9 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D11::{ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Texture2D},
+            Direct3D11::{
+                D3D11_BOX, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Texture2D,
+            },
             Dxgi::{
                 Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
                 CreateDXGIFactory1, CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS,
@@ -20,7 +22,11 @@ use windows::{
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::session::{Picture, Pixels};
+use crate::{
+    session::{Picture, Pixels},
+    video_area::pixels,
+    zones::GridRect,
+};
 
 const BUFFERS: u32 = 3;
 const RECENT: usize = 1;
@@ -33,6 +39,7 @@ pub(super) struct Flip {
     factory: IDXGIFactory2,
     swapchain: Option<(IDXGISwapChain1, (u32, u32))>,
     tearing: bool,
+    tears: bool,
     opened: Option<HashMap<u64, ID3D11Texture2D>>,
     recent: VecDeque<Picture>,
     presents: VecDeque<(u32, std::time::Instant)>,
@@ -59,6 +66,7 @@ impl Flip {
                 factory,
                 swapchain: None,
                 tearing,
+                tears: tearing,
                 opened: Some(HashMap::new()),
                 recent: VecDeque::new(),
                 presents: VecDeque::new(),
@@ -80,6 +88,11 @@ impl Flip {
 
     pub(super) fn set_cursor(&mut self, cursor: Option<super::cursor::Drawn>) {
         self.cursor = cursor;
+    }
+
+    /// Whether frames go to the screen in the middle of a refresh, where the swap chain allows it.
+    pub(super) fn set_tears(&mut self, tears: bool) {
+        self.tears = self.tearing && tears;
     }
 
     pub(super) fn tearing(&self) -> bool {
@@ -156,10 +169,18 @@ impl Flip {
         Ok(())
     }
 
-    pub(super) fn draw(&mut self, window: HWND, frame: &Picture) -> Result<()> {
+    pub(super) fn draw(
+        &mut self,
+        window: HWND,
+        frame: &Picture,
+        area: Option<GridRect>,
+    ) -> Result<()> {
         self.choose_device(frame)?;
         let (device, context) = self.device.clone().context("No Direct3D 11 device")?;
-        let size = (frame.width, frame.height);
+        let part = area.map(|area| pixels(area, (frame.width, frame.height)));
+        let size = part.map_or((frame.width, frame.height), |(left, top, right, bottom)| {
+            (right - left, bottom - top)
+        });
         let flags = if self.tearing {
             DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
         } else {
@@ -210,14 +231,38 @@ impl Flip {
             let swapchain = self.swapchain.as_ref().unwrap().0.clone();
             let buffer: ID3D11Texture2D = swapchain.GetBuffer(0)?;
             match self.captured(&device, &frame.pixels) {
-                Some(texture) => context.CopyResource(&buffer, &texture),
+                Some(texture) => match part {
+                    None => context.CopyResource(&buffer, &texture),
+                    Some((left, top, right, bottom)) => {
+                        let part = D3D11_BOX {
+                            left,
+                            top,
+                            front: 0,
+                            right,
+                            bottom,
+                            back: 1,
+                        };
+                        context.CopySubresourceRegion(
+                            &buffer,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &texture,
+                            0,
+                            Some(&part),
+                        );
+                    }
+                },
                 None => {
                     let pixels = frame.pixels.bytes()?;
+                    let (left, top) = part.map_or((0, 0), |(left, top, ..)| (left, top));
+                    let first = (top as usize * frame.width as usize + left as usize) * 4;
                     context.UpdateSubresource(
                         &buffer,
                         0,
                         None,
-                        pixels.as_ptr().cast(),
+                        pixels[first..].as_ptr().cast(),
                         frame.width * 4,
                         0,
                     );
@@ -262,7 +307,7 @@ impl Flip {
                     self.cursor_failed = true;
                 }
             }
-            let present = if self.tearing {
+            let present = if self.tears {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
                 DXGI_PRESENT(0)

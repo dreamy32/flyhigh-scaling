@@ -10,7 +10,7 @@ use super::{
     kit::{
         Button, CONTROL_HEIGHT, Chevron, Glyph, Lit, Row, Segmented, Stepper, Switch, choice_item,
         disclosure, group, keys, menu, menu_divider, menu_label, meter, meters, muted, notice,
-        page, pop, stack, steady_digits, under_meters, within_window,
+        page, pop, section, stack, steady_digits, under_meters, within_window,
     },
     theme::{color, theme},
 };
@@ -713,8 +713,18 @@ impl Panel {
                 cx.notify();
             }),
         );
+        let video_only = Row::new("video-only", "Video only in browsers")
+            .hint("In a browser, with Content on Auto, only the video in the page gets new frames. The rest of the page stays the browser's own, without delay.\nA video gets its new frames a moment after it starts, the largest one if there are several. One faster than about half the monitor's rate may not be found.\nOff: the whole window gets them, page and video together.")
+            .end(Switch::new(g.video_only))
+            .on_click(set(|g| g.video_only = !g.video_only));
+        let experimental = stack()
+            .child(section("Experimental", &t))
+            .child(group([video_only], &t));
         if !open {
-            return stack().child(group(rows, &t)).child(disclosure);
+            return stack()
+                .child(group(rows, &t))
+                .child(disclosure)
+                .child(experimental);
         }
         let (basic, mut rows) = (rows, Vec::new());
         let game = !matches!(g.content, Content::Video | Content::Anime);
@@ -827,6 +837,7 @@ impl Panel {
             .child(group(basic, &t))
             .child(disclosure)
             .child(group(rows, &t))
+            .child(experimental)
     }
 
     fn memory(&self, t: &super::theme::Theme) -> Option<(Div, bool)> {

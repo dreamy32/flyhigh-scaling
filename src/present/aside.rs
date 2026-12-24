@@ -40,6 +40,18 @@ impl Aside {
         }
     }
 
+    /// Nothing to generate for: out of the way at once, until new frames come steadily again.
+    pub(super) fn leave(&mut self) {
+        self.idle = true;
+        self.shown = 0.0;
+        self.made.clear();
+    }
+
+    /// Back at once: what it shows is what is there already.
+    pub(super) fn join(&mut self) {
+        self.shown = 1.0;
+    }
+
     pub(super) fn moving(&mut self, now: Instant) {
         self.moved = Some(now);
     }
@@ -179,5 +191,22 @@ mod tests {
         assert_eq!(aside.alpha(false, at(start, 400)), 255);
         aside.moving(at(start, 401));
         assert_eq!(aside.alpha(true, at(start, 402)), 0);
+    }
+
+    #[test]
+    fn it_leaves_at_once_and_comes_back_with_steady_frames() {
+        let start = Instant::now();
+        let mut aside = Aside::new(start);
+        assert_eq!(aside.alpha(false, start), 255);
+        aside.leave();
+        assert!(aside.now(at(start, 8)));
+        assert_eq!(aside.alpha(true, at(start, 8)), 0);
+        for frame in 1..BACK_FRAMES as u64 {
+            aside.made(at(start, 8 * frame));
+            assert!(aside.now(at(start, 8 * frame)));
+        }
+        aside.made(at(start, 50));
+        assert!(!aside.now(at(start, 50)));
+        assert_eq!(aside.alpha(false, at(start, 300)), 255);
     }
 }

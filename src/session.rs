@@ -241,6 +241,9 @@ impl State {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) zones: Option<Observer>,
+    shows_pages: AtomicBool,
+    video_started: AtomicBool,
+    video: Mutex<crate::video_area::VideoArea>,
     pub(crate) frame_pool: FramePool,
     stopped: AtomicBool,
     id: u64,
@@ -412,6 +415,59 @@ impl Shared {
 
     pub(crate) fn plays_video(&self) -> bool {
         self.content() != Content::Game
+    }
+
+    /// Video only in browsers is on, with Content on Auto: the video in the page is found, and only the video is
+    /// generated for.
+    pub(crate) fn follows_video(&self) -> bool {
+        self.shows_pages.load(Ordering::Relaxed) && {
+            let generation = self.generation();
+            generation.video_only && generation.content == Content::Auto
+        }
+    }
+
+    pub(crate) fn stop_following_video(&self) {
+        let followed = self.follows_video();
+        self.shows_pages.store(false, Ordering::Relaxed);
+        if followed {
+            self.log("warn", "video.not_followed", "the whole window is used");
+        }
+    }
+
+    pub(crate) fn video_capture(
+        &self,
+        now: Instant,
+        changed: &crate::source_clock::Changed,
+    ) -> crate::gpu_frames::Counts {
+        let mut video = self.video.lock().unwrap();
+        let capture = video.capture(host_ms(now), changed);
+        if video.started() {
+            self.video_started.store(true, Ordering::Release);
+        }
+        match capture {
+            crate::video_area::Capture::Frame => crate::gpu_frames::Counts::Frame,
+            crate::video_area::Capture::Page => crate::gpu_frames::Counts::Seen,
+        }
+    }
+
+    /// The newest frame of the source, as the window itself shows it.
+    pub(crate) fn latest(&self) -> Option<Picture> {
+        self.state.lock().unwrap().latest.clone()
+    }
+
+    pub(crate) fn video_window(&self, fullscreen: bool) {
+        let refresh_hz = self.refresh_hz.load(Ordering::Relaxed);
+        let mut video = self.video.lock().unwrap();
+        video.set_window(fullscreen, refresh_hz);
+    }
+
+    /// What of the window the output covers now.
+    pub(crate) fn video_view(&self, now: Instant) -> crate::video_area::View {
+        if self.follows_video() {
+            self.video.lock().unwrap().view(host_ms(now))
+        } else {
+            crate::video_area::View::default()
+        }
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -1291,6 +1347,11 @@ impl Worker<'_> {
             slot,
         } = arrival;
         let arrived = frame.arrived;
+        if self.shared.video_started.swap(false, Ordering::AcqRel) {
+            // A new pacer: one that is reset keeps the rate it measured, and the pause before the video as an interval
+            // of it is up to 750 ms of delay, which shrink by 60 ms a second.
+            self.shared.new_playback(&self.runtime)?;
+        }
         let (id, requests, wants_pair) = {
             let mut state = self.shared.state.lock().unwrap();
             let Some(playback) = state.playback.as_mut() else {
@@ -1970,6 +2031,7 @@ impl Session {
         let generation = generation.for_session();
         let shared = Arc::new(Shared {
             id,
+            shows_pages: AtomicBool::new(!preview && crate::capture::shows_pages(target)),
             zones,
             generation: Mutex::new(generation),
             state: Mutex::new(State {
