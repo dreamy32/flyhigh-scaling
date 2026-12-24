@@ -1933,3 +1933,16 @@ fn only_a_browser_with_video_only_on_and_content_on_auto_follows_its_video() {
         assert!(!follows(true, true, content));
     }
 }
+
+#[test]
+fn only_a_preview_is_closed_by_the_user() {
+    for preview in [true, false] {
+        let shared = super::Shared {
+            preview,
+            ..super::Shared::default()
+        };
+        assert!(!shared.preview_closed.load(Ordering::Acquire));
+        shared.preview_closed();
+        assert_eq!(shared.preview_closed.load(Ordering::Acquire), preview);
+    }
+}

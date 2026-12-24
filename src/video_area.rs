@@ -13,6 +13,11 @@ use crate::{
     zones::{COLS, GridRect, ROWS},
 };
 
+mod painted;
+
+use painted::Painted;
+pub(crate) use painted::Part;
+
 const CELLS: usize = COLS * ROWS;
 const WINDOW: GridRect = GridRect {
     left: 0,
@@ -103,13 +108,15 @@ pub(crate) struct View {
     /// Nothing to generate for: the window itself is shown.
     pub hidden: bool,
     /// The part of the window the output covers; all of it when None.
-    pub area: Option<GridRect>,
+    pub area: Option<Part>,
 }
 
 struct Found {
     area: GridRect,
     /// Its frames filled the area, so its edges are known.
     sure: bool,
+    /// Its rectangle, where Windows tells what is painted.
+    part: Option<Part>,
     hz: f64,
     beats: usize,
 }
@@ -120,6 +127,9 @@ pub(crate) struct VideoArea {
     fullscreen: bool,
     refresh_hz: f64,
     recent: VecDeque<(f64, Changed)>,
+    /// What Windows said was painted with these.
+    painted: VecDeque<(f64, Vec<Part>)>,
+    paints: Vec<Part>,
     /// Where the last video was: the next one mostly plays there too.
     place: Option<GridRect>,
     /// When the page was last laid out anew, and whether the window was since the last capture.
@@ -135,6 +145,7 @@ pub(crate) struct VideoArea {
 struct Video {
     area: GridRect,
     sure: bool,
+    painted: Painted,
     hz: f64,
     since: f64,
     /// When its frames came, and those that changed as much as usual.
@@ -182,6 +193,11 @@ impl VideoArea {
         std::mem::take(&mut self.starts)
     }
 
+    /// Takes the rectangles Windows says were painted for the capture that comes next.
+    pub(crate) fn paints(&mut self, parts: Vec<Part>) {
+        self.paints = parts;
+    }
+
     /// Takes the cells that changed since the capture before.
     pub(crate) fn capture(&mut self, now: f64, changed: &Changed) -> Capture {
         self.recent.push_back((now, *changed));
@@ -191,6 +207,11 @@ impl VideoArea {
             .is_some_and(|(at, _)| now - at > RECENT_MS)
         {
             self.recent.pop_front();
+        }
+        let paints = std::mem::take(&mut self.paints);
+        self.painted.push_back((now, paints.clone()));
+        while (self.painted.front()).is_some_and(|(at, _)| now - at > RECENT_MS) {
+            self.painted.pop_front();
         }
         let whole = self.fullscreen;
         let around = self.video.as_ref().map(|video| video.area).or(self.place);
@@ -206,7 +227,7 @@ impl VideoArea {
             let quick = self.refresh_hz > 0.0 && video.hz * QUICK > self.refresh_hz;
             let refresh = 1000.0 / self.refresh_hz;
             let capture = video
-                .capture(now, changed, whole, refresh, anew)
+                .capture(now, changed, paints, whole, refresh, anew)
                 .filter(|_| !quick);
             let Some(capture) = capture else {
                 // where 60 fps leaves no room, a video that goes there and back is one only for moments
@@ -323,14 +344,22 @@ impl VideoArea {
             let even = off <= most * refresh;
             if even && hz >= SLOWEST_HZ && (self.refresh_hz == 0.0 || hz * ROOM <= self.refresh_hz)
             {
+                let paints: Vec<_> = (self.painted.iter())
+                    .filter(|(at, _)| beats[..count].contains(at))
+                    .map(|(_, parts)| parts)
+                    .collect();
+                let part = painted::repeated(&paints, &cells).filter(|_| !self.fullscreen);
                 let (area, sure) = if self.fullscreen {
                     (WINDOW, true)
+                } else if let Some(part) = part {
+                    (part.cells(), true)
                 } else {
                     self.area_of(&frames[..count], area, there.map(|(place, _)| place))
                 };
                 return Some(Found {
                     area,
                     sure,
+                    part,
                     hz,
                     beats: count,
                 });
@@ -383,7 +412,10 @@ impl VideoArea {
             },
             Some(video) => View {
                 hidden: false,
-                area: covered(video.area, video.sure),
+                area: match video.painted.part {
+                    Some(part) => Some(part).filter(|part| !part.is_whole()),
+                    None => covered(video.area, video.sure).map(Part::from),
+                },
             },
         }
     }
@@ -405,6 +437,7 @@ impl Video {
         Self {
             area: found.area,
             sure: found.sure,
+            painted: Painted::new(found.part),
             hz: found.hz,
             since: now,
             counted: VecDeque::from([now]),
@@ -442,6 +475,7 @@ impl Video {
         &mut self,
         now: f64,
         changed: &Changed,
+        paints: Vec<Part>,
         fullscreen: bool,
         refresh: f64,
         anew: bool,
@@ -454,6 +488,7 @@ impl Video {
             return None;
         }
         if !fullscreen && surrounds(changed, self.area) {
+            self.painted.page(changed);
             return Some(Capture::Page);
         }
         // what is as high as the window may be a page that scrolls
@@ -466,9 +501,7 @@ impl Video {
         let most = cells * 3.0 >= self.area.area() as f64;
         let soon = since < EARLY * period;
         if fades && soon && cells > 0.0 {
-            for (between, changed) in self.between.iter_mut().zip(changed) {
-                *between |= changed;
-            }
+            self.page(changed);
             return Some(Capture::Page);
         }
         let broad = cells > 0.0 && cells * 2.0 >= self.usual && (most || !soon);
@@ -496,9 +529,7 @@ impl Video {
             let quiet = self.broad.is_none_or(|at| now - at > 3.2 * period);
             if cells == 0.0 || soon || self.early > 0 && !quiet {
                 self.early += u32::from(cells > 0.0 && soon);
-                for (between, changed) in self.between.iter_mut().zip(changed) {
-                    *between |= changed;
-                }
+                self.page(changed);
                 return Some(Capture::Page);
             }
             self.usual += (cells - self.usual) * 0.1;
@@ -508,8 +539,15 @@ impl Video {
         while self.counted.front().is_some_and(|&at| now - at > SECOND) {
             self.counted.pop_front();
         }
-        self.learn(now, changed, fullscreen, anew);
+        self.learn(now, changed, paints, fullscreen, anew);
         Some(Capture::Frame)
+    }
+
+    /// Keeps what changed between two frames of the video.
+    fn page(&mut self, changed: &Changed) {
+        for (between, changed) in self.between.iter_mut().zip(changed) {
+            *between |= changed;
+        }
     }
 
     /// Something changes over the video at every refresh and nothing around it does: no page that scrolls.
@@ -552,8 +590,22 @@ impl Video {
     }
 
     /// The area from the cells that change with the video's frames, and its rate from when they came.
-    fn learn(&mut self, now: f64, changed: &Changed, fullscreen: bool, anew: bool) {
+    fn learn(
+        &mut self,
+        now: f64,
+        changed: &Changed,
+        paints: Vec<Part>,
+        fullscreen: bool,
+        anew: bool,
+    ) {
         let between = std::mem::take(&mut self.between);
+        if !fullscreen
+            && self.painted.frame(paints, changed, &between)
+            && let Some(part) = self.painted.part
+        {
+            self.area = part.cells();
+            self.sure = true;
+        }
         self.frames += 1;
         for cell in 0..CELLS {
             let (row, bit) = (cell / COLS, 1 << (cell % COLS));
@@ -577,7 +629,7 @@ impl Video {
         self.changes.fill(0);
         self.moved.fill(0);
         self.frames = 0;
-        if fullscreen {
+        if fullscreen || self.painted.part.is_some() {
             return;
         }
         let solid = largest_from(&steady, &mask(self.area))
@@ -792,24 +844,6 @@ fn around(a: GridRect, b: GridRect) -> GridRect {
         right: a.right.max(b.right),
         bottom: a.bottom.max(b.bottom),
     }
-}
-
-/// The pixels of `area` in a picture of `size`, whole cells rounded outwards.
-pub(crate) fn pixels(area: GridRect, size: (u32, u32)) -> (u32, u32, u32, u32) {
-    let at = |cell: usize, cells: usize, size: u32, up: bool| {
-        let scaled = cell as u64 * u64::from(size);
-        (if up {
-            scaled.div_ceil(cells as u64)
-        } else {
-            scaled / cells as u64
-        }) as u32
-    };
-    (
-        at(area.left, COLS, size.0, false),
-        at(area.top, ROWS, size.1, false),
-        at(area.right, COLS, size.0, true),
-        at(area.bottom, ROWS, size.1, true),
-    )
 }
 
 #[cfg(test)]

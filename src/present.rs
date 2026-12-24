@@ -32,8 +32,8 @@ use windows::{
 use crate::{
     capture::Target,
     session::{Picture, Shared},
-    video_area::View,
-    zones::{COLS, GridRect, ROWS},
+    video_area::{Part, View},
+    zones::{COLS, ROWS},
 };
 
 mod aside;
@@ -535,6 +535,7 @@ pub(crate) fn run(
                 DispatchMessageW(&message);
             }
             if !IsWindow(Some(handle)).as_bool() {
+                shared.preview_closed();
                 return Ok(());
             }
         }
@@ -1027,18 +1028,15 @@ pub(crate) fn run(
     Ok(())
 }
 
-fn part_of(bounds: RECT, area: Option<GridRect>) -> RECT {
+fn part_of(bounds: RECT, area: Option<Part>) -> RECT {
     let Some(area) = area else {
         return bounds;
     };
     let size = |from: i32, to: i32| (to - from).max(0) as u32;
-    let (left, top, right, bottom) = crate::video_area::pixels(
-        area,
-        (
-            size(bounds.left, bounds.right),
-            size(bounds.top, bounds.bottom),
-        ),
-    );
+    let (left, top, right, bottom) = area.pixels((
+        size(bounds.left, bounds.right),
+        size(bounds.top, bounds.bottom),
+    ));
     RECT {
         left: bounds.left + left as i32,
         top: bounds.top + top as i32,
@@ -1054,8 +1052,8 @@ fn describe(view: View) -> String {
         View {
             area: Some(area), ..
         } => format!(
-            "columns {}..{} of {COLS}, rows {}..{} of {ROWS}",
-            area.left, area.right, area.top, area.bottom
+            "{}..{} of {}, {}..{} of {}",
+            area.left, area.right, area.of.0, area.top, area.bottom, area.of.1
         ),
     }
 }

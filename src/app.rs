@@ -348,6 +348,12 @@ impl FlyHighScaling {
     }
 
     pub(crate) fn reconcile(&mut self) {
+        // or it would come back with the next session
+        if self.prefs.preview && self.sessions.values().any(Session::preview_closed) {
+            self.prefs.preview = false;
+            self.save_preferences();
+            self.stop_sessions();
+        }
         let now = Instant::now();
         self.dying.retain(|dying| {
             let stopping_for = now.saturating_duration_since(dying.since);

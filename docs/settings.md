@@ -23,7 +23,7 @@ Every option in the app has a hint behind its **?**. This page has the same in o
 - **Monitors.** Pick one or more displays; each gets its own capture and output.
 
 The result is drawn over the source, and clicks go through to it. With **Preview window** on, it shows in a separate
-window instead.
+window instead; closing that window turns the setting off.
 
 ## Generation
 
@@ -92,6 +92,8 @@ the video in the page and makes new frames for it alone:
 - The output covers the video. The rest of the page stays the browser's own, without delay.
 - A page without a video, a stopped video and a page that scrolls are left alone.
 - With more than one video, the largest is used.
+- On Windows 11 24H2 or newer the video is covered to the pixel, from what Windows says the browser painted. Older
+  versions do not tell, and the edges are found to about a thirtieth of the window.
 - The video goes to the screen on the monitor's refresh, without tearing, also with **G-Sync / FreeSync** or
   **Uncapped** on.
 

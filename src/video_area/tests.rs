@@ -4,6 +4,14 @@ const VIDEO: GridRect = rect(2, 3, 22, 14);
 const PERSON: GridRect = rect(9, 5, 16, 14);
 const REEL: GridRect = rect(9, 0, 21, 18);
 const FILM: f64 = 1000.0 / 24.0;
+/// A recorded one: the pixels that moved were 217..1689 and 137..965.
+const PART: Part = Part {
+    left: 216,
+    top: 136,
+    right: 1690,
+    bottom: 966,
+    of: (1920, 1080),
+};
 
 const fn rect(left: usize, top: usize, right: usize, bottom: usize) -> GridRect {
     GridRect {
@@ -18,6 +26,8 @@ const fn rect(left: usize, top: usize, right: usize, bottom: usize) -> GridRect 
 struct Page {
     refresh: u32,
     video: Option<(GridRect, f64)>,
+    /// The video in pixels, where Windows tells what is painted.
+    part: Option<Part>,
     tracked: VideoArea,
     next: f64,
     now: f64,
@@ -32,6 +42,7 @@ impl Page {
         Self {
             refresh,
             video,
+            part: None,
             tracked,
             next: 0.0,
             now: 0.0,
@@ -45,18 +56,37 @@ impl Page {
         while self.now < end {
             self.now += 1000.0 / f64::from(self.refresh);
             let mut changed = NOTHING;
+            // one rectangle around all that a browser paints at once
+            let mut painted: Option<Part> = None;
+            let mut paint = |part: Part| {
+                painted = Some(painted.map_or(part, |all| all.around(part)));
+            };
             let mut change = |rect: GridRect| {
                 for (row, cells) in changed.iter_mut().zip(mask(rect)) {
                     *row |= cells;
                 }
             };
-            page(self.now).into_iter().for_each(&mut change);
+            for rect in page(self.now) {
+                change(rect);
+                if let Some(Part { of, .. }) = self.part {
+                    let (left, top, right, bottom) = Part::from(rect).pixels(of);
+                    paint(Part {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                        of,
+                    });
+                }
+            }
             if let Some((area, interval)) = self.video
                 && self.now >= self.next
             {
                 self.next = self.next.max(self.now - interval) + interval;
                 change(area);
+                self.part.into_iter().for_each(&mut paint);
             }
+            self.tracked.paints(painted.into_iter().collect());
             if changed != NOTHING && self.tracked.capture(self.now, &changed) == Capture::Frame {
                 self.frames.push(self.now);
             }
@@ -158,7 +188,7 @@ fn a_video_is_found_within_a_few_frames() {
         assert!(at <= within, "{at} ms at {interval}");
         assert_eq!(
             view.area,
-            Some(VIDEO),
+            Some(VIDEO.into()),
             "its frames fill it: the edges are sure"
         );
         assert_eq!(page.views.len(), 2, "{:?}", page.views);
@@ -514,8 +544,12 @@ fn the_largest_part_that_holds_together() {
 
 #[test]
 fn pixels_round_outwards() {
+    let pixels = |cells, size| Part::from(cells).pixels(size);
     assert_eq!(pixels(WINDOW, (2560, 1440)), (0, 0, 2560, 1440));
     assert_eq!(pixels(rect(1, 1, 3, 2), (1000, 500)), (31, 27, 94, 56));
+    // a window's own pixels stay what they are, at a render scale of 100 %
+    assert_eq!(PART.pixels(PART.of), (216, 136, 1690, 966));
+    assert_eq!(PART.pixels((960, 540)), (108, 68, 845, 483));
 }
 
 #[test]
@@ -533,7 +567,7 @@ fn a_small_video_on_a_page_of_its_own_is_not_the_last_ones_place() {
             vec![]
         }
     });
-    assert_eq!(page.view().area, Some(small), "{:?}", page.views);
+    assert_eq!(page.view().area, Some(small.into()), "{:?}", page.views);
 }
 
 #[test]
@@ -545,7 +579,7 @@ fn a_window_that_leaves_fullscreen_has_the_video_somewhere_else() {
     let small = rect(4, 5, 19, 14);
     page.video = Some((small, FILM));
     page.still(3000.0);
-    assert_eq!(page.view().area, Some(small), "{:?}", page.views);
+    assert_eq!(page.view().area, Some(small.into()), "{:?}", page.views);
 }
 
 #[test]
@@ -568,4 +602,101 @@ fn buttons_that_fade_over_the_video_do_not_end_it() {
     let gaps = page.gaps(frames);
     let early = gaps.iter().filter(|&&gap| gap < 0.7 * FILM);
     assert!(early.count() <= 6, "{gaps:?}");
+}
+
+fn painted_page() -> Page {
+    let mut page = Page::new(144, Some((PART.cells(), 1000.0 / 30.0)));
+    page.part = Some(PART);
+    page
+}
+
+#[test]
+fn the_video_is_covered_to_the_pixel_where_windows_tells_what_is_painted() {
+    let mut page = painted_page();
+    page.still(3000.0);
+    assert_eq!(page.views.len(), 2, "{:?}", page.views);
+    assert_eq!(page.view().area, Some(PART));
+    // a calm shot paints all of it too
+    page.video = Some((rect(12, 6, 17, 12), 1000.0 / 30.0));
+    page.still(30_000.0);
+    assert_eq!(page.views.len(), 2, "{:?}", page.views);
+}
+
+#[test]
+fn what_is_painted_with_the_video_does_not_join_it() {
+    // a glow around it with every other frame, as recorded
+    let mut page = painted_page();
+    let mut frame = 0;
+    page.run(10_000.0, |now| {
+        let due = (now / (1000.0 / 15.0)) as u32;
+        let new = std::mem::replace(&mut frame, due) != due;
+        if new {
+            vec![rect(0, 2, 32, 17)]
+        } else {
+            vec![]
+        }
+    });
+    assert_eq!(page.view().area, Some(PART), "{:?}", page.views);
+    // comments that scroll next to it for seconds
+    let mut page = painted_page();
+    page.still(3000.0);
+    let views = page.views.len();
+    let mut moves = scrolling();
+    page.run(5000.0, |now| {
+        if moves(now) {
+            vec![rect(29, 2, 32, 17)]
+        } else {
+            vec![]
+        }
+    });
+    let wrong = page.views[views..]
+        .iter()
+        .find(|(_, view)| view.area.is_some_and(|area| area != PART));
+    assert!(wrong.is_none(), "{wrong:?}");
+}
+
+#[test]
+fn a_video_that_changes_its_size_is_followed_at_once() {
+    let mut page = painted_page();
+    page.still(3000.0);
+    for part in [
+        // the theatre mode, the small player in the corner, and back
+        Part {
+            left: 0,
+            top: 80,
+            right: 1906,
+            bottom: 900,
+            ..PART
+        },
+        Part {
+            left: 1200,
+            top: 600,
+            right: 1880,
+            bottom: 984,
+            ..PART
+        },
+        PART,
+    ] {
+        page.part = Some(part);
+        page.video = Some((part.cells(), 1000.0 / 30.0));
+        let from = page.now;
+        page.still(2000.0);
+        assert_eq!(page.view().area, Some(part), "{:?}", page.views);
+        let (at, _) = page.views.last().unwrap();
+        assert!(at - from < 700.0, "{} ms", at - from);
+    }
+}
+
+#[test]
+fn a_browser_that_paints_all_of_its_window_leaves_the_cells() {
+    let mut page = Page::new(144, Some((VIDEO, FILM)));
+    page.part = Some(Part {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+        ..PART
+    });
+    page.still(3000.0);
+    assert_eq!(page.view().area, Some(VIDEO.into()));
 }

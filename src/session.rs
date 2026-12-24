@@ -245,6 +245,7 @@ pub(crate) struct Shared {
     shows_pages: AtomicBool,
     /// The output is a window of its own: it has to show the page as well.
     preview: bool,
+    preview_closed: AtomicBool,
     video_started: AtomicBool,
     video: Mutex<crate::video_area::VideoArea>,
     pub(crate) frame_pool: FramePool,
@@ -423,10 +424,7 @@ impl Shared {
     /// Video only in browsers is on, with Content on Auto: the video in the page is found, and only the video is
     /// generated for.
     pub(crate) fn follows_video(&self) -> bool {
-        self.shows_pages.load(Ordering::Relaxed) && {
-            let generation = self.generation();
-            generation.video_only && generation.content == Content::Auto
-        }
+        self.shows_pages.load(Ordering::Relaxed) && { self.generation().finds_video() }
     }
 
     pub(crate) fn stop_following_video(&self) {
@@ -441,8 +439,10 @@ impl Shared {
         &self,
         now: Instant,
         changed: &crate::source_clock::Changed,
+        painted: Vec<crate::video_area::Part>,
     ) -> crate::gpu_frames::Counts {
         let mut video = self.video.lock().unwrap();
+        video.paints(painted);
         let capture = video.capture(host_ms(now), changed);
         if video.started() {
             self.video_started.store(true, Ordering::Release);
@@ -456,6 +456,11 @@ impl Shared {
     /// The newest frame of the source, as the window itself shows it.
     pub(crate) fn latest(&self) -> Option<Picture> {
         self.state.lock().unwrap().latest.clone()
+    }
+
+    /// The window with the output is gone, and nobody but the user closes the preview.
+    pub(crate) fn preview_closed(&self) {
+        self.preview_closed.store(self.preview, Ordering::Release);
     }
 
     /// The page has changed, its video has not.
@@ -2143,6 +2148,11 @@ impl Session {
         });
 
         Self { shared, supervisor }
+    }
+
+    /// The user has closed the preview window.
+    pub(crate) fn preview_closed(&self) -> bool {
+        self.shared.preview_closed.load(Ordering::Acquire)
     }
 
     pub(crate) fn lost(&self) -> bool {

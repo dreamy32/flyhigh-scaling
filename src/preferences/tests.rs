@@ -500,3 +500,21 @@ fn the_discord_status_is_on_until_it_is_turned_off() -> Result<()> {
     assert!(Preferences::read(&path)?.hide_discord);
     Ok(())
 }
+
+#[test]
+fn a_capture_that_has_to_tell_what_is_painted_starts_anew() {
+    let (off, on) = (
+        Generation::default(),
+        Generation {
+            video_only: true,
+            ..Generation::default()
+        },
+    );
+    assert!(!off.live_change(&on) && !off.rebuild_change(&on));
+    assert!(!on.live_change(&off) && !on.rebuild_change(&off));
+    let quality = Generation {
+        content: Content::Game,
+        ..off
+    };
+    assert!(off.rebuild_change(&quality));
+}

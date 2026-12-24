@@ -42,6 +42,7 @@ use crate::{
     pacing::host_ms,
     session::{Pixels, Shared},
     source_clock::SourceClock,
+    video_area::Part,
 };
 mod rhythm;
 pub(crate) mod zone_gpu;
@@ -521,6 +522,34 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
     start_capture_with(target, shared, DrawBorderSettings::Default, interval)
 }
 
+/// The rectangles of the window that were painted since the capture before, where Windows tells them.
+fn painted(frame: &Frame<'_>, of: (u32, u32)) -> Vec<Part> {
+    let Ok(regions) = frame.dirty_regions() else {
+        return Vec::new();
+    };
+    let within = |from: i32, length: i32, size: u32| {
+        let size = i64::from(size);
+        let from = i64::from(from);
+        let to = from + i64::from(length);
+        (from.clamp(0, size) as u32, to.clamp(0, size) as u32)
+    };
+    regions
+        .iter()
+        .map(|region| {
+            let (left, right) = within(region.x, region.width, of.0);
+            let (top, bottom) = within(region.y, region.height, of.1);
+            Part {
+                left,
+                top,
+                right,
+                bottom,
+                of,
+            }
+        })
+        .filter(|part| part.left < part.right && part.top < part.bottom)
+        .collect()
+}
+
 fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     target: T,
     shared: Arc<Shared>,
@@ -533,7 +562,13 @@ fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
         border,
         SecondaryWindowSettings::Default,
         interval,
-        DirtyRegionSettings::Default,
+        if shared.follows_video()
+            && GraphicsCaptureApi::is_dirty_region_supported().unwrap_or(false)
+        {
+            DirtyRegionSettings::ReportOnly
+        } else {
+            DirtyRegionSettings::Default
+        },
         if shared.zones.is_none() {
             ColorFormat::Rgba8
         } else {
@@ -769,7 +804,8 @@ impl Receiver {
             &self.shared.frame_pool,
             &mut |changed| {
                 if self.shared.follows_video() {
-                    self.shared.video_capture(composed, changed)
+                    self.shared
+                        .video_capture(composed, changed, painted(frame, source_size))
                 } else if self.clock.frame(host_ms(composed), changed) {
                     Counts::Frame
                 } else {

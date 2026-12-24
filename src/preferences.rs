@@ -421,7 +421,12 @@ impl Generation {
     }
 
     pub(crate) fn rebuild_change(&self, to: &Self) -> bool {
-        !self.warp_only() && !to.warp_only()
+        !self.warp_only() && !to.warp_only() && self.finds_video() == to.finds_video()
+    }
+
+    /// Whether the video in a browser's page is found; its capture tells more then.
+    pub(crate) fn finds_video(&self) -> bool {
+        self.video_only && self.content == Content::Auto
     }
 
     pub(crate) fn for_session(self) -> Self {

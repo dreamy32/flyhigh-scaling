@@ -24,8 +24,7 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::{
     session::{Picture, Pixels},
-    video_area::pixels,
-    zones::GridRect,
+    video_area::Part,
 };
 
 const BUFFERS: u32 = 3;
@@ -36,7 +35,7 @@ const MOVE_AFTER: u32 = 120;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Shows<'a> {
     /// The part with the video; None is all of it.
-    pub(super) area: Option<GridRect>,
+    pub(super) area: Option<Part>,
     /// The page to put that part on, in the preview.
     pub(super) page: Option<&'a Picture>,
     pub(super) borders: Borders,
@@ -45,7 +44,7 @@ pub(super) struct Shows<'a> {
 impl<'a> Shows<'a> {
     fn part(&self, frame: &Picture) -> Option<(u32, u32, u32, u32)> {
         self.area
-            .map(|area| pixels(area, (frame.width, frame.height)))
+            .map(|area| area.pixels((frame.width, frame.height)))
     }
 
     /// One of another size is of before the window changed its own.
@@ -613,11 +612,12 @@ mod tests {
                 held: None,
             })
         };
-        let area = GridRect {
-            left: 4,
-            top: 5,
-            right: 19,
-            bottom: 14,
+        let area = Part {
+            left: 41,
+            top: 27,
+            right: 200,
+            bottom: 143,
+            of: (width, height),
         };
         for gpu in [false, true] {
             let (page, frame) = (picture(10, gpu)?, picture(200, gpu)?);
@@ -630,7 +630,7 @@ mod tests {
                     ..Default::default()
                 };
                 let size = shows.size(&frame);
-                let (left, top, right, bottom) = pixels(area, (width, height));
+                let (left, top, right, bottom) = (41, 27, 200, 143);
                 let texture = |usage, bind: u32, access: u32| -> Result<ID3D11Texture2D> {
                     let mut texture = None;
                     let desc = D3D11_TEXTURE2D_DESC {
