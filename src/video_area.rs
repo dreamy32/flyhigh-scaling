@@ -62,11 +62,17 @@ const OFTEN: f64 = 0.5;
 const EARLY: f64 = 0.75;
 /// A page scrolls on nearly every refresh, a part of the video that was missed moves with the video.
 const FAST: f64 = 0.6;
+/// Changes less than this many refreshes apart came on one refresh and the next. A video does not do that, also one
+/// that goes from 30 new pictures a second to 60 and back, as streams and recorded games do.
+const NEXT: f64 = 1.5;
 /// So many changes of the page around the video, or so many of the last ones of the whole area, came faster than the
 /// video's frames: the page scrolls.
 const SCROLLS: usize = 3;
 const RUSHED: usize = 3;
 const RUSHED_OF: usize = 6;
+const NEXT_OF: usize = 8;
+const RESTLESS_MS: f64 = 3000.0;
+const FASTEST_COMMON: f64 = 60.0;
 const SCROLL_CELLS: u32 = 12;
 
 /// What a capture is.
@@ -102,6 +108,8 @@ pub(crate) struct VideoArea {
     place: Option<GridRect>,
     likely: bool,
     starts: bool,
+    /// The last video was soon lost again: the next one takes more even changes.
+    restless: bool,
     video: Option<Video>,
 }
 
@@ -117,6 +125,7 @@ struct Video {
     /// Small changes before its next frame was due.
     early: u32,
     rushed: VecDeque<bool>,
+    next: VecDeque<bool>,
     scrolls: VecDeque<f64>,
     /// With how many of the last frames each cell changed, and which changed between two of them: the page's.
     changes: Vec<u16>,
@@ -161,8 +170,14 @@ impl VideoArea {
         if let Some(video) = &mut self.video {
             let area = video.area;
             let quick = self.refresh_hz > 0.0 && video.hz * QUICK > self.refresh_hz;
-            let capture = video.capture(now, changed, whole).filter(|_| !quick);
+            let refresh = 1000.0 / self.refresh_hz;
+            let capture = video
+                .capture(now, changed, whole, refresh)
+                .filter(|_| !quick);
             let Some(capture) = capture else {
+                // where 60 fps leaves no room, a video that goes there and back is one only for moments
+                self.restless =
+                    now - video.since < RESTLESS_MS && self.refresh_hz < ROOM * FASTEST_COMMON;
                 self.stop();
                 // what came before is no part of what follows
                 self.recent.clear();
@@ -178,7 +193,7 @@ impl VideoArea {
                 return capture;
             }
             match self.find(changed) {
-                Some(found) if larger(found.area) && found.enough() => {
+                Some(found) if larger(found.area) && found.enough(self.restless) => {
                     self.video = None;
                     self.place = None;
                     self.likely = false;
@@ -195,7 +210,7 @@ impl VideoArea {
         let Some(found) = found else {
             return Capture::Page;
         };
-        if found.enough() {
+        if found.enough(self.restless) {
             let place = self
                 .place
                 .filter(|place| place.overlap(found.area) >= 0.5 || inside(found.area, *place));
@@ -314,9 +329,9 @@ impl VideoArea {
 }
 
 impl Found {
-    fn enough(&self) -> bool {
+    fn enough(&self, restless: bool) -> bool {
         self.beats
-            >= if self.hz > PLAIN_HZ {
+            >= if restless || self.hz > PLAIN_HZ {
                 BEATS_FAST
             } else {
                 BEATS
@@ -335,6 +350,7 @@ impl Video {
             usual: 0.0,
             early: 0,
             rushed: VecDeque::new(),
+            next: VecDeque::new(),
             scrolls: VecDeque::new(),
             changes: vec![0; CELLS],
             frames: 0,
@@ -358,9 +374,15 @@ impl Video {
     }
 
     /// None when the page scrolls.
-    fn capture(&mut self, now: f64, changed: &Changed, fullscreen: bool) -> Option<Capture> {
+    fn capture(
+        &mut self,
+        now: f64,
+        changed: &Changed,
+        fullscreen: bool,
+        refresh: f64,
+    ) -> Option<Capture> {
         // a video as large as the window has no page to scroll, only bars its buttons lie on
-        if !fullscreen && covered(self.area).is_some() && self.scrolls(now, changed) {
+        if !fullscreen && covered(self.area).is_some() && self.scrolls(now, changed, refresh) {
             return None;
         }
         let period = 1000.0 / self.hz;
@@ -374,8 +396,15 @@ impl Video {
             if self.rushed.len() == RUSHED_OF {
                 self.rushed.pop_front();
             }
+            if self.next.len() == NEXT_OF {
+                self.next.pop_front();
+            }
             self.rushed.push_back(most && since < FAST * period);
-            if self.rushed.iter().filter(|&&rushed| rushed).count() >= RUSHED {
+            self.next.push_back(most && since < NEXT * refresh);
+            if self.rushed.iter().filter(|&&rushed| rushed).count() >= RUSHED
+                && self.next.iter().filter(|&&next| next).count()
+                    >= if now - self.since < SECOND { 1 } else { 2 }
+            {
                 return None;
             }
             let share = if self.usual == 0.0 { 1.0 } else { 0.1 };
@@ -403,7 +432,7 @@ impl Video {
         Some(Capture::Frame)
     }
 
-    fn scrolls(&mut self, now: f64, changed: &Changed) -> bool {
+    fn scrolls(&mut self, now: f64, changed: &Changed, refresh: f64) -> bool {
         let video = mask(self.area);
         let (mut cells, mut moved) = (0, 0);
         for ((changed, video), busy) in changed.iter().zip(video).zip(self.busy) {
@@ -420,6 +449,8 @@ impl Video {
         }
         self.scrolls.push_back(now);
         self.scrolls.len() >= SCROLLS
+            && (self.scrolls.iter().zip(self.scrolls.iter().skip(1)))
+                .any(|(before, after)| after - before < NEXT * refresh)
     }
 
     /// The area from the cells that change with the video's frames, and its rate from when they came.

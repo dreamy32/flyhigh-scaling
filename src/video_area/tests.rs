@@ -101,10 +101,15 @@ fn random() -> impl FnMut() -> f64 {
     }
 }
 
-/// Whether a page that scrolls moves at a refresh: 50 to 90 times a second on a 144 Hz display, as recorded.
+/// Whether a page that scrolls moves at a refresh. Of 89 recorded ones the sparsest moved at 44 % of the refreshes, one
+/// in ten at less than 80 %, half of them at all.
 fn scrolling() -> impl FnMut(f64) -> bool {
+    scrolls_at(0.5)
+}
+
+fn scrolls_at(share: f64) -> impl FnMut(f64) -> bool {
     let mut random = random();
-    move |now| random() < 0.5 + 0.13 * (now / 900.0).sin()
+    move |now| random() < share + 0.13 * (now / 900.0).sin()
 }
 
 /// A minute of shots, some calm: a person moves, and now and then the rest of the picture is drawn anew.
@@ -165,10 +170,16 @@ fn a_fast_video_needs_room_on_the_display() {
 
 #[test]
 fn from_reel_to_reel_the_output_is_gone_for_the_swipe_only() {
+    for (share, most) in [(0.5, 250.0), (0.85, 100.0)] {
+        reels(share, most);
+    }
+}
+
+fn reels(share: f64, most: f64) {
     let mut random = random();
     let mut page = Page::new(144, Some((REEL, 1000.0 / 30.0)));
     page.still(3000.0);
-    let mut moves = scrolling();
+    let mut moves = scrolls_at(share);
     let mut away = Vec::new();
     for reel in 0..20 {
         let views = page.views.len();
@@ -192,7 +203,7 @@ fn from_reel_to_reel_the_output_is_gone_for_the_swipe_only() {
         let changes = &page.views[views..];
         assert_eq!(changes.len(), 2, "reel {reel}: {changes:?}");
         assert!(
-            changes[0].0 - from <= 200.0,
+            changes[0].0 - from <= most,
             "left after {}",
             changes[0].0 - from
         );
@@ -353,6 +364,46 @@ fn a_page_that_scrolls_is_no_video() {
             shown += 1;
         }
         assert!(shown <= 4 && page.view().hidden, "{seconds}: {shown}");
+    }
+}
+
+/// A 60 fps video, as streams and games are recorded: 30 fps in it, and after two seconds this share of the frames
+/// between is new too. Three of a hundred come a refresh late.
+fn uneven(share: f64) -> impl FnMut(f64) -> bool {
+    let mut random = random();
+    let (mut slot, mut late) = (0, false);
+    move |now| {
+        let next = (now * 60.0 / 1000.0) as u64;
+        let share = if now < 2000.0 { 0.0 } else { share };
+        let new = next > slot && (next % 2 == 0 || random() < share);
+        slot = next;
+        if new && random() < 0.03 {
+            late = true;
+            return false;
+        }
+        std::mem::take(&mut late) || new
+    }
+}
+
+#[test]
+fn a_video_of_an_uneven_rate_is_no_page_that_scrolls() {
+    const THEATRE: GridRect = rect(0, 0, 26, 18);
+    for refresh in [60, 75, 100, 120, 144, 165, 240] {
+        for area in [VIDEO, THEATRE, WINDOW] {
+            for share in [0.0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0] {
+                let mut page = Page::new(refresh, None);
+                let mut new = uneven(share);
+                page.run(60_000.0, |now| if new(now) { vec![area] } else { vec![] });
+                // below 114 Hz one of 60 fps has nothing to gain: it is a video for the moments it has 30
+                let most = if refresh >= 120 { 6 } else { 65 };
+                let changes = page.views.len();
+                assert!(
+                    changes <= most,
+                    "{refresh} Hz, {area:?}, {share}: {changes}"
+                );
+                assert!(refresh < 120 || !page.view().hidden);
+            }
+        }
     }
 }
 
