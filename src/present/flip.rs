@@ -22,6 +22,7 @@ use windows::{
 
 use std::collections::{HashMap, VecDeque};
 
+use super::layer::{Layer, Seen};
 use crate::{
     session::{Picture, Pixels},
     video_area::Part,
@@ -38,6 +39,8 @@ pub(super) struct Shows<'a> {
     pub(super) area: Option<Part>,
     /// The page to put that part on, in the preview.
     pub(super) page: Option<&'a Picture>,
+    /// All of the frame is drawn, and the part of it that is seen is the layer's.
+    pub(super) layered: bool,
     pub(super) borders: Borders,
 }
 
@@ -56,7 +59,7 @@ impl<'a> Shows<'a> {
 
     fn size(&self, frame: &Picture) -> (u32, u32) {
         match self.part(frame) {
-            Some((left, top, right, bottom)) if self.under(frame).is_none() => {
+            Some((left, top, right, bottom)) if self.under(frame).is_none() && !self.layered => {
                 (right - left, bottom - top)
             }
             _ => (frame.width, frame.height),
@@ -78,6 +81,8 @@ pub(super) struct Flip {
     foreign: u32,
     factory: IDXGIFactory2,
     swapchain: Option<(IDXGISwapChain1, (u32, u32))>,
+    layered: bool,
+    layer: Option<Layer>,
     tearing: bool,
     tears: bool,
     opened: Option<HashMap<u64, ID3D11Texture2D>>,
@@ -95,16 +100,19 @@ pub(super) struct Flip {
 const PRESENTS: usize = 16;
 
 impl Flip {
-    pub(super) fn new(tearing: bool) -> Result<Self> {
+    /// With `layered` a part of the window can be shown, see [`Layer`].
+    pub(super) fn new(tearing: bool, layered: bool) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            let tearing = tearing && allows_tearing(&factory);
+            let tearing = tearing && !layered && allows_tearing(&factory);
             Ok(Self {
                 device: None,
                 own: false,
                 foreign: 0,
                 factory,
                 swapchain: None,
+                layered,
+                layer: None,
                 tearing,
                 tears: tearing,
                 opened: Some(HashMap::new()),
@@ -133,6 +141,25 @@ impl Flip {
     /// Whether frames go to the screen in the middle of a refresh, where the swap chain allows it.
     pub(super) fn set_tears(&mut self, tears: bool) {
         self.tears = self.tearing && tears;
+    }
+
+    pub(super) fn layered(&self) -> bool {
+        self.layered
+    }
+
+    /// Shows this part of the window, and how much of what is below it shines through.
+    pub(super) fn see(&mut self, part: RECT, window: (u32, u32), opacity: u8) -> Result<()> {
+        let (Some(layer), Some((_, size))) = (&mut self.layer, &self.swapchain) else {
+            return Ok(());
+        };
+        layer.show(Seen {
+            part,
+            opacity,
+            scale: (
+                window.0 as f32 / size.0 as f32,
+                window.1 as f32 / size.1 as f32,
+            ),
+        })
     }
 
     pub(super) fn tearing(&self) -> bool {
@@ -191,6 +218,7 @@ impl Flip {
             None => None,
         };
         if let Some((_, context)) = self.device.take() {
+            self.layer = None;
             self.swapchain = None;
             unsafe {
                 context.ClearState();
@@ -249,10 +277,35 @@ impl Flip {
                         Flags: flags.0 as u32,
                         ..Default::default()
                     };
-                    let swapchain = self
-                        .factory
-                        .CreateSwapChainForHwnd(&device, window, &description, None, None)
-                        .context("Swap chain")?;
+                    let layered = self.layered.then(|| -> Result<_> {
+                        let swapchain = (self.factory).CreateSwapChainForComposition(
+                            &device,
+                            &description,
+                            None,
+                        )?;
+                        let layer = Layer::new(window, &device, &swapchain)?;
+                        Ok((swapchain, layer))
+                    });
+                    let swapchain = match layered {
+                        Some(Ok((swapchain, layer))) => {
+                            self.layer = Some(layer);
+                            swapchain
+                        }
+                        failed => {
+                            if let Some(Err(error)) = failed {
+                                crate::diagnostics::event(
+                                    "warn",
+                                    "present.layer_unavailable",
+                                    None,
+                                    format!("{error:#}"),
+                                );
+                                self.layered = false;
+                            }
+                            (self.factory)
+                                .CreateSwapChainForHwnd(&device, window, &description, None, None)
+                                .context("Swap chain")?
+                        }
+                    };
                     let _ = self
                         .factory
                         .MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
@@ -295,7 +348,7 @@ impl Flip {
         let part = shows.part(frame);
         let page = shows.under(frame);
         let at = part
-            .filter(|_| page.is_some())
+            .filter(|_| page.is_some() || shows.layered)
             .map_or((0, 0), |(left, top, ..)| (left, top));
         unsafe {
             if let Some(page) = page {
@@ -312,7 +365,7 @@ impl Flip {
                 }
             }
             match self.captured(device, &frame.pixels) {
-                Some(texture) => match part {
+                Some(texture) => match part.filter(|_| !shows.layered) {
                     None => context.CopyResource(buffer, &texture),
                     Some((left, top, right, bottom)) => {
                         let part = D3D11_BOX {
@@ -337,7 +390,9 @@ impl Flip {
                 },
                 None => {
                     let pixels = frame.pixels.bytes()?;
-                    let (left, top) = part.map_or((0, 0), |(left, top, ..)| (left, top));
+                    let (left, top) = part
+                        .filter(|_| !shows.layered)
+                        .map_or((0, 0), |(left, top, ..)| (left, top));
                     let first = (top as usize * frame.width as usize + left as usize) * 4;
                     let onto = part.filter(|_| page.is_some()).map(|part| D3D11_BOX {
                         left: part.0,
@@ -563,9 +618,8 @@ mod tests {
         Direct3D11::*,
     };
 
-    /// The preview shows the page as it is, with the video's part from the output.
-    #[test]
-    fn the_preview_puts_the_video_on_the_page() -> Result<()> {
+    /// Direct3D on the processor.
+    fn warp() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
         let (mut device, mut context) = (None, None);
         unsafe {
             D3D11CreateDevice(
@@ -580,8 +634,87 @@ mod tests {
                 Some(&mut context),
             )?;
         }
-        let device: ID3D11Device = device.context("WARP device")?;
-        let context: ID3D11DeviceContext = context.context("WARP context")?;
+        Ok((
+            device.context("WARP device")?,
+            context.context("WARP context")?,
+        ))
+    }
+
+    /// The video's part changes with every frame, and neither the window nor the picture changes its size: Windows would
+    /// show the last picture stretched for a moment.
+    #[test]
+    fn a_part_is_shown_without_a_resize() -> Result<()> {
+        use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+        let (device, context) = warp()?;
+        let (width, height) = (640_u32, 360_u32);
+        // where no monitor is
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -9000,
+                -9000,
+                width as i32,
+                height as i32,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let mut flip = Flip::new(true, true)?;
+        assert!(!flip.tearing(), "a layer is composed with the rest");
+        flip.device = Some((device, context));
+        let part = |left, right| Part {
+            left,
+            top: 20,
+            right,
+            bottom: 300,
+            of: (width, height),
+        };
+        for (sequence, area) in [part(200, 400), part(100, 500), part(200, 400)]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = Picture {
+                sequence: sequence as u64,
+                width,
+                height,
+                arrived: Instant::now(),
+                pixels: Pixels::Cpu(vec![90; (width * height * 4) as usize].into()),
+                held: None,
+            };
+            let shows = Shows {
+                area: Some(area),
+                layered: flip.layered(),
+                ..Default::default()
+            };
+            flip.draw(window, &frame, shows)?;
+            assert!(flip.layered() && flip.layer.is_some());
+            assert_eq!(flip.swapchain.as_ref().unwrap().1, (width, height));
+            let seen = RECT {
+                left: area.left as i32,
+                top: area.top as i32,
+                right: area.right as i32,
+                bottom: area.bottom as i32,
+            };
+            flip.see(seen, (width, height), 255)?;
+        }
+        drop(flip);
+        unsafe { DestroyWindow(window)? };
+        Ok(())
+    }
+
+    /// The preview shows the page as it is, with the video's part from the output.
+    #[test]
+    fn the_preview_puts_the_video_on_the_page() -> Result<()> {
+        let (device, context) = warp()?;
         let (width, height) = (320_u32, 180_u32);
         let picture = |value: u8, gpu: bool| -> Result<Picture> {
             let bytes: Vec<u8> = (0..height * width)
@@ -621,12 +754,17 @@ mod tests {
         };
         for gpu in [false, true] {
             let (page, frame) = (picture(10, gpu)?, picture(200, gpu)?);
-            let mut flip = Flip::new(false)?;
+            let mut flip = Flip::new(false, false)?;
             flip.device = Some((device.clone(), context.clone()));
-            for (page, inside, outside) in [(Some(&page), 200, Some(10)), (None, 200, None)] {
+            for (page, layered, outside) in [
+                (Some(&page), false, Some(10)),
+                (None, false, None),
+                (None, true, Some(200)),
+            ] {
                 let shows = Shows {
                     area: Some(area),
                     page,
+                    layered,
                     ..Default::default()
                 };
                 let size = shows.size(&frame);
@@ -660,7 +798,11 @@ mod tests {
                     context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 }
                 // without a page the output is the part alone
-                let (x0, y0) = if page.is_some() { (0, 0) } else { (left, top) };
+                let (x0, y0) = if outside.is_some() {
+                    (0, 0)
+                } else {
+                    (left, top)
+                };
                 for y in 0..size.1 {
                     for x in 0..size.0 {
                         let pixel = unsafe {
@@ -670,7 +812,7 @@ mod tests {
                         let (x, y) = (x + x0, y + y0);
                         let video = (left..right).contains(&x) && (top..bottom).contains(&y);
                         let value = if video {
-                            inside
+                            200
                         } else {
                             outside.context("only the part")?
                         };

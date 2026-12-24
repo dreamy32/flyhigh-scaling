@@ -132,6 +132,7 @@ pub(crate) struct VideoArea {
     paints: Vec<Part>,
     /// Where the last video was: the next one mostly plays there too.
     place: Option<GridRect>,
+    part: Option<Part>,
     /// When the page was last laid out anew, and whether the window was since the last capture.
     anew: f64,
     resized: bool,
@@ -251,6 +252,7 @@ impl VideoArea {
                 Some(found) if larger(found.area) && found.enough(self.restless) => {
                     self.video = None;
                     self.place = None;
+                    self.part = None;
                     self.likely = false;
                 }
                 _ => return capture,
@@ -290,7 +292,10 @@ impl VideoArea {
     }
 
     fn stop(&mut self) {
-        self.place = self.video.take().map(|video| video.area).or(self.place);
+        if let Some(video) = self.video.take() {
+            self.place = Some(video.area);
+            self.part = video.painted.part;
+        }
         self.likely = false;
     }
 
@@ -349,6 +354,16 @@ impl VideoArea {
                     .map(|(_, parts)| parts)
                     .collect();
                 let part = painted::repeated(&paints, &cells).filter(|_| !self.fullscreen);
+                let part = part.map(|part| match self.part {
+                    // its player's buttons are shown
+                    Some(last)
+                        if last.is_in(part)
+                            && !painted::grows(last, part, frames[..count].iter().copied()) =>
+                    {
+                        last
+                    }
+                    _ => part,
+                });
                 let (area, sure) = if self.fullscreen {
                     (WINDOW, true)
                 } else if let Some(part) = part {
@@ -633,7 +648,7 @@ impl Video {
             return;
         }
         let solid = largest_from(&steady, &mask(self.area))
-            .filter(|(rect, cells)| fills(cells, *rect, SOLID))
+            .filter(|(rect, cells)| rect.area() >= SMALLEST && fills(cells, *rect, SOLID))
             .map(|(rect, _)| rect);
         if let Some(rect) = solid.filter(|&rect| !inside(rect, self.area)) {
             let common = within(&mask(rect), self.area);

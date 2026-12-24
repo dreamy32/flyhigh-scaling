@@ -42,6 +42,7 @@ pub(crate) mod cover;
 mod cursor;
 mod flip;
 mod hud;
+mod layer;
 mod overlay;
 
 static COUNTER: AtomicBool = AtomicBool::new(true);
@@ -135,10 +136,11 @@ fn open_output(
     bounds: RECT,
     preview: bool,
     tearing: bool,
+    layered: bool,
 ) -> Result<(OutputWindow, Presenter)> {
     if std::env::var_os("FLYHIGHSCALING_GDI").is_none() {
         match open_window(target, bounds, preview, true)
-            .and_then(|window| Flip::new(tearing).map(|flip| (window, flip)))
+            .and_then(|window| Flip::new(tearing, layered).map(|flip| (window, flip)))
         {
             Ok((window, flip)) => {
                 return Ok((window, Presenter::Flip(flip)));
@@ -456,7 +458,8 @@ pub(crate) fn run(
     let mut bounds = target
         .bounds()
         .context("The capture source is no longer visible.")?;
-    let (window, mut presenter) = open_output(target, bounds, preview, tearing)?;
+    let parts = !preview && shared.follows_video();
+    let (window, mut presenter) = open_output(target, bounds, preview, tearing, parts)?;
     let handle = window.0;
     if matches!(presenter, Presenter::Gdi) {
         // it draws whole pictures only
@@ -571,7 +574,8 @@ pub(crate) fn run(
                 if view.hidden {
                     stepping.leave();
                 }
-                let place = part_of(new_bounds, view.area);
+                let layered = matches!(&presenter, Presenter::Flip(flip) if flip.layered());
+                let place = part_of(new_bounds, view.area.filter(|_| !layered));
                 let moved = placed != place;
                 if aside::window_moves(target, new_bounds) {
                     stepping.moving(Instant::now());
@@ -757,7 +761,10 @@ pub(crate) fn run(
         // not before the window has that picture
         if !preview && alpha != alpha_set && !joins {
             alpha_set = alpha;
+            let layered = matches!(&presenter, Presenter::Flip(flip) if flip.layered());
             unsafe {
+                // the layer fades by itself, together with the part it shows
+                let alpha = if layered && alpha > 0 { 255 } else { alpha };
                 let _ = SetLayeredWindowAttributes(handle, COLORREF(0), alpha, LWA_ALPHA);
             }
         }
@@ -802,6 +809,7 @@ pub(crate) fn run(
             let shows = Shows {
                 area: view.area.filter(|_| !(preview && view.hidden)),
                 page: page.as_ref(),
+                layered: matches!(&presenter, Presenter::Flip(flip) if flip.layered()),
                 borders: match shared.follows_video() {
                     true if preview && view.hidden => Borders::None,
                     true => Borders::Video,
@@ -843,6 +851,22 @@ pub(crate) fn run(
             shown = Some(key);
             page_shown = page_key;
             overlay_changed = false;
+        }
+        if let Presenter::Flip(flip) = &mut presenter
+            && flip.layered()
+        {
+            let part = part_of(bounds, view.area);
+            let size = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+            flip.see(
+                RECT {
+                    left: part.left - bounds.left,
+                    top: part.top - bounds.top,
+                    right: part.right - bounds.left,
+                    bottom: part.bottom - bounds.top,
+                },
+                (size.0.max(1) as u32, size.1.max(1) as u32),
+                alpha_set,
+            )?;
         }
 
         if !preview

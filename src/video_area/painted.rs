@@ -99,6 +99,14 @@ impl Part {
         }
     }
 
+    pub(super) fn is_in(self, other: Self) -> bool {
+        self.of == other.of
+            && self.left + NEAR >= other.left
+            && self.top + NEAR >= other.top
+            && self.right <= other.right + NEAR
+            && self.bottom <= other.bottom + NEAR
+    }
+
     fn size(self) -> u64 {
         u64::from(self.right - self.left) * u64::from(self.bottom - self.top)
     }
@@ -142,10 +150,27 @@ pub(super) fn repeated(frames: &[&Vec<Part>], changed: &Changed) -> Option<Part>
     )
 }
 
+/// Whether what `to` has more than `from` moves with the video, too. A player paints all of itself while its buttons are
+/// shown, with the black bars next to an upright video.
+pub(super) fn grows<'a>(from: Part, to: Part, frames: impl Iterator<Item = &'a Changed>) -> bool {
+    let (from, mut more) = (mask(from.cells()), mask(to.cells()));
+    for (more, from) in more.iter_mut().zip(from) {
+        *more &= !from;
+    }
+    let mut moved = [0; ROWS];
+    for changed in frames {
+        for (moved, changed) in moved.iter_mut().zip(changed) {
+            *moved |= changed;
+        }
+    }
+    count(&super::both(&moved, &more)) * 3 >= count(&more)
+}
+
 /// What was painted with the last frames of a video, and the cells that changed between them.
 #[derive(Default)]
 pub(super) struct Painted {
     frames: VecDeque<(Vec<Part>, Changed)>,
+    changed: VecDeque<Changed>,
     around: Changed,
     /// The rectangle of the video.
     pub(super) part: Option<Part>,
@@ -170,10 +195,12 @@ impl Painted {
     pub(super) fn frame(&mut self, parts: Vec<Part>, changed: &Changed, between: &Changed) -> bool {
         if self.frames.len() == LATELY {
             self.frames.pop_front();
+            self.changed.pop_front();
         }
         self.page(between);
         self.frames
             .push_back((parts, std::mem::take(&mut self.around)));
+        self.changed.push_back(*changed);
         if self.frames.len() < LATELY / 2 {
             return false;
         }
@@ -183,6 +210,9 @@ impl Painted {
         };
         if let Some(part) = self.part {
             if part.near(found) || times(part, all.iter().copied()) > 2 {
+                return false;
+            }
+            if part.is_in(found) && !grows(part, found, self.changed.iter()) {
                 return false;
             }
             // comments that scroll next to the video are painted with it, but they move between its frames too
@@ -200,6 +230,7 @@ impl Painted {
         }
         self.part = Some(found);
         self.frames.clear();
+        self.changed.clear();
         true
     }
 }

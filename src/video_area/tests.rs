@@ -700,3 +700,44 @@ fn a_browser_that_paints_all_of_its_window_leaves_the_cells() {
     page.still(3000.0);
     assert_eq!(page.view().area, Some(VIDEO.into()));
 }
+
+#[test]
+fn the_buttons_of_an_upright_videos_player_do_not_widen_it() {
+    // recorded: a reel with black bars on both sides, and what is painted while its buttons are shown
+    let reel = Part {
+        left: 772,
+        top: 384,
+        right: 1134,
+        bottom: 1025,
+        of: (1920, 1080),
+    };
+    let player = Part {
+        left: 578,
+        right: 1328,
+        bottom: 1026,
+        ..reel
+    };
+    let mut page = Page::new(144, Some((reel.cells(), 1000.0 / 30.0)));
+    page.part = Some(reel);
+    page.still(2000.0);
+    let hover = |page: &mut Page, ms: f64| {
+        page.part = Some(player);
+        // the bar of the time, at every refresh
+        page.run(ms, |_| vec![rect(12, 16, 19, 17)]);
+        page.part = Some(reel);
+    };
+    for ms in [400.0, 3000.0] {
+        hover(&mut page, ms);
+        page.still(1500.0);
+    }
+    assert_eq!(page.views.len(), 2, "{:?}", page.views);
+    // it is paused, and its buttons are there as it plays on
+    page.video = None;
+    page.still(3000.0);
+    assert!(page.view().hidden);
+    page.video = Some((reel.cells(), 1000.0 / 30.0));
+    hover(&mut page, 2000.0);
+    page.still(1000.0);
+    assert_eq!(page.views.len(), 4, "{:?}", page.views);
+    assert_eq!(page.view().area, Some(reel));
+}
