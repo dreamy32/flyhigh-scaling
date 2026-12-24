@@ -37,6 +37,7 @@ use crate::{
 };
 
 mod aside;
+pub(crate) mod borders;
 pub(crate) mod cover;
 mod cursor;
 mod flip;

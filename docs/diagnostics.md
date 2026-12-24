@@ -2,8 +2,8 @@
 
 [FlyHigh Scaling](../README.md) / [Settings](settings.md) / **Diagnostics** / [How it works](how-it-works.md)
 
-If a game or a video stutters or something looks wrong, these tools show why. The recording, the bundle and the log folder are in
-**Settings → Diagnostics**.
+If a game or a video stutters or something looks wrong, these tools show why. The recording, the bundle, the log folder
+and the developer options are in **Settings → Diagnostics**.
 
 ## Debug overlay
 
@@ -24,6 +24,17 @@ The **debug overlay** adds rows under the FPS counter:
 | rec | A diagnostics recording is running |
 
 Under the rows are the last ~100 frame times: grey for normal frames, red for hitches.
+
+## Show borders
+
+**Settings → Diagnostics → Developer options → Show borders** draws a border around what FlyHighScaling covers at this
+moment, to see what it chose:
+
+| Border | What it covers |
+|---|---|
+| Green | A video it found in a browser's page, with [Video only in browsers](settings.md#video-only-in-browsers-experimental) |
+| Blue | A whole window or monitor |
+| None | Nothing: what you see is the app itself |
 
 ## Record a session
 

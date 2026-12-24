@@ -366,6 +366,21 @@ fn video_only_is_off_until_it_is_turned_on() -> Result<()> {
 }
 
 #[test]
+fn borders_are_off_until_they_are_turned_on() -> Result<()> {
+    let older: Preferences = serde_json::from_str("{}")?;
+    assert!(!older.show_borders);
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("settings.json");
+    let on = Preferences {
+        show_borders: true,
+        ..older.clone()
+    };
+    on.save(&older, &path)?;
+    assert!(Preferences::read(&path)?.show_borders);
+    Ok(())
+}
+
+#[test]
 fn a_preset_keeps_warp_only() {
     for preset in Preset::ALL {
         let mut generation = Generation {

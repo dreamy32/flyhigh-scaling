@@ -498,6 +498,7 @@ pub(crate) struct Preferences {
     pub monitors: HashSet<String>,
     pub debug: bool,
     pub record: bool,
+    pub show_borders: bool,
     pub hide_fps: bool,
     pub hud: HudStyle,
     pub preview: bool,
@@ -689,6 +690,9 @@ impl Preferences {
         }
         if self.record != previous.record {
             disk.record = self.record;
+        }
+        if self.show_borders != previous.show_borders {
+            disk.show_borders = self.show_borders;
         }
         if self.hide_fps != previous.hide_fps {
             disk.hide_fps = self.hide_fps;

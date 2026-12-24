@@ -47,6 +47,7 @@ pub(super) struct Flip {
     overlay: Option<(std::sync::Arc<super::overlay::Image>, u64)>,
     painter: Option<super::overlay::Painter>,
     overlay_failed: bool,
+    borders_failed: bool,
     cursor: Option<super::cursor::Drawn>,
     cursor_painter: Option<super::overlay::Painter>,
     pub(super) cursor_failed: bool,
@@ -74,6 +75,7 @@ impl Flip {
                 overlay: None,
                 painter: None,
                 overlay_failed: false,
+                borders_failed: false,
                 cursor: None,
                 cursor_painter: None,
                 cursor_failed: false,
@@ -266,6 +268,15 @@ impl Flip {
                         frame.width * 4,
                         0,
                     );
+                }
+            }
+            if super::borders::shown() && !self.borders_failed {
+                let part = part.is_some();
+                let drawn =
+                    super::borders::draw(&device, &context, &buffer, size, frame.height, part);
+                if let Err(error) = drawn {
+                    crate::diagnostics::event("warn", "borders.failed", None, format!("{error:#}"));
+                    self.borders_failed = true;
                 }
             }
             if let Some((image, version)) = self.overlay.clone()

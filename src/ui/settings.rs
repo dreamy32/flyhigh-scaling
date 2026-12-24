@@ -1401,10 +1401,20 @@ impl Panel {
                     .label("Open folder")
                     .on_click(|_, _, _| crate::diagnostics::reveal()),
             );
+        let borders = Row::new("borders", "Show borders")
+            .hint("A border around what FlyHighScaling covers at this moment, to see what it chose.\nGreen: a video it found in a browser's page, with Video only in browsers.\nBlue: a whole window or monitor.\nNo border: what you see is the app itself.")
+            .end(Switch::new(self.app.prefs.show_borders))
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.app.prefs.show_borders = !panel.app.prefs.show_borders;
+                panel.app.save_preferences();
+                cx.notify();
+            }));
         stack()
             .children(self.bundle_error.clone().map(|error| notice(error, &t)))
             .child(group([recording].into_iter().chain(recorded), &t))
             .child(group([self.bundle_row(cx), carried, logs, report], &t))
+            .child(section("Developer options", &t))
+            .child(group([borders], &t))
     }
 
     fn bundle_row(&self, cx: &mut Context<Self>) -> Row {
