@@ -246,6 +246,47 @@ fn the_players_own_buttons_do_not_touch_its_pace() {
     assert!(gaps.iter().all(|gap| (gap - FILM).abs() < 9.0), "{gaps:?}");
 }
 
+/// The glow a player draws around the video, over the cells at its edge too.
+fn glow(video: GridRect) -> Vec<GridRect> {
+    let (left, right) = (video.left.saturating_sub(1), (video.right + 3).min(COLS));
+    let (top, bottom) = (video.top - 1, (video.bottom + 2).min(ROWS));
+    vec![
+        rect(left, top, right, video.top + 1),
+        rect(left, video.bottom - 1, right, bottom),
+        rect(left, top, video.left + 1, bottom),
+        rect(video.right - 1, top, video.right, bottom),
+    ]
+}
+
+#[test]
+fn a_glow_around_the_video_is_no_frame_of_it() {
+    // as recorded: with every other frame, a refresh or so off
+    for refresh in [60, 120, 144] {
+        for area in [VIDEO, rect(0, 2, 23, 16)] {
+            for off in [-2, -1, 0, 1, 3] {
+                let interval = 1000.0 / 30.0;
+                let mut page = Page::new(refresh, Some((area, interval)));
+                let mut next = 1000.0 + f64::from(off) * 1000.0 / f64::from(refresh);
+                page.run(40_000.0, |now| {
+                    if now < next {
+                        return vec![];
+                    }
+                    next += 2.0 * interval;
+                    glow(area)
+                });
+                assert_eq!(page.views.len(), 2, "{refresh} Hz, {off}: {:?}", page.views);
+                assert_eq!(page.area(), Some(area), "{refresh} Hz, {off}");
+                let gaps = page.gaps(2000.0);
+                let late = 1000.0 / f64::from(refresh) + 1.0;
+                assert!(
+                    gaps.iter().all(|&gap| (gap - interval).abs() <= late),
+                    "{refresh} Hz, {off}: {gaps:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn the_largest_of_two_videos_sets_the_pace() {
     let second = rect(3, 15, 21, 18);
