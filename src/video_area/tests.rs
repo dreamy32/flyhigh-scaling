@@ -416,7 +416,7 @@ fn uneven(share: f64) -> impl FnMut(f64) -> bool {
     move |now| {
         let next = (now * 60.0 / 1000.0) as u64;
         let share = if now < 2000.0 { 0.0 } else { share };
-        let new = next > slot && (next % 2 == 0 || random() < share);
+        let new = next > slot && (next.is_multiple_of(2) || random() < share);
         slot = next;
         if new && random() < 0.03 {
             late = true;
