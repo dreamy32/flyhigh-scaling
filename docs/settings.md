@@ -102,9 +102,18 @@ moment after it starts, and one faster than about half the monitor's rate may no
 
 ## Output and overlay
 
-**Settings → Output** holds the FPS counter and the debug overlay (corner, size, colour, background),
-**G-Sync / FreeSync**, **Uncapped** and **Preview window**. **Record diagnostics** and the diagnostic bundle are in
-**Settings → Diagnostics**, see [Diagnostics](diagnostics.md).
+**Settings → Output** holds the FPS counter, its smoothness line and the debug overlay (corner, size, colour,
+background), **G-Sync / FreeSync**, **Uncapped** and **Preview window**. **Record diagnostics** and the diagnostic
+bundle are in **Settings → Diagnostics**, see [Diagnostics](diagnostics.md).
+
+The counter shows the source's frame rate, the output's and the delay, for example `30 / 120 / 94 ms`. Both rates are
+averages of the last two seconds, so a short stutter in a video shows as `28 / 118` or the like for that long.
+**Smoothness** adds a line under it, about the same two seconds:
+
+- **Motion like 108 fps** is the average frame rate with each picture counted for as long as it stays on the screen.
+  It is the output's own rate when all of them stay equally long. 120 fps on a 144 Hz monitor cannot: every fifth
+  picture stays for two refreshes. 144 fps can, and so can 120 fps on a 120 Hz monitor.
+- **Longest pause** is the longest that one picture stayed.
 
 **Uncapped** sends every new frame to the screen as soon as it is ready, without waiting for a refresh. It works only
 where the output skips DWM composition (a hardware plane or direct flip). The picture tears, but the delay is lower.

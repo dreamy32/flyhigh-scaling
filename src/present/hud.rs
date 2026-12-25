@@ -173,10 +173,12 @@ const WINGS: [([(f32, f32); 3], u32); 2] = [
 ];
 
 fn lines(stats: &HudMetrics, zones: Option<&ZonePanel>, full: bool) -> i32 {
+    let motion = i32::from(stats.motion.is_some());
     if !full {
-        return 0;
+        return motion;
     }
-    ROWS + i32::from(stats.recorded.is_some())
+    ROWS + motion
+        + i32::from(stats.recorded.is_some())
         + i32::from(stats.late + stats.busy > 0)
         + i32::from(stats.warp.is_some())
         + zones.map_or(0, |zones| 1 + zone_lines(zones))
@@ -188,7 +190,8 @@ fn width(full: bool) -> i32 {
 
 fn height(stats: &HudMetrics, zones: Option<&ZonePanel>, full: bool) -> i32 {
     if !full {
-        return PAD + MARK + PAD;
+        let more = lines(stats, zones, full) * LINE;
+        return PAD + MARK + PAD + if more > 0 { more + PAD } else { 0 };
     }
     TOP + TITLE + lines(stats, zones, full) * LINE + PAD + GRAPH + PAD
 }
@@ -367,7 +370,8 @@ fn compose(
         worker_drops: o.missed.load(Ordering::Relaxed),
         missing_pts: o.missing_pts.load(Ordering::Relaxed),
     });
-    let stats = shared.hud_metrics();
+    let mut stats = shared.hud_metrics();
+    stats.motion = (super::hud_style().motion).then(|| shared.motion((!way.tearing).then_some(hz)));
     let layout = layout(
         output,
         bounds,
@@ -485,7 +489,9 @@ pub(super) fn sample_backdrop(
     shown: Option<&Picture>,
     full: bool,
 ) {
-    let height = height(&shared.hud_metrics(), None, full);
+    let mut stats = shared.hud_metrics();
+    stats.motion = super::hud_style().motion.then_some(None);
+    let height = height(&stats, None, full);
     let area = layout(output, bounds, width(full), height).area;
     sample_under(shared, backdrop, shown, area, bounds);
 }
@@ -579,6 +585,8 @@ impl Painter {
                                 && let Some([new, screen, drawn, delay]) = &mut hud.numbers
                             {
                                 (*screen, *drawn, *delay) = (*new, *new, f32::NAN);
+                                // the window itself is shown, and nobody counts its pictures
+                                hud.stats.motion = hud.stats.motion.map(|_| None);
                             }
                             let painted = match &window {
                                 Some(window) => {
@@ -961,11 +969,31 @@ impl Canvas {
                 self.suffix(end, (TOP, TITLE), &("   covered".into(), WARN));
             }
         }
+        let mut y = TOP + TITLE;
+        if let Some(motion) = m.motion {
+            let (fps, longest) = motion.filter(|_| !idle).map_or_else(
+                || ("—".into(), "—".into()),
+                |motion| {
+                    (
+                        format!("{:.0}", motion.fps),
+                        format!("{:.0}", motion.longest_ms),
+                    )
+                },
+            );
+            let spans = [
+                muted("motion like "),
+                value(fps),
+                muted(" fps, longest pause "),
+                value(longest),
+                muted(" ms"),
+            ];
+            self.spans(PAD, (y, LINE), &spans, self.regular);
+            y += LINE;
+        }
         if !hud.full {
             return;
         }
 
-        let mut y = TOP + TITLE;
         let mut row = |label: &str, spans: Vec<Span>| {
             self.spans(PAD, (y, LINE), &[muted(label)], self.regular);
             self.spans(PAD + LABEL, (y, LINE), &spans, self.regular);

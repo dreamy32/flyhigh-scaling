@@ -57,6 +57,7 @@ static HUD_STYLE: std::sync::Mutex<crate::preferences::HudStyle> =
         size: 100,
         color: crate::preferences::HudColor::Auto,
         background: crate::preferences::HudBackground::Off,
+        motion: false,
     });
 
 pub(crate) fn set_hud(style: crate::preferences::HudStyle) {

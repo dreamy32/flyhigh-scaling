@@ -518,3 +518,10 @@ fn a_capture_that_has_to_tell_what_is_painted_starts_anew() {
     };
     assert!(off.rebuild_change(&quality));
 }
+
+#[test]
+fn the_smoothness_line_is_off_until_it_is_turned_on() -> Result<()> {
+    let older: Preferences = serde_json::from_str(r#"{"hud":{"size":125}}"#)?;
+    assert_eq!((older.hud.size, older.hud.motion), (125, false));
+    Ok(())
+}

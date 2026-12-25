@@ -215,6 +215,8 @@ pub(crate) struct HudStyle {
     pub size: u32,
     pub color: HudColor,
     pub background: HudBackground,
+    /// A second line: how smooth the output is.
+    pub motion: bool,
 }
 
 impl Default for HudStyle {
@@ -224,6 +226,7 @@ impl Default for HudStyle {
             size: 100,
             color: HudColor::Auto,
             background: HudBackground::Off,
+            motion: false,
         }
     }
 }

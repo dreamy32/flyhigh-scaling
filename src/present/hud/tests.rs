@@ -556,6 +556,58 @@ fn a_hidden_picture_has_no_delay_figure() {
 }
 
 #[test]
+fn the_smoothness_is_a_second_line() -> Result<()> {
+    let mut hud = Hud {
+        hz: 144,
+        scale: 1.5,
+        shade: 0.,
+        backing: 1.,
+        full: false,
+        numbers: None,
+        uncapped: false,
+        stats: HudMetrics {
+            unique: 30.,
+            drawn: 120.,
+            age_ms: 93.,
+            display_ms: 1.,
+            motion: Some(Some(crate::session::Motion {
+                fps: 108.,
+                longest_ms: 13.9,
+            })),
+            ..Shared::default().hud_metrics()
+        },
+        own: None,
+        pacer: None,
+        way: Way::default(),
+        overloaded: None,
+        covered_by: None,
+        zones: None,
+    };
+    let one = PAD + MARK + PAD;
+    let both = height(&hud.stats, None, false);
+    assert_eq!(both, one + LINE + PAD);
+    let (width, height) = (
+        (WIDTH as f32 * hud.scale) as usize,
+        (both as f32 * hud.scale) as usize,
+    );
+    let pixels = paint_offscreen(&hud, width, height)?;
+    if let Ok(path) = std::env::var("FLYHIGHSCALING_HUD_SHOT") {
+        std::fs::write(format!("{path}-{width}x{height}.bgra"), &pixels)?;
+    }
+    let below = |pixels: &[u8]| {
+        ((one as f32 * hud.scale) as usize * width..width * height)
+            .filter(|at| pixels[at * 4..at * 4 + 3].iter().any(|&c| c > 200))
+            .count()
+    };
+    assert!(below(&pixels) > 100);
+    // while the window itself is shown there is nothing to say, and the overlay keeps its size
+    hud.stats.motion = Some(None);
+    assert_eq!(super::height(&hud.stats, None, false), both);
+    assert!(below(&paint_offscreen(&hud, width, height)?) < below(&pixels));
+    Ok(())
+}
+
+#[test]
 #[ignore = "needs a display; opens two small windows off the screen for a few seconds"]
 fn the_counter_costs_no_refresh() {
     use super::super::{PRESENT_LEAD, Timer, VBlank, open_hud};

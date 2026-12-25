@@ -1300,6 +1300,14 @@ impl Panel {
                         panel.app.save_preferences();
                         cx.notify();
                     })),
+                Row::new("hud-motion", "Smoothness")
+                    .hint("A line under the FPS counter, about the last two seconds.\nMotion like: the average frame rate, with each picture counted for as long as it stays on the screen. As many as the output has: perfectly even.\nLongest pause: the longest that one picture stayed.")
+                    .end(Switch::new(hud.motion))
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.app.prefs.hud.motion = !hud.motion;
+                        panel.app.save_preferences();
+                        cx.notify();
+                    })),
                 Row::new("debug", "Debug overlay")
                     .end(Switch::new(debug))
                     .on_click(cx.listener(move |panel, _, _, cx| {

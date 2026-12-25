@@ -1946,3 +1946,65 @@ fn only_a_preview_is_closed_by_the_user() {
         assert_eq!(shared.preview_closed.load(Ordering::Acquire), preview);
     }
 }
+
+#[test]
+fn motion_counts_a_picture_for_as_long_as_it_stays() {
+    let start = Instant::now();
+    // pictures that stay for so many refreshes, sent to a display up to a millisecond early or late
+    let motion = |hz: u32, stays: &mut dyn FnMut(usize) -> u32, display: bool| {
+        let mut rate = super::Rate::default();
+        let (mut at, mut n, mut now) = (0, 0, start);
+        while f64::from(at) < 2.0 * f64::from(hz) {
+            let jitter = [0.0, 0.9, -0.8, 0.4, -0.3][n % 5] / 1000.0;
+            now = start + Duration::from_secs_f64(0.01 + f64::from(at) / f64::from(hz) + jitter);
+            rate.record(now);
+            at += stays(n);
+            n += 1;
+        }
+        let motion = rate.motion(now, display.then_some(hz)).unwrap();
+        (
+            motion.fps.round() as u32,
+            (motion.longest_ms * 10.0).round() / 10.0,
+        )
+    };
+    assert_eq!(motion(120, &mut |_| 1, true), (120, 8.3));
+    assert_eq!(motion(144, &mut |_| 1, true), (144, 6.9));
+    // 120 a second on 144 Hz: every fifth one stays twice as long
+    let fifth = |n: usize| if n % 5 == 4 { 2 } else { 1 };
+    assert_eq!(motion(144, &mut |n| fifth(n), true), (108, 13.9));
+    // one frame of a 30 fps video is missing: 118 on average
+    let (fps, longest) = motion(120, &mut |n| if n == 100 { 5 } else { 1 }, true);
+    assert_eq!((fps, longest), (111, 41.7));
+    // a display that shows parts of pictures: as they were sent
+    let (fps, _) = motion(120, &mut |_| 1, false);
+    assert!((116..120).contains(&fps), "{fps}");
+}
+
+#[test]
+fn motion_sees_a_picture_that_stands_still_now() {
+    let start = Instant::now();
+    let mut rate = super::Rate::default();
+    assert_eq!(rate.motion(start, Some(120)), None);
+    for n in 0..120 {
+        rate.record(start + Duration::from_secs_f64(f64::from(n) / 120.0));
+    }
+    let last = start + Duration::from_secs_f64(119.0 / 120.0);
+    let still = |ms| {
+        rate.motion(last + Duration::from_millis(ms), Some(120))
+            .unwrap()
+    };
+    assert_eq!(still(5).longest_ms.round(), 8.0);
+    assert_eq!(still(300).longest_ms.round(), 300.0);
+    assert!(still(300).fps < 20.0);
+    // two in one refresh: the first was never seen
+    let mut rate = super::Rate::default();
+    for n in 0..60 {
+        let at = start + Duration::from_secs_f64(f64::from(n) / 60.0);
+        rate.record(at);
+        rate.record(at + Duration::from_millis(2));
+    }
+    let motion = rate
+        .motion(start + Duration::from_secs(1), Some(60))
+        .unwrap();
+    assert_eq!(motion.fps.round(), 60.0);
+}

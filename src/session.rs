@@ -124,6 +124,43 @@ impl Rate {
         Some((p95, longest))
     }
 
+    /// How smooth the last two seconds were. A plain average hides a picture that stays: it is one of 240, and yet it is
+    /// what one sees. With each picture counted for as long as it stays, 120 even ones a second are 120, and with some
+    /// that stay longer they are fewer. On a display that shows whole pictures they stay for whole refreshes.
+    fn motion(&self, now: Instant, refresh_hz: Option<u32>) -> Option<Motion> {
+        let recent: Vec<_> = (self.0.iter())
+            .filter(|time| now.saturating_duration_since(**time) <= RATE_WINDOW)
+            .collect();
+        let refresh = refresh_hz
+            .filter(|&hz| hz > 0)
+            .map(|hz| 1.0 / f64::from(hz));
+        let mut stays = Vec::new();
+        let mut carried = 0.0;
+        for pair in recent.windows(2) {
+            let stay = pair[1].duration_since(*pair[0]).as_secs_f64() + carried;
+            carried = 0.0;
+            match refresh {
+                // the next one came within the same refresh: it was never seen
+                Some(refresh) if stay < 0.5 * refresh => carried = stay,
+                Some(refresh) => stays.push((stay / refresh).round() * refresh),
+                None => stays.push(stay),
+            }
+        }
+        let longest = stays.iter().copied().fold(0.0, f64::max);
+        // the one that is there now, once it stays longer than all the others
+        let last = now
+            .saturating_duration_since(**recent.last()?)
+            .as_secs_f64();
+        if last > longest + refresh.unwrap_or(0.0) {
+            stays.push(last);
+        }
+        let squares: f64 = stays.iter().map(|stay| stay * stay).sum();
+        (stays.len() >= 2 && squares > 0.0).then(|| Motion {
+            fps: stays.iter().sum::<f64>() / squares,
+            longest_ms: 1000.0 * stays.iter().copied().fold(0.0, f64::max),
+        })
+    }
+
     fn per_second(&self, now: Instant) -> f64 {
         self.0
             .iter()
@@ -179,6 +216,12 @@ struct Metrics {
     calibration: Option<WarpCalibration>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Motion {
+    pub fps: f64,
+    pub longest_ms: f64,
+}
+
 #[derive(Default)]
 pub(crate) struct HudMetrics {
     pub status: &'static str,
@@ -200,6 +243,8 @@ pub(crate) struct HudMetrics {
     pub busy: u64,
     pub warp: Option<WarpHud>,
     pub recorded: Option<Duration>,
+    /// None: not asked for.
+    pub motion: Option<Option<Motion>>,
 }
 
 pub(crate) struct WarpHud {
@@ -999,7 +1044,14 @@ impl Shared {
                 missed: m.warp_missed,
             }),
             recorded: self.recorder.as_ref().map(|recorder| recorder.elapsed()),
+            motion: None,
         }
+    }
+
+    /// `refresh_hz` of a display that shows whole pictures only.
+    pub(crate) fn motion(&self, refresh_hz: Option<u32>) -> Option<Motion> {
+        let state = self.state.lock().unwrap();
+        state.metrics.rendered.motion(Instant::now(), refresh_hz)
     }
 
     pub(crate) fn latency(&self) -> String {
