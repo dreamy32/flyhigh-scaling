@@ -741,3 +741,107 @@ fn the_buttons_of_an_upright_videos_player_do_not_widen_it() {
     assert_eq!(page.views.len(), 4, "{:?}", page.views);
     assert_eq!(page.view().area, Some(reel));
 }
+
+/// A film of 24 fps on 120 Hz as a browser shows it, with a glow around it: how many refreshes from one frame to the
+/// next, from a recording. Little moves in it, and the glow is painted alone or with a frame.
+const SHOWN_AFTER: [u32; 16] = [5, 5, 5, 6, 4, 7, 4, 5, 5, 3, 7, 5, 4, 6, 5, 4];
+const FILM_PART: Part = Part {
+    left: 269,
+    top: 170,
+    right: 2274,
+    bottom: 1298,
+    of: (2560, 1440),
+};
+const WITH_GLOW: Part = Part {
+    left: 0,
+    top: 170,
+    right: 2542,
+    bottom: 1299,
+    of: (2560, 1440),
+};
+
+/// Runs it for some seconds, its new pictures `slower` times as far apart: how many there were, how many were counted,
+/// how many other captures were, and what the output covered.
+fn film_with_glow(slower: u32, buttons: impl Fn(u32) -> bool) -> (usize, usize, usize, Vec<View>) {
+    let refresh = 1000.0 / 120.0;
+    let mut tracked = VideoArea::default();
+    tracked.set_window(false, 120);
+    let glow = both(
+        &mask(WITH_GLOW.cells()),
+        &std::array::from_fn(|_| !columns(rect(4, 0, 28, 18))),
+    );
+    let (mut due, mut nth) = (0, 0);
+    let (mut frames, mut counted, mut others, mut views) = (0, 0, 0, Vec::new());
+    for tick in 0..120 * 12 {
+        let now = f64::from(tick) * refresh;
+        let view = tracked.view(now);
+        if views.last() != Some(&view) {
+            views.push(view);
+        }
+        let film = tick == due;
+        // all of it at first, then a calm shot: a bit of the picture at a time
+        let place = 6 + nth % 3;
+        let moves = if tick < 240 {
+            FILM_PART.cells()
+        } else {
+            rect(place, 5, place + 7, 9)
+        };
+        let mut cells = if film { mask(moves) } else { NOTHING };
+        if film {
+            due += SHOWN_AFTER[nth % SHOWN_AFTER.len()] * slower;
+            nth += 1;
+        }
+        let glows = tick % 10 == 3;
+        if glows {
+            cells = std::array::from_fn(|row| cells[row] | glow[row]);
+        }
+        let hovers = tick > 600 && buttons(tick);
+        if hovers {
+            cells[14] |= 1 << (8 + tick / 60);
+        }
+        if cells == NOTHING {
+            continue;
+        }
+        tracked.paints(vec![if glows || hovers {
+            WITH_GLOW
+        } else {
+            FILM_PART
+        }]);
+        let capture = tracked.capture(now, &cells);
+        if tick > 360 {
+            frames += usize::from(film);
+            counted += usize::from(film && capture == Capture::Frame);
+            others += usize::from(!film && capture == Capture::Frame);
+        }
+    }
+    (frames, counted, others, views)
+}
+
+#[test]
+fn all_frames_of_a_calm_film_count_however_unevenly_they_are_shown() {
+    let (frames, counted, others, views) = film_with_glow(1, |_| false);
+    assert!(frames > 180, "{frames}");
+    assert!(counted * 100 >= frames * 97, "{counted} of {frames}");
+    assert!(others * 100 <= frames * 3, "{others} others");
+    // the glow is no part of it, and it is never taken for one again
+    assert_eq!(views.last().unwrap().area, Some(FILM_PART));
+    assert!(views.len() <= 3, "{views:?}");
+}
+
+#[test]
+fn buttons_that_move_over_a_film_are_none_of_its_frames() {
+    let (frames, counted, others, views) = film_with_glow(1, |tick| tick % 2 == 0);
+    assert!(counted * 100 >= frames * 90, "{counted} of {frames}");
+    assert!(others * 100 <= frames * 10, "{others} others of {frames}");
+    assert_eq!(views.last().unwrap().area, Some(FILM_PART));
+    assert!(views.len() <= 3, "{views:?}");
+}
+
+#[test]
+fn a_film_with_few_new_pictures_is_not_dropped() {
+    // 8 a second
+    let (_, _, _, views) = film_with_glow(3, |_| false);
+    let shown = views.iter().position(|view| !view.hidden);
+    let dropped = shown.is_some_and(|from| views[from..].iter().any(|view| view.hidden));
+    assert!(!dropped, "{views:?}");
+}

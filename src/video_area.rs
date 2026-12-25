@@ -15,8 +15,8 @@ use crate::{
 
 mod painted;
 
-use painted::Painted;
 pub(crate) use painted::Part;
+use painted::{Painted, Shown};
 
 const CELLS: usize = COLS * ROWS;
 const WINDOW: GridRect = GridRect {
@@ -152,6 +152,8 @@ struct Video {
     /// When its frames came, and those that changed as much as usual.
     counted: VecDeque<f64>,
     broad: Option<f64>,
+    /// When Windows painted it, and it moved.
+    shown: VecDeque<f64>,
     /// How many cells a frame of it changes.
     usual: f64,
     /// Small changes before its next frame was due.
@@ -223,6 +225,7 @@ impl VideoArea {
         if let Some(video) = &mut self.video {
             if self.anew == now {
                 video.seen.clear();
+                video.painted.laid_out();
             }
             let area = video.area;
             let quick = self.refresh_hz > 0.0 && video.hz * QUICK > self.refresh_hz;
@@ -457,6 +460,7 @@ impl Video {
             since: now,
             counted: VecDeque::from([now]),
             broad: Some(now),
+            shown: VecDeque::new(),
             usual: 0.0,
             early: 0,
             rushed: VecDeque::new(),
@@ -482,7 +486,12 @@ impl Video {
             .counted
             .back()
             .is_none_or(|&at| now - at > SECOND / 2.0);
-        silent || seen >= SECOND && (recent.count() as f64) < ALIVE * self.hz.min(ALIVE_HZ)
+        // a film with few pictures is slower than the pace it was found at with a glow around it
+        let slow = self.shown.iter().filter(|&&at| now - at < SECOND).count();
+        silent
+            || seen >= SECOND
+                && (recent.count() as f64) < ALIVE * self.hz.min(ALIVE_HZ)
+                && (slow as f64) < ALIVE * SLOWEST_HZ
     }
 
     /// None when the page scrolls.
@@ -512,6 +521,27 @@ impl Video {
         let period = 1000.0 / self.hz;
         let since = self.counted.back().map_or(f64::INFINITY, |last| now - last);
         let cells = f64::from(count(&within(changed, self.area)));
+        let inside = f64::from(count(&within(changed, inner(self.area))));
+        let shown = self.painted.shows(&paints);
+        if shown != Shown::No && inside == 0.0 && cells < f64::from(count(changed)) {
+            // the glow around it, painted with the video in it
+            self.painted.page(changed);
+            return Some(Capture::Page);
+        }
+        // Windows tells when the video was painted, however little moves in it and however early that is: browsers show
+        // the frames of a film up to three refreshes early or late. With something around it painted too, it can be
+        // the player's buttons that moved.
+        let painted = match shown {
+            Shown::Alone => inside > 0.0,
+            Shown::WithMore => inside > 0.0 && inside * 2.0 >= self.usual,
+            Shown::No => false,
+        };
+        if painted {
+            self.shown.push_back(now);
+            while self.shown.front().is_some_and(|&at| now - at > SECOND) {
+                self.shown.pop_front();
+            }
+        }
         // a part of the picture that moves faster than the video is the player's, even where a calm shot moves less
         let most = cells * 3.0 >= self.area.area() as f64;
         let soon = since < EARLY * period;
@@ -542,7 +572,7 @@ impl Video {
             // the player's buttons, a tooltip: they come with the video's next frame, unless they come in its rhythm
             // alone. Then it is the video, in a calm shot.
             let quiet = self.broad.is_none_or(|at| now - at > 3.2 * period);
-            if cells == 0.0 || soon || self.early > 0 && !quiet {
+            if cells == 0.0 || !painted && (soon || self.early > 0 && !quiet) {
                 self.early += u32::from(cells > 0.0 && soon);
                 self.page(changed);
                 return Some(Capture::Page);
@@ -837,15 +867,19 @@ fn lays_out(changed: &Changed, video: GridRect) -> bool {
 /// Whether something around the video changed and nothing in it: a player's glow, the shadow of its frame. The cells at
 /// the edge of the video show both.
 fn surrounds(changed: &Changed, video: GridRect) -> bool {
-    let inner = GridRect {
+    let all = count(changed);
+    let outside = all - count(&within(changed, video));
+    outside * 3 >= all && (count(&within(changed, inner(video))) as usize) < SMALLEST_THERE
+}
+
+/// Without the cells at its edge.
+fn inner(video: GridRect) -> GridRect {
+    GridRect {
         left: video.left + 1,
         top: video.top + 1,
         right: video.right - 1,
         bottom: video.bottom - 1,
-    };
-    let all = count(changed);
-    let outside = all - count(&within(changed, video));
-    outside * 3 >= all && (count(&within(changed, inner)) as usize) < SMALLEST_THERE
+    }
 }
 
 fn inside(a: GridRect, b: GridRect) -> bool {

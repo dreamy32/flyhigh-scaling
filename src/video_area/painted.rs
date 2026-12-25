@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use super::{CELLS, FULL, SMALLEST, WHOLE, count, mask};
+use super::{CELLS, FULL, SMALLEST, SMALLEST_THERE, WHOLE, count, mask};
 use crate::{
     source_clock::Changed,
     zones::{COLS, GridRect, ROWS},
@@ -33,6 +33,8 @@ impl From<GridRect> for Part {
 
 /// Edges this near are the same one: a video between two pixels is painted a pixel wider now and then.
 const NEAR: u32 = 2;
+/// A smaller rectangle painted alone this often, and with a fifth of the frames, is the video without its glow.
+const ALONE: usize = 2;
 /// The frames the video's rectangle is taken from while it plays, half a second of a film.
 const LATELY: usize = 12;
 
@@ -141,8 +143,13 @@ pub(super) fn repeated(frames: &[&Vec<Part>], changed: &Changed) -> Option<Part>
             best = Some((count, part));
         }
     }
-    let (count, part) = best.filter(|(count, _)| count * 2 > frames.len())?;
-    debug_assert!(count > 0);
+    let (_, whole) = best.filter(|(count, _)| count * 2 > frames.len())?;
+    // a glow around the video is painted together with it, but not with each of its frames: then the video is alone
+    let alone = (frames.iter().copied().flatten().copied())
+        .filter(|part| part.is_in(whole) && !part.near(whole) && part.size() * 2 >= whole.size())
+        .filter(|part| times(*part, frames.iter().copied()) >= ALONE.max(frames.len() / 5))
+        .min_by_key(|part| part.size());
+    let part = alone.unwrap_or(whole);
     Some(
         (frames.iter().copied().flatten())
             .filter(|other| part.near(**other))
@@ -150,20 +157,30 @@ pub(super) fn repeated(frames: &[&Vec<Part>], changed: &Changed) -> Option<Part>
     )
 }
 
-/// Whether what `to` has more than `from` moves with the video, too. A player paints all of itself while its buttons are
-/// shown, with the black bars next to an upright video.
+/// Whether what `to` has more than `from` moves with the video, too: with most of its frames. A player paints all of
+/// itself while its buttons are shown, with the black bars next to an upright video, and a glow around the video moves
+/// with every other frame at most.
 pub(super) fn grows<'a>(from: Part, to: Part, frames: impl Iterator<Item = &'a Changed>) -> bool {
     let (from, mut more) = (mask(from.cells()), mask(to.cells()));
     for (more, from) in more.iter_mut().zip(from) {
         *more &= !from;
     }
-    let mut moved = [0; ROWS];
+    let (mut counts, mut all) = (vec![0; CELLS], 0.0);
     for changed in frames {
-        for (moved, changed) in moved.iter_mut().zip(changed) {
-            *moved |= changed;
-        }
+        super::add(&mut counts, changed);
+        all += 1.0;
     }
+    let moved = super::cells_of(&counts, super::MOSTLY * all);
     count(&super::both(&moved, &more)) * 3 >= count(&more)
+}
+
+/// Whether all of the video was painted for a capture.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shown {
+    No,
+    Alone,
+    /// In a larger rectangle.
+    WithMore,
 }
 
 /// What was painted with the last frames of a video, and the cells that changed between them.
@@ -172,6 +189,8 @@ pub(super) struct Painted {
     frames: VecDeque<(Vec<Part>, Changed)>,
     changed: VecDeque<Changed>,
     around: Changed,
+    /// The page was laid out anew, for so many frames more: the video may be larger now, however little moves in it.
+    anew: usize,
     /// The rectangle of the video.
     pub(super) part: Option<Part>,
 }
@@ -182,6 +201,18 @@ impl Painted {
             part,
             ..Self::default()
         }
+    }
+
+    pub(super) fn shows(&self, paints: &[Part]) -> Shown {
+        match self.part {
+            Some(video) if paints.iter().any(|part| video.near(*part)) => Shown::Alone,
+            Some(video) if paints.iter().any(|part| video.is_in(*part)) => Shown::WithMore,
+            _ => Shown::No,
+        }
+    }
+
+    pub(super) fn laid_out(&mut self) {
+        self.anew = 2 * LATELY;
     }
 
     /// Keeps what changed around the video between two of its frames.
@@ -198,6 +229,7 @@ impl Painted {
             self.changed.pop_front();
         }
         self.page(between);
+        self.anew = self.anew.saturating_sub(1);
         self.frames
             .push_back((parts, std::mem::take(&mut self.around)));
         self.changed.push_back(*changed);
@@ -209,26 +241,30 @@ impl Painted {
             return false;
         };
         if let Some(part) = self.part {
-            if part.near(found) || times(part, all.iter().copied()) > 2 {
+            let without_glow = found.is_in(part) && !part.near(found);
+            if part.near(found) || !without_glow && times(part, all.iter().copied()) > 2 {
                 return false;
             }
-            if part.is_in(found) && !grows(part, found, self.changed.iter()) {
+            let elsewhere = self.anew > 0 && times(part, all.iter().copied()) == 0;
+            if !elsewhere && part.is_in(found) && !grows(part, found, self.changed.iter()) {
                 return false;
             }
-            // comments that scroll next to the video are painted with it, but they move between its frames too
+            // comments that scroll next to the video and a glow around it are painted with it, but they move between its
+            // frames too
             let before = mask(part.cells());
             let mut more = mask(found.cells());
             for (more, before) in more.iter_mut().zip(before) {
                 *more &= !before;
             }
-            let moved = (self.frames.iter())
-                .map(|(_, between)| count(&super::both(between, &more)))
-                .sum::<u32>();
-            if moved * 4 > count(&more) * self.frames.len() as u32 {
+            let between = (self.frames.iter())
+                .map(|(_, between)| count(&super::both(between, &more)) as usize)
+                .filter(|&cells| cells >= SMALLEST_THERE);
+            if between.count() * 4 >= self.frames.len() {
                 return false;
             }
         }
         self.part = Some(found);
+        self.anew = 0;
         self.frames.clear();
         self.changed.clear();
         true
