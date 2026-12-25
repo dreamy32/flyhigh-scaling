@@ -487,15 +487,13 @@ pub(crate) fn run(
     let mut message = MSG::default();
     let mut check_layout = Instant::now();
     let mut next_hud = Instant::now();
-    let mut hud: Option<OutputWindow> = None;
+    let mut hud: Option<hud::Painter> = None;
     let mut backdrop = hud::Backdrop::default();
-    let mut readout = hud::Readout::default();
     let mut overlay_on = false;
     let mut overlay_changed = false;
     let mut next_log = Instant::now();
     let mut last_status = "";
     let mut next_sample = Instant::now() + Duration::from_secs(10);
-    let mut hud_failed = false;
     let mut next_tick = Instant::now();
     let may_tear = matches!(&presenter, Presenter::Flip(flip) if flip.tearing());
     let mut tearing;
@@ -963,19 +961,13 @@ pub(crate) fn run(
             overlay_on = false;
             overlay_changed = true;
         }
-        if (full || COUNTER.load(Ordering::Relaxed)) && !hud_failed {
+        if full || COUNTER.load(Ordering::Relaxed) {
             if !in_frame && hud.is_none() {
-                match open_hud() {
-                    Ok(window) => hud = Some(window),
-                    Err(error) => {
-                        shared.log("warn", "debug_overlay.failed", format!("{error:#}"));
-                        hud_failed = true;
-                    }
-                }
+                hud = Some(hud::Painter::start(shared.clone(), hud::Place::Window));
                 next_hud = now;
             }
             if in_frame && painter.is_none() {
-                painter = Some(hud::Painter::start(shared.clone()));
+                painter = Some(hud::Painter::start(shared.clone(), hud::Place::Frame));
             }
             if let Some(image) = painter.as_ref().and_then(hud::Painter::take) {
                 presenter.set_overlay(Some(image));
@@ -991,50 +983,29 @@ pub(crate) fn run(
                     }
                 }
                 let shown = current.as_ref().map(|(frame, _)| frame);
-                let mut every = Duration::from_millis(330);
-                if let Some(painter) = &painter {
-                    if hud::follows_picture() {
-                        hud::sample_backdrop(handle, area, shared, &mut backdrop, shown, full);
-                    }
-                    if let Some(frame) = shown {
-                        painter.show(hud::Scene {
-                            output: handle.0 as isize,
-                            bounds: area,
-                            frame: (frame.width, frame.height),
-                            hz,
-                            full,
-                            way,
-                            uncapped,
-                            dark: backdrop.dark,
-                        });
-                    }
-                } else if let Some(window) = &hud {
-                    match hud::update(
-                        window.0,
-                        handle,
-                        area,
+                if hud::follows_picture() {
+                    hud::sample_backdrop(handle, area, shared, &mut backdrop, shown, full);
+                }
+                let frame = shown.map(|frame| (frame.width, frame.height));
+                // a window has a place without a picture too
+                let (painter, frame) = match &painter {
+                    Some(painter) => (Some(painter), frame),
+                    None => (hud.as_ref(), Some(frame.unwrap_or_default())),
+                };
+                if let Some((painter, frame)) = painter.zip(frame) {
+                    painter.show(hud::Scene {
+                        output: handle.0 as isize,
+                        bounds: area,
+                        frame,
                         hz,
-                        shared,
-                        &mut backdrop,
-                        shown,
-                        &mut readout,
                         full,
                         way,
                         uncapped,
+                        dark: backdrop.dark,
                         aside,
-                    ) {
-                        Ok(turning) => {
-                            if turning {
-                                every = Duration::from_millis(33);
-                            }
-                        }
-                        Err(error) => {
-                            shared.log("warn", "debug_overlay.failed", format!("{error:#}"));
-                            hud_failed = true;
-                        }
-                    }
+                    });
                 }
-                next_hud = now + every;
+                next_hud = now + Duration::from_millis(330);
             }
         } else {
             hud = None;
@@ -1043,9 +1014,6 @@ pub(crate) fn run(
                 presenter.set_overlay(None);
                 overlay_on = false;
                 overlay_changed = true;
-            }
-            if !full && !COUNTER.load(Ordering::Relaxed) {
-                hud_failed = false;
             }
         }
     }
