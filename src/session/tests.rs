@@ -1926,12 +1926,12 @@ fn only_a_browser_with_video_only_on_and_content_on_auto_follows_its_video() {
         assert_eq!(whole, !shared.follows_video());
         shared.follows_video()
     };
-    assert!(follows(true, true, Content::Auto));
-    assert!(!follows(true, false, Content::Auto));
-    assert!(!follows(false, true, Content::Auto));
-    for content in [Content::Game, Content::Video, Content::Anime] {
-        assert!(!follows(true, true, content));
+    for content in [Content::Auto, Content::Video, Content::Anime] {
+        assert!(follows(true, true, content));
+        assert!(!follows(true, false, content));
+        assert!(!follows(false, true, content));
     }
+    assert!(!follows(true, true, Content::Game));
 }
 
 #[test]

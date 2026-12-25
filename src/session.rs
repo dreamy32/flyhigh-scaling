@@ -421,7 +421,7 @@ impl Shared {
         self.content() != Content::Game
     }
 
-    /// Video only in browsers is on, with Content on Auto: the video in the page is found, and only the video is
+    /// Video only in browsers is on, and Content is not Game: the video in the page is found, and only the video is
     /// generated for.
     pub(crate) fn follows_video(&self) -> bool {
         self.shows_pages.load(Ordering::Relaxed) && { self.generation().finds_video() }

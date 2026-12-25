@@ -86,7 +86,7 @@ the mouse: the camera turns smoothly at the monitor's rate while the world moves
 ## Video only in browsers *(experimental)*
 
 Windows captures a browser's whole window as one picture, so a chat, a hover effect or a cursor in a text field counts
-as a frame of the video, and the whole page gets the video's delay. With this on, and Content on Auto, FlyHigh finds
+as a frame of the video, and the whole page gets the video's delay. With this on, unless Content is Game, FlyHigh finds
 the video in the page and makes new frames for it alone:
 
 - The output covers the video. The rest of the page stays the browser's own, without delay.

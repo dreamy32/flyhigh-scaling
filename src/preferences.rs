@@ -426,7 +426,7 @@ impl Generation {
 
     /// Whether the video in a browser's page is found; its capture tells more then.
     pub(crate) fn finds_video(&self) -> bool {
-        self.video_only && self.content == Content::Auto
+        self.video_only && self.content != Content::Game
     }
 
     pub(crate) fn for_session(self) -> Self {
